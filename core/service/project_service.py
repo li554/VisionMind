@@ -54,6 +54,48 @@ class ProjectService:
                 "project_name": project_name,
             })
 
+    # ---- 项目显示名（仅影响界面展示，不作为目录/路径标识）----
+    # 磁盘目录名是项目唯一标识（images/annotations/versions、历史记录、导出路径、
+    # MCP 工具的 project_name 参数都以它为准）；display_name 只写进
+    # project_info.json，供界面显示，改名不会移动任何目录或断链。
+    MAX_DISPLAY_NAME_LEN = 64
+    INVALID_DISPLAY_NAME_CHARS = set('\\/:*?"<>|')
+
+    @staticmethod
+    def _display_name_of(info, dir_name):
+        """取显示名：优先 project_info.json 的 display_name，缺省回落到目录名。"""
+        return (str((info or {}).get('display_name') or '').strip()) or dir_name
+
+    def _read_project_info(self, project_name):
+        """读取项目配置，失败时返回空 dict。"""
+        info_path = os.path.join(self.base_dir, project_name, "project_info.json")
+        try:
+            with open(info_path, 'r', encoding='utf-8-sig') as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def _validate_display_name(self, project_name, new_name):
+        """校验显示名，返回 (规范化后的名称, 错误信息)。"""
+        name = (new_name or "").strip()
+        if not name:
+            return None, "项目名称不能为空"
+        if len(name) > self.MAX_DISPLAY_NAME_LEN:
+            return None, "项目名称过长（最多 %d 个字符）" % self.MAX_DISPLAY_NAME_LEN
+        bad = sorted({ch for ch in name
+                      if ch in self.INVALID_DISPLAY_NAME_CHARS or ord(ch) < 32})
+        if bad:
+            return None, "项目名称包含非法字符: %s" % " ".join(bad)
+        lowered = name.casefold()
+        for p in self.get_all_projects():
+            if p.get('name') == project_name:
+                continue
+            # 显示名与目录名都参与重名判断，避免界面出现两个同名项目
+            if (p.get('display_name') or '').casefold() == lowered or \
+                    (p.get('name') or '').casefold() == lowered:
+                return None, "已存在同名项目: %s" % (p.get('display_name') or p.get('name'))
+        return name, ""
+
     def get_all_projects(self):
         """获取所有项目列表"""
         projects = []
@@ -77,6 +119,7 @@ class ProjectService:
                     with open(info_path, 'r', encoding='utf-8-sig') as f:
                         info = json.load(f)
                         info['name'] = name
+                        info['display_name'] = self._display_name_of(info, name)
                         projects.append(info)
                 except:
                     if settings.DEBUG:
@@ -264,6 +307,7 @@ class ProjectService:
             with open(info_path, 'r', encoding='utf-8-sig') as f:
                 info = json.load(f)
                 info['name'] = name
+                info['display_name'] = self._display_name_of(info, name)
                 info['path'] = project_path
                 self.current_project = info
                 
@@ -379,6 +423,42 @@ class ProjectService:
                     raise
                 return False
         return False
+
+    @action("project.rename_project",
+             description="重命名项目的显示名称（不移动磁盘目录）。\n- project_name：项目目录名（项目唯一标识）\n- new_name：新的显示名\n- 仅更新 project_info.json 的 display_name 字段，项目目录、图片、标注、版本与历史记录均保持不变\n- 校验：空名、首尾空格、超长、非法字符、与现有项目重名（大小写不敏感）\n- 返回 {status, message, project_name, display_name, changed}",
+             category="项目", params={"project_name": "str", "new_name": "str"}, scope="agent")
+    def rename_project(self, project_name="", new_name=""):
+        """只改显示名、不改磁盘目录（纯数据操作）。"""
+        if not project_name:
+            return {"status": "error", "message": "项目名称不能为空"}
+        info_path = os.path.join(self.base_dir, project_name, "project_info.json")
+        if not os.path.exists(info_path):
+            return {"status": "error", "message": "项目不存在: %s" % project_name}
+
+        display_name, error = self._validate_display_name(project_name, new_name)
+        if error:
+            return {"status": "error", "message": error}
+
+        old_name = self._display_name_of(self._read_project_info(project_name), project_name)
+        if display_name == old_name:
+            return {"status": "success", "message": "项目名称未变化",
+                    "project_name": project_name, "display_name": display_name, "changed": False}
+
+        self._update_project_info(project_name, {"display_name": display_name})
+
+        # 回读确认已落盘（写盘失败时不返回假成功）
+        if self._display_name_of(self._read_project_info(project_name), project_name) != display_name:
+            return {"status": "error", "message": "项目名称写入失败"}
+
+        # 当前打开的项目被改名：同步内存中的项目信息。目录名仍是唯一标识，
+        # settings.current_project_name / output_dir 保持指向同一目录，重启后
+        # 由 project_info.json 的 display_name 恢复显示名，不会回落到旧名。
+        if self.current_project and self.current_project.get('name') == project_name:
+            self.current_project['display_name'] = display_name
+
+        self._publish_projects_changed("renamed", project_name)
+        return {"status": "success", "message": "项目已重命名为 %s" % display_name,
+                "project_name": project_name, "display_name": display_name, "changed": True}
 
     def _write_json_safely(self, file_path, data):
         """Safely write JSON to a file with retries and atomic replacement."""

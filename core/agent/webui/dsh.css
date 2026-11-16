@@ -132,7 +132,9 @@ body {
   overflow-x: hidden;
   padding: 18px 18px 8px;
 }
-#chat { display: flex; flex-direction: column; gap: 22px; }
+/* 22px 原为「每条消息一个段」的间距;工具行并进同一气泡后,保留 16px 足够区分
+ * 用户提问 / 正文 / 工具组,同时不再让单行内容撑出一整屏的空白。 */
+#chat { display: flex; flex-direction: column; gap: 16px; }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: #545557; border-radius: 3px; }
@@ -188,7 +190,7 @@ body {
 .msg-act:hover { color: var(--text-2); }
 
 /* ---------- 助手消息:平铺正文流 ---------- */
-.msg-assistant { display: flex; flex-direction: column; gap: 14px; color: var(--text-1); }
+.msg-assistant { display: flex; flex-direction: column; gap: 10px; color: var(--text-1); }
 .msg-system {
   text-align: center;
   color: var(--text-4);
@@ -261,6 +263,9 @@ body {
 
 /* ---------- 行内折叠行(ReasoningRow / ToolRow 同构) ---------- */
 .fold-row { display: flex; flex-direction: column; }
+/* 连续的工具/思考行:行高已含 3px 内边距,再把行距收到 5px,
+ * 让一串工具调用像清单而不是一段段独立气泡(否则一行内容占 50px 高度)。 */
+.msg-assistant > .fold-row + .fold-row { margin-top: -5px; }
 .fold-head {
   position: relative;
   display: flex;
@@ -319,6 +324,9 @@ body {
 .fold-row[data-state="error"] .fold-summary,
 .fold-row[data-state="error"] .fold-suffix,
 .fold-row[data-state="error"] .fold-title { color: var(--error); }
+/* 未收到回执：中性提示，不当作错误 */
+.fold-row[data-state="unknown"] .fold-summary,
+.fold-row[data-state="unknown"] .fold-suffix { color: var(--text-3); }
 
 /* running 扫光(DSH 原样) */
 .fold-row[data-state="running"] .fold-head:after {

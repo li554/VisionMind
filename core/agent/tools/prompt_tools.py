@@ -119,19 +119,20 @@ class GetActivePromptsTool(Tool):
 
 class ToolSearchAgent(Tool):
     read_only = True
-    """工具搜索子 Agent — 语义搜索可用的 action（LLM 语义匹配，关键词回退）
+    """工具搜索 — 全量能力索引的确定性检索（本地 BM25，无额外 LLM 调用）
 
-    与 IntentAgent 同属子 Agent 模式：
-    - 不创建独立 LLM 实例，通过 QApplication 反查主 Agent 的 LLM 引用
-    - LLM 调用复用 message_compressor._call_llm
-    - 独立上下文，不继承主 Agent 对话历史
+    旧实现优先调用子 LLM 做语义匹配，每次搜索都是一次额外 LLM 请求（延迟 + 429 风险），
+    且只在“按分类/关键词命中的候选集”里搜。现在直接复用 CapabilityIndex：
+    - 候选集 = 全部 scope=agent 工具（与 build_tools 使用同一索引，口径一致）
+    - 纯本地检索、确定性、零网络
+    - 返回结果带完整参数签名，activate_tools 后下一轮即可获得完整 schema
     """
 
     name = "search_tools"
     description = (
-        "语义搜索所有可调用的工具（action）。当你需要的工具不在当前可用列表中时，"
-        "用自然语言描述你想完成的操作，本工具通过 LLM 语义匹配找到最合适的工具。"
-        "找到后调用 activate_tools 激活所需工具。"
+        "按自然语言描述检索工具并返回完整参数说明（本地全量检索，无需网络）。"
+        "本轮工具列表已包含全部工具（精简 schema）；需要某个工具的详细参数说明时用本工具，"
+        "或直接 activate_tools 激活。"
     )
     parameters = {
         "type": "object",
@@ -152,28 +153,48 @@ class ToolSearchAgent(Tool):
         # 兼容旧调用方式（keywords 参数）
         search_text = query or keywords
         from core.common.action_registry import ActionRegistry
+        from core.agent.tool_index import CapabilityIndex
 
         registry = ActionRegistry.instance()
-        all_metas = registry.list_actions()
+        index = CapabilityIndex.instance().ensure(registry)
 
-        # 仅暴露 scope="agent" 的 action
-        matched = [m for m in all_metas if m.scope == "agent"]
+        if not search_text and not category:
+            # 无查询：给出能力目录概览（按分类计数 + 前几个工具名）
+            groups = {}
+            for entry in index.entries():
+                groups.setdefault(entry.category or "其他", []).append(entry.display_name)
+            lines = [f"共 {len(index.entries())} 个可用工具（系统提示词末尾有全量目录）："]
+            for cat in sorted(groups):
+                names = groups[cat]
+                lines.append(f"- {cat}（{len(names)}）：{', '.join(names[:8])}"
+                             + (" …" if len(names) > 8 else ""))
+            return "\n".join(lines)
 
-        # 分类过滤
-        if category:
-            matched = [m for m in matched if m.category == category]
+        results = index.search(search_text or "", limit=10, category_filter=category)
+        if not results:
+            return ("未检索到高相关工具。请参考系统提示词末尾的「可用工具目录」"
+                    "换用目录里的工具名，或换一种描述再检索。")
 
-        if not matched:
-            return "未找到匹配工具。"
-
-        # 优先 LLM 语义检索（子 Agent 单次调用，不继承主 Agent 上下文）
-        if search_text:
-            llm_result = self._llm_semantic_search(search_text, matched, registry)
-            if llm_result is not None:
-                return llm_result
-
-        # 回退：关键词匹配（LLM 不可用或查询为空时）
-        return self._keyword_search(search_text, matched, registry)
+        lines = [f"检索到 {len(results)} 个相关工具（本地 BM25 检索，按相关度排序）：\n"]
+        for i, (entry, score) in enumerate(results, 1):
+            param_parts = []
+            for pname, pdef in entry.params.items():
+                ptype = "string"
+                try:
+                    prop = registry._parse_param_schema(pdef)
+                    ptype = prop.get("type", "string")
+                except Exception:
+                    pass
+                param_parts.append(f"{pname}: {ptype}")
+            params_str = ", ".join(param_parts)
+            desc = (entry.description or "").replace("\n", " ")
+            lines.append(f"{i}. {entry.display_name}({params_str}) — {desc}")
+        lines.append("")
+        lines.append(
+            "提示：可直接调用检索结果里的工具名；若本轮工具列表没有它的完整参数说明，"
+            "先 activate_tools([\"工具名\"]) 激活，下一轮即可看到完整参数。"
+        )
+        return "\n".join(lines)
 
     # ====== LLM 语义检索 ======
 
@@ -294,25 +315,103 @@ class ToolSearchAgent(Tool):
 
     # ====== 关键词回退 ======
 
-    def _keyword_search(self, keywords: str, matched, registry) -> str:
-        """关键词匹配（LLM 不可用时的回退策略）。"""
-        if keywords:
-            kw_list = [k.lower() for k in keywords.split() if k.strip()]
-            if kw_list:
-                filtered = []
-                for m in matched:
-                    name_lower = m.name.lower()
-                    desc_lower = (m.description or "").lower()
-                    if any(kw in name_lower or kw in desc_lower for kw in kw_list):
-                        filtered.append(m)
-                matched = filtered
+    # 中文自然语言 → 工具名/描述中的英文术语映射，保证"中文描述找工具"能命中
+    _SYNONYMS = {
+        "图片": ["image", "images", "picture"],
+        "图像": ["image", "images"],
+        "搜索": ["search", "find", "query"],
+        "查找": ["search", "find"],
+        "查找图片": ["search_images"],
+        "切换": ["select", "switch", "change"],
+        "选择": ["select", "choose"],
+        "打开": ["open", "select", "load"],
+        "标注": ["annotation", "annotate", "label"],
+        "框": ["rect", "bbox", "box"],
+        "画框": ["draw_rect"],
+        "分割": ["segment", "mask", "polygon"],
+        "示例": ["example"],
+        "提示词": ["prompt"],
+        "类别": ["category", "label"],
+        "项目": ["project"],
+        "划分": ["split", "dataset"],
+        "导出": ["export"],
+        "版本": ["version"],
+        "模型": ["model"],
+        "保存": ["save"],
+        "删除": ["delete", "remove"],
+        "刷新": ["refresh"],
+        "显示": ["visibility", "toggle", "show"],
+        "隐藏": ["hidden", "visibility"],
+        "精修": ["refine"],
+        "放大": ["zoom"],
+        "聚焦": ["focus", "zoom"],
+        "导航": ["navigate", "switch"],
+        "状态": ["state", "status"],
+        "统计": ["stats", "count"],
+    }
 
-        if not matched:
-            return (
-                "未找到匹配工具。建议使用更宽泛的关键词，"
-                "或调用 search_tools() 不带参数查看所有工具。"
-            )
-        return self._format_results(matched, registry, keywords, semantic=False)
+    @classmethod
+    def _tokenize(cls, text: str):
+        """把中英文混合查询拆成检索词：英文单词 + 中文二元组 + 同义词扩展。"""
+        import re
+
+        text = (text or "").lower()
+        tokens = set()
+        for w in re.findall(r"[a-z_][a-z0-9_]{1,}", text):
+            tokens.add(w)
+        for zh in re.findall(r"[\u4e00-\u9fff]+", text):
+            tokens.add(zh)
+            for i in range(len(zh) - 1):
+                tokens.add(zh[i:i + 2])
+        for zh, ens in cls._SYNONYMS.items():
+            if zh in text:
+                tokens.update(ens)
+        return [t for t in tokens if t]
+
+    def _keyword_search(self, keywords: str, matched, registry) -> str:
+        """本地关键词兜底检索（LLM 语义检索不可用时的唯一保障）。
+
+        打分规则：工具名命中权重最高，其次类别，最后描述；中文按二元组 + 同义词扩展匹配。
+        即使全部不命中，也返回按类别整理的工具清单，绝不返回空结果。
+        """
+        tokens = self._tokenize(keywords)
+
+        if not tokens:
+            return self._format_results(matched, registry, keywords, semantic=False)
+
+        scored = []
+        for m in matched:
+            name_lower = (m.name or "").lower()
+            desc_lower = (m.description or "").lower()
+            cat_lower = (getattr(m, "category", "") or "").lower()
+            score = 0
+            for t in tokens:
+                if t in name_lower:
+                    score += 5
+                if t in cat_lower:
+                    score += 2
+                if t in desc_lower:
+                    score += 1
+            if score > 0:
+                scored.append((score, m))
+
+        if scored:
+            scored.sort(key=lambda x: (-x[0], x[1].name))
+            return self._format_results([m for _, m in scored[:10]], registry, keywords, semantic=False)
+
+        # 完全没命中：按类别给出工具清单，保证模型仍能看到可选项
+        groups = {}
+        for m in matched:
+            groups.setdefault(getattr(m, "category", "其他") or "其他", []).append(m)
+        lines = [f"没有与「{keywords}」直接匹配的工具，以下是按类别整理的可调用工具：\n"]
+        for cat, metas in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            names = [self._get_display_name(self._find_full_name(registry, m.name)) for m in metas[:12]]
+            lines.append(f"- {cat}（{len(metas)} 个）：{', '.join(names)}")
+        lines.append("")
+        lines.append(
+            "提示：可换用更具体的中文描述再搜一次，或调用 activate_tools(tool_names=[...]) 直接激活上面列出的工具。"
+        )
+        return "\n".join(lines)
 
     # ====== 通用工具方法 ======
 
@@ -352,13 +451,13 @@ class ToolSearchAgent(Tool):
 
 class ActivateToolsTool(Tool):
     read_only = True
-    """显式激活工具，使其在下一轮对话中可用"""
+    """加载工具的完整参数说明（工具本身默认全部可见，仅 schema 为精简版）"""
 
     name = "activate_tools"
     description = (
-        "激活指定的工具，使其在下一轮对话中可用。"
-        "当你需要使用当前不在活跃集中的工具时，先激活它。"
-        "使用 search_tools 查找工具名称。"
+        "加载指定工具的**完整参数说明**到下一轮工具列表。"
+        "默认工具列表已包含全部工具（精简 schema：参数名/类型/枚举）；"
+        "当需要某工具的详细参数含义、默认值或复杂用法时，用它激活。"
     )
     parameters = {
         "type": "object",
@@ -406,9 +505,9 @@ class ActivateToolsTool(Tool):
                 callable_name = display_name_fn(name)
                 lines.append(f"- {callable_name}: {desc}")
             lines.append(
-                "这些工具将在下一轮对话中可用。"
+                "这些工具的完整参数说明将在下一轮对话中加载（工具本体当前已可直接调用）。"
                 "下一轮请直接用上方列出的工具名（'-' 后、冒号前的名称）调用，"
-                "不要带插件前缀，也不要在本轮调用。")
+                "不要带插件前缀。")
 
         if ui_only:
             lines.append(

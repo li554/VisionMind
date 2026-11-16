@@ -6,7 +6,7 @@ from ultralytics import YOLO
 from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
 from .base import ModelInterface
 from .registry import register_model
-from ..utils import _cleanup_runs, _ultralytics_runs_dir
+from ..utils import _ultralytics_runs_dir
 
 @register_model("yoloe-26x", img_size=640, weight_path_key="yoloe_26x_path", category="yoloe26", role="example")
 @register_model("yoloe-26n", img_size=640, weight_path_key="yoloe_26n_path", category="yoloe26", role="example")
@@ -69,7 +69,6 @@ class YOLOEWrapper(ModelInterface):
                 name="predict",
                 exist_ok=True
             )
-        _cleanup_runs()
         return results
 
     def release(self):

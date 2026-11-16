@@ -29,6 +29,10 @@ class DashboardService:
     def delete_project(self, project_name):
         return self.service.delete_project(project_name)
 
+    def rename_project(self, project_name, new_name):
+        """转发到 ProjectService.rename_project（只改显示名，不改磁盘目录）。"""
+        return self.service.rename_project(project_name, new_name)
+
     def create_project(self, name, task_type):
         return self.service.create_project(name, task_type)
 

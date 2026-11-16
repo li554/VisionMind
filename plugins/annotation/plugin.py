@@ -26,6 +26,7 @@ class AnnotationPlugin(IPlugin):
         ctx.register_interface(self.interface, "TAG", "手动标注", order=2)
         self.interface.set_event_bus(ctx.event_bus)
         self.interface.manual.set_event_bus(ctx.event_bus)
+        self._ctx = ctx
         # 声明响应的统一状态事件（核心 StateRouter 统一接收 app:state_changed 后按 type 分发）
         self._handlers = {
             StateType.IMAGE_CHANGED:       self.interface.on_annotation_image_changed,
@@ -54,3 +55,21 @@ class AnnotationPlugin(IPlugin):
     def on_project_changed(self, project_info):
         if hasattr(self.interface, 'set_project'):
             self.interface.set_project(project_info)
+        # Agent 或对话框选项目后，把主窗口切到标注界面，让用户看见操作过程。
+        # 启动恢复项目走 AnnotationInterface.init_project() 直连 set_project，不经过本事件，因此不会误切。
+        self._ensure_visible()
+
+    def _ensure_visible(self):
+        """当前页不是标注界面时切过去（已在标注界面则什么都不做）。"""
+        ctx = getattr(self, "_ctx", None)
+        if ctx is None or self.interface is None:
+            return
+        try:
+            main_window = getattr(ctx, "_main_window", None)
+            stack = getattr(main_window, "stackedWidget", None)
+            if stack is not None and stack.currentWidget() is self.interface:
+                return
+            ctx.switch_to(self.interface)
+            print("[AnnotationPlugin] 已切换到标注界面")
+        except Exception as exc:  # 导航失败不应影响项目加载
+            print(f"[AnnotationPlugin] 切换标注界面失败: {exc}")

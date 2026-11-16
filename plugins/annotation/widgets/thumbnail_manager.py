@@ -15,7 +15,45 @@ from collections import OrderedDict
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot, Qt, QSize
 from PySide6.QtGui import QPixmap, QImage, QImageReader, QPainter
 
+from .decode_memory import (
+    acquire_big_frame_slot,
+    estimate_frame_bytes,
+    has_room_for,
+    is_big_frame,
+    release_big_frame_slot,
+)
+
 _CACHE_LIMIT = 800  # 最多缓存的缩略图条数
+
+
+def _pil_thumbnail(path: str, size: QSize):
+    """Qt 解不出来的超大图（整帧超过 256 MiB）用 PIL 取缩略图。
+
+    缩略图池默认 8 个并发线程；PNG/BMP/TIFF 即使 setScaledSize 也会先分配
+    整帧，8 张 48M px 的图同时解码就是 ~1.5 GiB 瞬时分配 —— 这是
+    "连续切换超大图闪退"（std::bad_alloc → abort → 0xC0000409）的关键一环。
+    """
+    try:
+        from PIL import Image
+        # 缩略图不值得为 108M px 的图一次性申请 ~1 GiB：内存紧张时放弃，
+        # 列表保留占位图标（画布仍会按需解码显示）。
+        frame = QImageReader(path).size()
+        if frame.isValid() and not has_room_for(
+            estimate_frame_bytes(frame.width(), frame.height()) * 2
+        ):
+            print(f"[ThumbnailManager] 内存不足，跳过超大图缩略图: {path}")
+            return QImage()
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(path) as im:
+            im.draft("RGB", (size.width(), size.height()))
+            im = im.convert("RGB")
+            im.thumbnail((size.width(), size.height()), Image.LANCZOS)
+            width, height = im.size
+            data = im.tobytes("raw", "RGB")
+            return QImage(data, width, height, 3 * width, QImage.Format_RGB888).copy()
+    except Exception as exc:
+        print(f"[ThumbnailManager] PIL 缩略图回退失败 {path}: {exc}")
+        return QImage()
 
 
 class _TaskSignals(QObject):
@@ -40,11 +78,23 @@ class _ThumbnailTask(QRunnable):
                 reader = QImageReader(self.path)
                 reader.setAutoTransform(True)
                 src = reader.size()
+                image = QImage()
                 if src.isValid() and src.width() > 0 and src.height() > 0:
-                    # 读取时先做快速降采样，控制解码内存（QSize.scaled 无质量参数）
-                    reader.setScaledSize(
-                        src.scaled(self.size, Qt.AspectRatioMode.KeepAspectRatio))
-                image = reader.read()
+                    big_frame = is_big_frame(src.width(), src.height())
+                    if big_frame and not acquire_big_frame_slot():
+                        return  # 等锁超时：放弃这张缩略图（finally 仍会 emit done）
+                    try:
+                        # 读取时先做快速降采样，控制解码内存
+                        # （QSize.scaled 无质量参数）
+                        reader.setScaledSize(
+                            src.scaled(self.size, Qt.AspectRatioMode.KeepAspectRatio))
+                        image = reader.read()
+                        if image.isNull():
+                            # Qt 整帧分配超限（PNG/BMP/TIFF 无按比例解码能力）
+                            image = _pil_thumbnail(self.path, self.size)
+                    finally:
+                        if big_frame:
+                            release_big_frame_slot()
                 if not image.isNull():
                     # 等比缩放后居中填充到目标正方形，保证列表里每个缩略图
                     # 占用相同的像素宽，图像名因此能保持左对齐

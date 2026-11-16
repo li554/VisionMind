@@ -36,7 +36,7 @@ nodes:
     type: AutoAnnotateNode
     identifier: detection
     properties:
-      model_type: trtsam3
+      model_type: sam3
       annotation_mode: 基于示例
       text_prompt: ''
       confidence: 50

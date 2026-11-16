@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .base import ModelInterface, MockBoxes, MockMasks, MockResults
 from .registry import get_registry, ModelType, register_model
+from ..utils import configure_ultralytics_runs_dir
 
 # 自动扫描并导入所有 Wrapper 类
 _wrapper_classes = {}
@@ -22,11 +23,14 @@ for _f in _models_dir.glob("*_wrapper.py"):
     except Exception as e:
         print(f"[models] 加载 {_module_name} 失败: {e}")
 
+# Ultralytics 的 Predictor 构造时会建 runs/ 输出目录（即使 save=False），
+# 这里统一打补丁：get_save_dir 只算路径、不建目录，项目目录不会再冒出 runs/。
+configure_ultralytics_runs_dir()
+
 # 便捷别名
 SAMWrapper = _wrapper_classes.get("SAMWrapper")
 SAM2Wrapper = _wrapper_classes.get("SAM2Wrapper")
 HQSAMWrapper = _wrapper_classes.get("HQSAMWrapper")
-TRTSAMWrapper = _wrapper_classes.get("TRTSAMWrapper")
 YOLOEWrapper = _wrapper_classes.get("YOLOEWrapper")
 SAM3Wrapper = _wrapper_classes.get("SAM3Wrapper")
 FSWrapper = _wrapper_classes.get("FSWrapper")

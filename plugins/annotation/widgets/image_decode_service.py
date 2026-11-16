@@ -38,6 +38,16 @@ import traceback
 from PySide6.QtCore import QObject, QRunnable, QSize, QThreadPool, Signal
 from PySide6.QtGui import QImage, QImageReader
 
+from .decode_memory import (
+    acquire_big_frame_slot,
+    available_physical_bytes,
+    estimate_frame_bytes,
+    has_room_for,
+    human_mib,
+    is_big_frame,
+    release_big_frame_slot,
+)
+
 
 class _DecodeSignals(QObject):
     """工作线程 → GUI 线程的信号载体。
@@ -92,17 +102,45 @@ class _DecodeTask(QRunnable):
                 self._fail("图片尺寸无效")
                 return
 
-            # 超大图按比例降采样（Proxy），控制单帧内存
-            scale = 1.0
-            if width > self._max_dim or height > self._max_dim:
-                scale = self._max_dim / float(max(width, height))
-                reader.setScaledSize(QSize(max(1, int(width * scale)),
-                                           max(1, int(height * scale))))
-
-            image = reader.read()
-            if image is None or image.isNull():
-                self._fail("图片解码失败（数据损坏或内存不足）")
+            # 大图整帧分配走进程级串行闸门：PNG/BMP/TIFF 的 handler 即使
+            # setScaledSize 也会先分配整帧，画布 3 并发 + 缩略图 8 并发同时
+            # 申请会触发 std::bad_alloc → terminate → abort（0xC0000409 闪退）。
+            big_frame = is_big_frame(width, height)
+            if big_frame and not acquire_big_frame_slot(
+                is_stale=lambda: not self._is_current()
+            ):
+                # 等锁期间用户已切走（或等锁超时）：这张图不再需要，直接放弃
                 return
+            try:
+                # 超大图按比例降采样（Proxy），控制单帧内存
+                scale = 1.0
+                if width > self._max_dim or height > self._max_dim:
+                    scale = self._max_dim / float(max(width, height))
+                    reader.setScaledSize(QSize(max(1, int(width * scale)),
+                                               max(1, int(height * scale))))
+
+                image = reader.read()
+                if image is None or image.isNull():
+                    # Qt 拒绝（整帧 > 256 MiB）或解码失败：用 PIL 回退，
+                    # 它对同尺寸整帧只需 3 字节/像素，且能按目标尺寸压缩。
+                    need = estimate_frame_bytes(width, height) * 2
+                    if not has_room_for(need):
+                        self._fail(
+                            f"图片过大，已跳过解码（{width}x{height} 约需 "
+                            f"{human_mib(need)} 内存，当前可用 "
+                            f"{human_mib(available_physical_bytes())}）"
+                        )
+                        return
+                    image = self._decode_with_pillow(max(1, int(self._max_dim)))
+                    if image is None or image.isNull():
+                        self._fail(
+                            f"图片解码失败（{width}x{height}，整帧约需 "
+                            f"{human_mib(estimate_frame_bytes(width, height))}）"
+                        )
+                        return
+            finally:
+                if big_frame:
+                    release_big_frame_slot()
 
             # 解码是长耗时步骤，期间用户很可能又切图了：丢弃结果，不再占用主线程
             if not self._is_current():
@@ -114,6 +152,34 @@ class _DecodeTask(QRunnable):
             print(f"[ImageDecodeService] 解码异常 {self._path}: {exc}")
             traceback.print_exc()
             self._fail(str(exc))
+
+    def _decode_with_pillow(self, max_dim):
+        """Qt 解码失败时的 PIL 回退（超大 PNG/TIFF 的主要出路）。
+
+        Qt 的 PNG/BMP/TIFF handler 没有 JPEG 那样的按比例解码能力：整帧
+        超过 QImageIOHandler 的 256 MiB 分配上限时它直接返回空图。PIL 用
+        3 字节/像素的 RGB 缓冲，配合 thumbnail 压到显示尺寸后转 QImage。
+        只在"整帧超限/解码失败"时调用，因此不会影响普通图片的性能。
+        """
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        try:
+            Image.MAX_IMAGE_PIXELS = None  # 工业大图常见，不用默认的解压炸弹阈值
+            with Image.open(self._path) as im:
+                # draft 对 JPEG 生效：直接按 1/2^n 解码，省掉整帧分配
+                im.draft("RGB", (max_dim, max_dim))
+                im = im.convert("RGB")
+                im.thumbnail((max_dim, max_dim), Image.LANCZOS)
+                width, height = im.size
+                data = im.tobytes("raw", "RGB")
+                # QImage 不会持有 Python bytes 的生命周期，必须 copy() 脱离
+                return QImage(data, width, height, 3 * width,
+                              QImage.Format_RGB888).copy()
+        except Exception as exc:
+            print(f"[ImageDecodeService] PIL 回退失败 {self._path}: {exc}")
+            return None
 
     def _fail(self, message):
         """只在仍是当前代次时上报失败，避免快速切图时刷屏。"""

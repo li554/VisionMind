@@ -192,6 +192,12 @@ class MainWindow(FramelessWindow):
         self._plugin_interfaces = {}
         self._ordered_widgets = []
         self._streaming_assistant = False
+        # 用户已点「停止」：此后到达的流式 token 一律丢弃，避免停止后界面
+        # 继续打印内容、甚至在侧栏新建一条幽灵回复气泡。
+        self._ai_stop_requested = False
+        # Agent 忙时选择的模型/提供商：先记下，等当前任务结束再真正重建 Agent
+        # （旧实现直接 return，配置虽已改但正在跑的 LLM 仍是旧模型 → 「切换无效」）
+        self._ai_pending_model = None  # (provider_id, model)
         self._pending_tool_blocks: dict = {}  # 工具名 -> 未回结果的工具块队列
 
     def closeEvent(self, event):
@@ -598,7 +604,12 @@ class MainWindow(FramelessWindow):
             self._init_ai_agent()
 
     def _init_ai_agent(self):
-        """初始化 AI Agent（首次打开侧栏时）"""
+        """初始化 AI Agent（首次打开侧栏时）。
+
+        Base URL 写错（典型：漏写 IPv6 方括号的 http://::1]）时 openai/httpx
+        在构造客户端就抛 InvalidURL；异常若冒到 Qt 槽函数，表现为点侧栏按钮
+        程序直接退出。这里兜住并回落到侧栏提示。
+        """
         from core.common.ai_providers import get_active_credentials
         api_key, base_url, model = get_active_credentials()
 
@@ -606,13 +617,32 @@ class MainWindow(FramelessWindow):
             self._ai_sidebar.add_message("system", "请先在系统配置中设置 API Key。")
             return
 
-        self._ai_agent.initialize(api_key, base_url, model, main_window=self)
+        try:
+            self._ai_agent.initialize(api_key, base_url, model, main_window=self)
+        except Exception as e:  # noqa: BLE001 - 初始化失败必须回落到 UI 提示
+            self._report_ai_init_error(e, base_url)
+            return
+
         self._ai_sidebar.set_model(model)
 
         # 连接操作记录器
         from core.agent.operation_logger import OperationLogger
         self._op_logger = OperationLogger.instance()
         print("[MainWindow] AI Agent 初始化完成，action 队列定时器已启动")
+
+    def _report_ai_init_error(self, exc: Exception, base_url: str = ""):
+        """初始化失败时提示到侧栏，而不是让异常冒到 Qt 槽函数里。"""
+        print(f"[MainWindow] AI Agent 初始化失败: {type(exc).__name__}: {exc}")
+        if "NO_PROXY" in str(exc) or "ProxyError" in type(exc).__name__:
+            hint = ("代理环境变量 NO_PROXY/HTTP_PROXY 配置有误"
+                    "（NO_PROXY 里的 IPv6 写 ::1，不要写 [::1]）")
+        else:
+            hint = "请在「系统配置 → AI 提供商」中检查 Base URL"
+        if base_url and "Base URL" in hint:
+            hint += f"（当前：{base_url}；示例：http://127.0.0.1:8000/v1 或 http://[::1]:8000/v1）"
+        self._ai_sidebar.add_message(
+            "system", f"AI Agent 初始化失败：{exc}\n{hint}。"
+        )
 
     def _on_sidebar_model_selected(self, provider_id: str, model: str):
         """对话框模型下拉切换（跨提供商即时生效）：重建 Agent 并更新激活配置。"""
@@ -631,16 +661,36 @@ class MainWindow(FramelessWindow):
             )
             return
         if self._ai_agent.is_busy():
+            self._ai_pending_model = (provider_id, model)
             self._ai_sidebar.add_message(
-                "system", "Agent 正在执行任务，模型将在当前任务结束后切换。"
+                "system", f"Agent 正在执行任务，将在任务结束后切换到「{model}」。"
             )
             return
-        self._ai_agent.initialize(
-            p.get("api_key", ""), p.get("base_url", "https://api.deepseek.com"),
-            model, main_window=self,
-        )
+        base_url = p.get("base_url", "https://api.deepseek.com")
+        try:
+            self._ai_agent.initialize(
+                p.get("api_key", ""), base_url, model, main_window=self,
+            )
+        except Exception as e:  # noqa: BLE001 - 同上：切换失败不能崩 UI
+            self._report_ai_init_error(e, base_url)
+            return
         self._ai_sidebar.set_model(model)
         print(f"[MainWindow] 已切换提供商「{p.get('name')}」/ 模型 {model}")
+
+    def _apply_pending_model_switch(self):
+        """任务结束后补做等待中的模型切换（见 _on_sidebar_model_selected）。"""
+        pending = getattr(self, "_ai_pending_model", None)
+        if not pending:
+            return
+        self._ai_pending_model = None
+        if self._ai_agent.is_busy():
+            self._ai_pending_model = pending
+            return
+        provider_id, model = pending
+        try:
+            self._on_sidebar_model_selected(provider_id, model)
+        except Exception as e:
+            print(f"[MainWindow] 补做模型切换失败: {e}")
 
     def set_event_bus(self, bus):
         """把事件总线转发给 AI 侧栏(供 chat.reference_added 订阅)。"""
@@ -673,6 +723,7 @@ class MainWindow(FramelessWindow):
 
         # 重置流式状态
         self._streaming_assistant = False
+        self._ai_stop_requested = False
         self._ai_sidebar.show_exec_status("分析任务中...")
         self._ai_agent.chat(text)
 
@@ -760,6 +811,9 @@ class MainWindow(FramelessWindow):
         """流式接收 LLM token"""
         if not token:
             return
+        if self._ai_stop_requested:
+            # 停止请求之后到达的 token（流式尾部 / 取消前的残余块）全部丢弃
+            return
         if not token.strip() and not self._streaming_assistant:
             # 尚未开始回复的孤立空白 token(如工具调用轮次的换行符)不建气泡
             return
@@ -774,11 +828,14 @@ class MainWindow(FramelessWindow):
     def _on_ai_response(self, response: str):
         """收到 AI 完整回复 — 仅用于最终完成"""
         self._streaming_assistant = False
+        self._ai_stop_requested = False
         self._ai_sidebar.show_thinking(False)
         self._ai_sidebar.finalize_assistant()
         self._ai_sidebar.hide_exec_status()
+        self._flush_pending_tool_blocks()
         if hasattr(self._ai_sidebar, "mark_turn_finished"):
             self._ai_sidebar.mark_turn_finished()
+        self._apply_pending_model_switch()
         # 计划模式下回复结束 → 提交计划审批(执行 / 继续修改)
         self._maybe_show_plan_approval()
 
@@ -786,11 +843,14 @@ class MainWindow(FramelessWindow):
     def _on_ai_stopped(self):
         """worker 因用户停止而退出 — 确保 UI 状态已清理"""
         self._streaming_assistant = False
+        self._ai_stop_requested = False
         self._ai_sidebar.show_thinking(False)
         self._ai_sidebar.finalize_assistant()
         self._ai_sidebar.hide_exec_status()
+        self._flush_pending_tool_blocks()
         if hasattr(self._ai_sidebar, "mark_turn_finished"):
             self._ai_sidebar.mark_turn_finished()
+        self._apply_pending_model_switch()
 
     @Slot(dict)
     def _on_intent_analysis(self, result: dict):
@@ -871,17 +931,23 @@ class MainWindow(FramelessWindow):
         """AI 调用出错"""
         print(f"[AI 错误] {error}")
         self._streaming_assistant = False
+        self._ai_stop_requested = False
         self._ai_sidebar.show_thinking(False)
         self._ai_sidebar.finalize_assistant()
         self._ai_sidebar.hide_exec_status()
+        self._flush_pending_tool_blocks()
         if hasattr(self._ai_sidebar, "mark_turn_finished"):
             self._ai_sidebar.mark_turn_finished()
         self._ai_sidebar.add_message("system", f"错误: {error}")
+        self._apply_pending_model_switch()
 
     @Slot()
     def _on_ai_stop(self):
         """用户点击停止按钮"""
-        # 请求 agent 停止当前 worker（在下一个工具调用前退出）
+        # 先置 UI 侧闸门：停止后到达的流式 token 直接丢弃。
+        self._ai_stop_requested = True
+        # 请求 agent 停止当前 worker：停止事件同时是 LLM 流的取消通道，
+        # 流式循环收到下一个 chunk 就会关流并抛 KeyboardInterrupt。
         if hasattr(self, '_ai_agent') and self._ai_agent:
             self._ai_agent.stop()
         # 立即更新 UI 状态（worker 退出后会通过 stopped 信号再次确认）
@@ -938,6 +1004,30 @@ class MainWindow(FramelessWindow):
             self._ai_sidebar.update_tool_status(block, status="success", output=display)
         else:
             self._ai_sidebar.update_tool_status(tool_name, status="success", output=display)
+
+    def _flush_pending_tool_blocks(self):
+        """轮次结束：把没等到回执的工具块收尾成中性状态并清空队列。
+
+        没收到回执不等于执行失败(工具可能已执行成功但回执丢失，或轮次被中断)，
+        所以只标记为 unknown，既不显示成红色错误，也不把残留块留给下一轮同名
+        工具的结果去错配。
+        """
+        pending = getattr(self, "_pending_tool_blocks", None)
+        if not pending:
+            return
+        leftovers = 0
+        for blocks in pending.values():
+            for block in blocks:
+                leftovers += 1
+                try:
+                    self._ai_sidebar.update_tool_status(
+                        block, status="unknown", output="未收到该工具的执行回执，实际结果未知。"
+                    )
+                except Exception as exc:  # 收尾失败不应影响轮次结束
+                    print(f"[AI 工具结果] 收尾残留工具块失败: {exc}")
+        pending.clear()
+        if leftovers:
+            print(f"[AI 工具结果] 轮次结束，{leftovers} 个工具块未收到回执，已标为 unknown")
 
     @Slot(str, object)
     def _on_ask_user_requested(self, questions_json: str, respond):

@@ -5,9 +5,10 @@ import cv2
 import gc
 import torch
 import sys
+import threading
 from typing import List, Dict, Any, Optional
 import time
-from .path_resolver import get_path, get_dir, get_url, get_all_download_urls, get_weights_dir, _PROJECT_ROOT
+from .path_resolver import get_path, get_dir, get_url, get_all_download_urls, get_weights_dir
 from .utils import merge_multi_contours
 
 from .models import (
@@ -118,6 +119,60 @@ class ModelFactory:
             return cls._custom_roles[model_type] == "plain"
         info = get_registry().get(model_type)
         return bool(info and info["role"] == "plain")
+
+    # 模型家族 → 注册类别。用于把"名字长得像 SAM"的权重归回它真正的家族：
+    # sam3 系列的微调权重（sam3_ftt.pt / sam3_finetune.pth）常被当成交互式
+    # 点选模型，实际 SAM3 是文本/示例提示推理模型（注册表里 role=example）。
+    # 顺序即优先级，"sam3" 必须排在 "sam2"/"sam" 之前，"fs_" 前缀最优先。
+    ROLE_ALIASES = {"example": "auto"}
+
+    FAMILY_HINTS = (
+        ("fs_", "fssam"),
+        ("sam3", "sam3"),
+        ("sam2_onnx", "sam2_onnx"),
+        ("sam2", "sam2"),
+        ("hqsam_onnx", "hqsam_onnx"),
+        ("hqsam", "hqsam"),
+        ("mobilesam", "sam_onnx"),
+        ("sam_onnx", "sam_onnx"),
+        ("yoloe", "yoloe26"),
+        ("vitmatte", "refine"),
+        ("cascadepsp", "refine"),
+        ("hybrid", "refine"),
+        ("yolo", "yolo_trained"),
+        ("sam", "sam"),
+    )
+
+    @classmethod
+    def role_for_category(cls, category: str) -> Optional[str]:
+        """由类别反查它在注册表里的角色（interactive/example/plain/refine）。
+
+        注册表是唯一事实源；同一类别的所有内置模型角色相同。未知类别返回 None。
+        """
+        if not category:
+            return None
+        if category == "yolo_trained":
+            return "plain"
+        # 注册表里的内置角色用 "example"，而自定义模型与 add_custom_model 的
+        # 角色词表用 "auto"（两者历史上不统一），这里统一折算成调用方词表。
+        roles = {cls.ROLE_ALIASES.get(info["role"], info["role"])
+                 for info in get_registry().values()
+                 if info["category"] == category}
+        return roles.pop() if len(roles) == 1 else None
+
+    @classmethod
+    def category_for_model_name(cls, model_type: str) -> Optional[str]:
+        """按模型名推测它属于哪个注册类别（家族归属），无法判断时返回 None。"""
+        if not model_type:
+            return None
+        name = str(model_type).lower()
+        for token, category in cls.FAMILY_HINTS:
+            if token == "fs_":
+                if name.startswith("fs_"):
+                    return category
+            elif token in name:
+                return category
+        return None
 
     @classmethod
     def register_custom_model(cls, model_type: str, category: str, weight_path: str, role: str = "auto"):
@@ -260,13 +315,39 @@ class ModelFactory:
         return None
 
 
+_REFINER_CACHE_ENV = "VISIONMIND_REFINER_CACHE_LIMIT"
+
+
+def _resolve_refiner_cache_limit(explicit: Optional[int] = None) -> int:
+    """解析精修模型常驻上限：显式参数 > 环境变量 > 默认 1。
+
+    0 表示不常驻（每次用完立即释放），仅在频繁精修大模型时才需要调大。
+    """
+    if explicit is not None:
+        try:
+            return max(0, int(explicit))
+        except (TypeError, ValueError):
+            pass
+    raw = (os.environ.get(_REFINER_CACHE_ENV) or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            print(f"[core] 环境变量 {_REFINER_CACHE_ENV}={raw!r} 无效，使用默认值 1")
+    return 1
+
+
 class BaseSegmentor:
     """通用分割容器基类"""
 
-    def __init__(self, category: str):
+    def __init__(self, category: str, max_cached_refiners: Optional[int] = None):
         self.category = category
         self.models: Dict[str, ModelInterface] = {}
         self._external_models: Dict[str, ModelInterface] = {}
+        # 精修模型缓存：按 refine_method 复用，避免每次预测都重新加载权重
+        self._refiner_lock = threading.Lock()
+        self._refiner_order: List[str] = []  # LRU 顺序，末尾为最近使用
+        self._max_cached_refiners = _resolve_refiner_cache_limit(max_cached_refiners)
 
     def register_model(self, model_type: str, wrapper: ModelInterface):
         """支持外部手动注册模型实例"""
@@ -325,6 +406,63 @@ class BaseSegmentor:
 
         print(f"[{self.category}] 无法获取模型: {model_type}")
         return None
+
+    def _acquire_refiner(self, refine_method: str):
+        """获取精修模型实例（按 refine_method 缓存复用）。
+
+        返回值 (refiner, ephemeral)：
+            refiner 为模型实例或 None；ephemeral=True 表示未进入缓存
+            （常驻上限为 0），调用方用完必须调用 _release_refiner 释放。
+        """
+        key = f"_refiner_{refine_method}"
+        with self._refiner_lock:
+            cached = self.models.get(key)
+            if cached is not None:
+                # 命中缓存：刷新 LRU 位置
+                if key in self._refiner_order:
+                    self._refiner_order.remove(key)
+                self._refiner_order.append(key)
+                return cached, False
+
+            refine_model_type = "vitmatte" if refine_method == "vitmatte" else "cascadepsp"
+            refiner = ModelFactory.create(refine_model_type)
+            if not refiner:
+                return None, False
+
+            if self._max_cached_refiners <= 0:
+                # 不常驻：交给调用方用完即释放
+                return refiner, True
+
+            self.models[key] = refiner
+            self._refiner_order.append(key)
+            self._evict_refiners_locked()
+            return refiner, False
+
+    def _evict_refiners_locked(self):
+        """按 LRU 淘汰超出常驻上限的精修模型（调用方需持有 _refiner_lock）。"""
+        while len(self._refiner_order) > self._max_cached_refiners:
+            key = self._refiner_order.pop(0)
+            model = self.models.pop(key, None)
+            if model is None:
+                continue
+            try:
+                model.release()
+                print(f"[{self.category}] 精修模型超出常驻上限，已释放: {key}")
+            except Exception as e:
+                print(f"[{self.category}] 释放精修模型 {key} 失败: {e}")
+
+    def _release_refiner(self, refine_method: str, refiner: ModelInterface):
+        """释放未进入缓存的临时精修模型。"""
+        key = f"_refiner_{refine_method}"
+        with self._refiner_lock:
+            if self.models.get(key) is refiner:
+                self.models.pop(key, None)
+                if key in self._refiner_order:
+                    self._refiner_order.remove(key)
+        try:
+            refiner.release()
+        except Exception as e:
+            print(f"[{self.category}] 释放精修模型 {key} 失败: {e}")
 
     def _smooth_mask_contours(self, mask: np.ndarray, epsilon: float = 0.001) -> List[np.ndarray]:
         """
@@ -399,25 +537,28 @@ class BaseSegmentor:
         if refine and results:
             refine_method = kwargs.get('refine_method', 'vitmatte')
             if refine_method != "hybrid":
-                refine_model_type = "vitmatte" if refine_method == "vitmatte" else "cascadepsp"
-                refiner = ModelFactory.create(refine_model_type)
+                # 精修模型按 refine_method 缓存复用，避免每次预测重复加载权重
+                refiner, ephemeral = self._acquire_refiner(refine_method)
                 if refiner:
-                    for result in results:
-                        if hasattr(result, 'masks') and result.masks is not None and len(result.masks.data) > 0:
-                            mask_data = result.masks.data.cpu().numpy()
-                            mask_list = [(mask_data[i] * 255).astype(np.uint8) for i in range(mask_data.shape[0])]
-                            refined_results = refiner.predict(
-                                image, masks=mask_list,
-                                fast=kwargs.get('fast', False),
-                                L=kwargs.get('L', 900 if refine_method == 'vitmatte' else 320),
-                                use_roi=kwargs.get('use_roi', True),
-                                margin=kwargs.get('margin', 0.15),
-                                trimap_thickness=kwargs.get('trimap_thickness', 20),
-                            )
-                            if refined_results and hasattr(refined_results[0], 'masks'):
-                                result.masks.data = refined_results[0].masks.data
-                    # Cache refiner for reuse
-                    self.models[f"_refiner_{refine_method}"] = refiner
+                    try:
+                        for result in results:
+                            if hasattr(result, 'masks') and result.masks is not None and len(result.masks.data) > 0:
+                                mask_data = result.masks.data.cpu().numpy()
+                                mask_list = [(mask_data[i] * 255).astype(np.uint8) for i in range(mask_data.shape[0])]
+                                refined_results = refiner.predict(
+                                    image, masks=mask_list,
+                                    fast=kwargs.get('fast', False),
+                                    L=kwargs.get('L', 900 if refine_method == 'vitmatte' else 320),
+                                    use_roi=kwargs.get('use_roi', True),
+                                    margin=kwargs.get('margin', 0.15),
+                                    trimap_thickness=kwargs.get('trimap_thickness', 20),
+                                )
+                                if refined_results and hasattr(refined_results[0], 'masks'):
+                                    result.masks.data = refined_results[0].masks.data
+                    finally:
+                        # 常驻上限为 0 时，临时实例用完立即释放
+                        if ephemeral:
+                            self._release_refiner(refine_method, refiner)
         
         # 将掩码转换为多边形 (无论是否平滑都执行此操作)
         if results:
@@ -498,15 +639,18 @@ class BaseSegmentor:
         return results
 
     def release_models(self):
-        """释放所有加载的模型"""
-        # Store keys to avoid runtime error during iteration if dictionary changes
-        model_types = list(self.models.keys())
-        for model_type in model_types:
-            try:
-                self.models[model_type].release()
-            except Exception as e:
-                print(f"[{self.category}] Error releasing model {model_type}: {e}")
-        self.models.clear()
+        """释放所有加载的模型（含缓存的精修模型）"""
+        with self._refiner_lock:
+            # Store keys to avoid runtime error during iteration if dictionary changes
+            model_types = list(self.models.keys())
+            for model_type in model_types:
+                try:
+                    self.models[model_type].release()
+                except Exception as e:
+                    print(f"[{self.category}] Error releasing model {model_type}: {e}")
+            self.models.clear()
+            # 清空精修模型 LRU 记录，避免下次复用到已释放的实例
+            self._refiner_order.clear()
 
         # Don't release external models here as they might be managed elsewhere or needed later?
         # Actually, for InteractivePredictor, we want to clear everything to save VRAM.
@@ -545,7 +689,7 @@ class ExamplePredictor(BaseSegmentor):
     def __init__(self):
         super().__init__("ExamplePredictor")
 
-    def predict(self, image, bboxes=None, points=None, labels=None, texts=None, conf=0.5, model_type="trtsam3",
+    def predict(self, image, bboxes=None, points=None, labels=None, texts=None, conf=0.5, model_type="sam3",
                 geom_label=None, refine=True, smooth=False, smooth_epsilon=0.001, img_size=640, **kwargs):
         """执行预测"""
         return super().predict(image, model_type, refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
@@ -569,16 +713,32 @@ def get_example_predictor():
 
 
 def load_models():
-    """兼容性函数：预加载默认模型，并加载自定义模型"""
+    """兼容性函数：按 core.json 的 preload_models 列表预加载模型，并加载自定义模型"""
+    from core.common.settings import settings
+
     # 先加载自定义模型到工厂
     _load_custom_models_from_config()
 
-    print("[core] 正在预加载默认模型 (MobileSAM & TRTSAM3)...")
-    # 显著拉大分步加载间隔，给 UI 交互留出充足的响应窗口
-    get_interactive_predictor().get_model("mobilesam_onnx")
-    time.sleep(1.0)
-    get_example_predictor().get_model("trtsam3")
-    print("[core] 默认模型 (MobileSAM & TRTSAM3) 加载完成。")
+    # 预加载列表由配置驱动（无默认内置预加载），逐项容错，单项失败不阻断启动
+    preload_list = settings.get("preload_models", []) or []
+    if not preload_list:
+        return
+
+    print(f"[core] 正在预加载配置模型: {preload_list}")
+    from .models import get_registry
+    registry = get_registry()
+    for model_type in preload_list:
+        try:
+            # 交互式与示例分割器各自持有缓存，按注册表中的模型角色决定归属
+            role = registry.get(model_type, {}).get("role", "interactive")
+            if role == "example":
+                get_example_predictor().get_model(model_type)
+            else:
+                get_interactive_predictor().get_model(model_type)
+            time.sleep(1.0)
+        except Exception as e:
+            print(f"[core] 预加载模型 {model_type} 失败: {e}")
+    print("[core] 配置模型预加载完成。")
 
 
 def _load_custom_models_from_config():
@@ -617,7 +777,7 @@ def interactive_predict(image, bboxes=None, points=None, labels=None, texts=None
                                                img_size=img_size, **kwargs)
 
 
-def example_predict(image, bboxes=None, points=None, labels=None, texts=None, conf=0.5, model_type="trtsam3",
+def example_predict(image, bboxes=None, points=None, labels=None, texts=None, conf=0.5, model_type="sam3",
                            geom_label=None, refine=True, img_size=640, **kwargs):
     """使用 ExamplePredictor 进行预测"""
     return get_example_predictor().predict(image, bboxes, points, labels, texts, conf, model_type, geom_label,

@@ -446,6 +446,8 @@ class MyInterface(Interface):
 | dashboard | `DashboardInterface` | 项目大厅 | 无 | 无 |
 | annotation | `AnnotationInterface` | 手动标注 | dashboard | 标注设置 (order=20) |
 | version | `VersionInterface` | 版本管理 | dashboard | 版本设置 (order=25) |
+| quality | `QualityInterface` | 图像质检 | dashboard | 图像质检设置 (order=30) + config.json schema |
+| hello_demo | `HelloInterface` | Hello 示例 | dashboard | 无（最小示例） |
 | *(built-in)* | `ConfigInterface` | 系统配置 | — | 由各插件注册 |
 
 > generation / training / unsupervised / inference / flow / kachi / testing 等插件已移除（`core/plugins.json` 中未启用，无对应目录）。

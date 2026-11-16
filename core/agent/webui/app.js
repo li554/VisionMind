@@ -169,6 +169,10 @@ function fallbackCopy(text) {
 
 function addUserRow(htmlText, rawText) {
   hideWelcome();
+  // 新的一轮:上一轮的气泡不再续写(否则本轮内容会接在旧气泡末尾)
+  document.querySelectorAll('.msg-assistant[data-can-extend]').forEach((b) => {
+    b.dataset.canExtend = "0";
+  });
   const row = el("div", "msg-user-row");
   const bubble = el("div", "msg-user");
   bubble.innerHTML = htmlText;
@@ -194,20 +198,42 @@ function addSystemRow(text) {
 
 /* ---------------- 助手轮:正文段与行交错平铺 ---------------- */
 
-function assistantStarted() {
-  hideWelcome();
-  assistantEl = el("div", "msg-assistant");
-  assistantEl._segments = [];
-  mdEl = null;
-  mdBuf = "";
-
-  const actions = el("div", "msg-actions");
+/* 气泡的动作行(悬停复制):按需创建,复用气泡时补回来 */
+function ensureActions() {
+  let actions = assistantEl.querySelector(".msg-actions");
+  if (actions) return actions;
+  actions = el("div", "msg-actions");
   const copyBtn = el("button", "msg-act", "⧉ 复制");
   copyBtn.addEventListener("click", () => {
     copyText((assistantEl._segments || []).join("\n\n"));
   });
   actions.appendChild(copyBtn);
   assistantEl.appendChild(actions);
+  return actions;
+}
+
+function assistantStarted() {
+  hideWelcome();
+  // 复用本轮尚未结束的上一条气泡:主窗口每发起一次工具调用都会 finalize 再 start,
+  // 若每次都新起气泡,连续 8 个工具就是 8 个独立气泡、每行之间隔着整套消息间距,
+  // 整块看起来非常空。复用后正文与工具行仍按时间顺序平铺在同一气泡里,
+  // 由 CSS 用正文段距(10px)/行距(5px)紧凑排列。
+  const prev = chat.lastElementChild;
+  if (prev && prev.classList.contains("msg-assistant") && prev.dataset.canExtend === "1") {
+    assistantEl = prev;
+    if (!assistantEl._segments) assistantEl._segments = [];
+    mdEl = null;
+    mdBuf = "";
+    ensureActions();
+    scrollToBottom();
+    return;
+  }
+
+  assistantEl = el("div", "msg-assistant");
+  assistantEl._segments = [];
+  mdEl = null;
+  mdBuf = "";
+  ensureActions();
 
   chat.appendChild(assistantEl);
   scrollToBottom(true);
@@ -252,10 +278,9 @@ function assistantFinished() {
     const hasText = (assistantEl._segments || []).some((s) => s.trim());
     const hasRows = assistantEl.querySelector(".fold-row, .io-card, .tool-sub");
     if (!hasText && !hasRows) assistantEl.remove();
-    else if (!hasText) {
-      const a = assistantEl.querySelector(".msg-actions");
-      if (a) a.remove();
-    }
+    // 记住「本轮可续写」:同一轮里后续的正文段/工具行都并进这个气泡,
+    // 直到用户发下一条消息或轮次结束(turnFinished)才断开。
+    else assistantEl.dataset.canExtend = "1";
   }
   assistantEl = null;
   mdEl = null;
@@ -324,6 +349,9 @@ function finishReasoning() {
 /* ---------------- 工具折叠行 ---------------- */
 
 function insertRow(row) {
+  // 没有打开的助手气泡时(会话历史回放:正文先 finalize、之后才逐条回放工具行)
+  // 先开/复用一个气泡,否则工具行会作为 #chat 的直接子元素各占一行间距,非常散。
+  if (!assistantEl) assistantStarted();
   // 行插入到当前正文段之后(actions 之前):正文在前面,行随到达顺序追加
   const actions = assistantEl ? assistantEl.querySelector(".msg-actions") : null;
   if (assistantEl && actions) {
@@ -896,15 +924,22 @@ document.querySelectorAll(".quick-chip").forEach((chip) => {
 /* ---------------- 轮次结束:清扫未收到结果的工具行 ---------------- */
 
 function sweepStuckRows() {
+  // 轮次结束:清掉「可续写」标记,否则下一轮的工具行会并进上一轮的气泡里
+  document.querySelectorAll('.msg-assistant[data-can-extend]').forEach((b) => {
+    b.dataset.canExtend = "0";
+  });
+  // 没等到回执 ≠ 执行失败（工具可能已成功但回执丢失，或轮次被用户中断）。
+  // 这里只把残留行收尾成中性状态，不再用红色"⚠"把正常的轮次显示成错误。
   document.querySelectorAll('.fold-row[data-state="running"]').forEach((row) => {
-    row.dataset.state = "error";
+    row.dataset.state = "unknown";
+    if (!row.title) row.title = "未收到该工具的执行回执，实际结果未知";
     const summary = row.querySelector(".fold-summary");
     if (summary && !summary.dataset.marked) {
       summary.dataset.marked = "1";
-      summary.textContent += "  ⚠ 未收到执行结果";
+      summary.textContent += "  （未收到回执）";
     }
     const suffix = row.querySelector(".fold-suffix");
-    if (suffix) { suffix.textContent = "✗"; suffix.style.color = "var(--error)"; }
+    if (suffix && !suffix.textContent.trim()) suffix.textContent = "—";
   });
 }
 

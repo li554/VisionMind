@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import os
 
+from .app_paths import resource_root, projects_dir, weights_dir, outputs_dir
+
 class Config:
     # Debug mode - set to True to raise errors instead of catching them
     DEBUG = os.environ.get('VISIONMIND_DEBUG', 'False').lower() in ('true', '1', 'yes')
@@ -19,19 +21,19 @@ class Config:
     BORDER_COLOR = "#333333"   # neutral-border
     
     # Paths
-    # Current file is at core/common/config.py
-    # We need to go up 3 levels to reach the project root (VisionMind)
-    ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    # 资源根：开发态为项目根；打包态由 VISIONMIND_HOME 指向 <install>\app（只读）。
+    # 可写路径（projects/outputs/weights）统一走 core.common.app_paths。
+    ROOT_DIR = resource_root()
     RESOURCE_DIR = os.path.join(ROOT_DIR, "resources")
     QSS_DIR = os.path.join(RESOURCE_DIR, "qss")
     
     # Service Paths
-    PROJECTS_DIR = os.path.join(ROOT_DIR, "projects")
+    PROJECTS_DIR = projects_dir()
     MODELS_DIR = os.path.join(ROOT_DIR, "models")
     BACKEND_DIR = os.path.join(ROOT_DIR, "core", "backend")
-    WEIGHTS_DIR = os.path.join(ROOT_DIR, "weights")
+    WEIGHTS_DIR = weights_dir()
     YOLO_DIR = os.path.join(WEIGHTS_DIR, "yolo")
-    OUTPUTS_DIR = os.path.join(ROOT_DIR, "outputs")
+    OUTPUTS_DIR = outputs_dir()
     
     # Generation Paths (legacy, generation is now a plugin)
     GENERATION_BACKEND_DIR = os.path.join(ROOT_DIR, "plugins", "generation")

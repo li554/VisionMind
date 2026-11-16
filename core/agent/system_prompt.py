@@ -37,26 +37,61 @@ def _get_agents_md() -> str:
     return _get_prompt_md()
 
 
+def _capability_catalog_enabled() -> bool:
+    """是否注入全量能力目录（渐进披露的第二道兜底）。
+
+    默认**关闭**：新的工具暴露策略默认把全部工具（精简 schema）直接放进工具列表，
+    目录再加一遍会重复占用 token。只有在预算裁剪导致覆盖率 <100% 或人工开启时
+    才建议打开（core.json 设 ``tool_catalog_enabled=true``）。
+    """
+    try:
+        from core.common.settings import settings
+        val = settings.get("tool_catalog_enabled", None)
+        if val is None or val == "":
+            return False
+        return str(val).strip().lower() in ("true", "1", "打开", "yes")
+    except Exception:
+        return False
+
+
+def _build_capability_catalog() -> str:
+    """构建「全部可用工具目录」（按分类分组，名称 + 一句话用途）。"""
+    if not _capability_catalog_enabled():
+        return ""
+    try:
+        from core.agent.tool_index import CapabilityIndex
+        from core.common.action_registry import ActionRegistry
+        index = CapabilityIndex.instance().ensure(ActionRegistry.instance())
+        return index.render_catalog()
+    except Exception as e:
+        print(f"[SystemPrompt] 构建能力目录失败（忽略）: {e}")
+        return ""
+
+
 def build_system_prompt(tools) -> str:
     """
     构建完整的系统提示词。
 
-    Prompt.md 已为轻量版，直接作为基础提示词（不再替换 {tool_list}）；
-    插件知识段通过 PromptManager 注入。构建后清除 _is_dirty 标记。
+    结构：Prompt.md 基础提示词 + 全量工具能力目录（渐进披露）+ 插件知识段。
+    能力目录是「Agent 找不到工具」问题的根本兜底：无论本轮 schema 暴露了哪些工具，
+    模型始终能看到系统里全部可调用能力，并在需要时直接调用或 activate_tools。
 
     Args:
         tools: 当前可用的 tool 列表（含 ActionTool 和 CoreCoder 基础工具）
     """
     global _is_dirty
     base_prompt = _get_prompt_md()
+    catalog = _build_capability_catalog()
 
     from core.agent.prompt_manager import PromptManager
     plugin_prompt = PromptManager.instance().get_active_formatted()
 
+    parts = [base_prompt]
+    if catalog:
+        parts.append(catalog)
     if plugin_prompt:
-        result = base_prompt + "\n\n" + plugin_prompt
-    else:
-        result = base_prompt
+        parts.append(plugin_prompt)
+    result = "\n\n".join(parts)
 
     _is_dirty = False
     return result

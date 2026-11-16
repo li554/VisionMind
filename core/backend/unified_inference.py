@@ -7,24 +7,36 @@ import cv2
 import numpy as np
 
 from core.common.image_utils import imread_unicode
-from .core import example_predict, get_example_predictor
+from .core import example_predict
 from .utils import (
     grid_concatenate_mode, copy_paste_mode, imwrite_unicode
 )
+
+# 调试产物（拼接调试图）默认不生成；显式设置 VISIONMIND_DEBUG_DUMP=1 时才写出 debug_output/
+DEBUG_DUMP_ENV = "VISIONMIND_DEBUG_DUMP"
+
+
+def debug_dump_enabled() -> bool:
+    """是否保存调试产物。默认关闭，避免在运行目录生成 debug_output/。"""
+    return os.environ.get(DEBUG_DUMP_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def unified_inference(support_images=None, support_infos=None, query_images=None,
                       texts=None, bboxes=None, points=None, labels=None,
                       conf=0.5, model_type="sam3", rules=None, mode="reuse",
                       verbose=True, refine=True, smooth=False,
-                      smooth_epsilon=0.001, img_size=640, geom_label=None, **kwargs):
+                      smooth_epsilon=0.001, img_size=640, geom_label=None,
+                      predictor=None, **kwargs):
     """统一推理编排：文本 / 示例 / 普通模型三类输入走同一入口。
 
     - 示例模式: 传 support_images + support_infos（支持集），内部按 mode 分派 fs_/reuse/grid/copy_paste
     - 文本模式: 不传支持集，仅传 texts
     - 普通模型模式: 不传支持集，仅传 model_type（普通模型名，权重由 ModelFactory 解析）
+    - predictor: 可选，传入 BaseSegmentor 实例（如 ExamplePredictor）时用该实例推理，
+      便于服务端按模型隔离（默认 None 时沿用桌面端全局单例）
     返回列表的列表: all_results[i] 为第 i 张查询图像的推理结果列表。
     """
+    predict_fn = predictor.predict if predictor is not None else example_predict
     print(f"DEBUG: unified_inference called. model_type={model_type}, mode={mode}")
     query_images = query_images or []
 
@@ -37,7 +49,7 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
             if q_image is None:
                 print("[unified_inference] 错误: 图像为空")
                 continue
-            results = example_predict(
+            results = predict_fn(
                 q_image, bboxes=bboxes, points=points, labels=labels, texts=texts,
                 conf=conf, model_type=model_type, geom_label=geom_label,
                 refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
@@ -78,86 +90,6 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
         if verbose:
              print(f"[auto_annotate] FS模式: 准备了 {len(support_masks)} 个支持样本")
 
-    # 3. 如果是 reuse 模式，预提取支持集的几何特征
-    all_geom_features = None
-
-    if mode == "reuse":
-        if model_type == "trtsam3":
-            model = get_example_predictor().get_model("trtsam3")
-            
-            # 复杂的文本标签分配策略：增强跨图示例的独立特征表示
-            original_text = rules.get('text', "") if rules else ""
-            sub_prompts = [p.strip() for p in original_text.split(',')] if original_text else []
-            
-            # 统计有效示例数量
-            valid_support_count = sum(len(bboxes) for bboxes in support_infos["boxes"] if bboxes)
-            
-            # 准备标签列表
-            final_labels = []
-            if original_text:
-                if len(sub_prompts) >= valid_support_count:
-                    # 如果分割后的文本够用，直接取前 N 个
-                    final_labels = sub_prompts[:valid_support_count]
-                else:
-                    # 如果不够用，则全部使用原始文本填充
-                    final_labels = [original_text] * valid_support_count
-                
-                # 确保每个标签都是唯一的（通过在末尾添加空格）
-                seen_labels = {}
-                for i in range(len(final_labels)):
-                    base_label = final_labels[i]
-                    if base_label in seen_labels:
-                        seen_labels[base_label] += 1
-                        # 增加空格使其不一致，但不影响 Tokenizer 语义
-                        final_labels[i] = base_label + (" " * seen_labels[base_label])
-                    else:
-                        seen_labels[base_label] = 0
-            
-            # 5. 确保全局标签唯一性（通过空格）
-            global_seen_labels = {}
-            
-            print(f"Reuse 模式: 正在为 {len(support_images)} 张支持图像缓存特征 (TensorRT)...")
-            registered_geom_labels = []
-            current_valid_idx = 0
-            # 同时遍历支持集图像及其对应的 BBoxes, Class IDs 和 Labels
-            for idx, (img, bboxes) in enumerate(zip(
-                support_images, 
-                support_infos["boxes"],
-            )):
-                if not bboxes: continue
-                
-                # 根据策略分配基础标签 (geom_label)
-                if final_labels and current_valid_idx < len(final_labels):
-                    base_label = final_labels[current_valid_idx].strip()
-                else:
-                    base_label = f"geom_{idx}"
-                
-                # --- 直接使用原始图像和标注 ---
-                input_img = img
-                if bboxes:
-                    for bbox in bboxes:
-                        x, y, w, h = bbox
-                        # 核心修复：针对 TensorRT 静态 Batch=1 引擎
-                        # 将每个 BBox 作为独立的几何提示注册，避免 Batch Size 超过 1
-                        single_box = [("pos", [float(x), float(y), float(x + w), float(y + h)])]
-                        
-                        # 采用空格数量来代表不同目标示例，不改变原始语义
-                        if base_label not in global_seen_labels:
-                            global_seen_labels[base_label] = 0
-                            unique_label = base_label
-                        else:
-                            global_seen_labels[base_label] += 1
-                            unique_label = base_label + (" " * global_seen_labels[base_label])
-                        
-                        model.setup_geometry_input(input_img, unique_label, single_box)
-                        if unique_label not in registered_geom_labels:
-                            registered_geom_labels.append(unique_label)
-                
-                current_valid_idx += 1
-
-            all_geom_features = registered_geom_labels
-            print(f"特征缓存完成，共注册 {len(all_geom_features)} 个几何提示。")
-    
     all_results = []
     for i, query_image in enumerate(query_images):
         if verbose:
@@ -180,21 +112,13 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
                  print(f"[DEBUG] auto_annotate: Calling example_predict for FS mode")
                  import sys
                  sys.stderr.write(f"[DEBUG] example_predict is {example_predict}\n")
-             results = example_predict(query_image, model_type=model_type, refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
+             results = predict_fn(query_image, model_type=model_type, refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
                                               support_images=support_images,
                                               support_masks=support_masks,    
-                                              conf=rules.get("conf_threshold", 0.5),
+                                              conf=(rules or {}).get("conf_threshold", 0.5),
                                               img_size=img_size)
              if verbose:
                  print(f"[DEBUG] auto_annotate: example_predict returned {results}")
-        elif mode == "reuse" and all_geom_features is not None:
-            texts = rules.get('text', None) if rules else None
-            # 对于 trtsam3，geom_label 是字符串 label
-            geom_label = all_geom_features
-            if verbose:
-                print(f"[auto_annotate] 正在进行 reuse 模式推理，提示词: {texts}, 几何标签数: {len(geom_label)}")
-            results = example_predict(query_image, texts=texts, model_type=model_type, 
-                                             refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon, img_size=img_size, geom_label=geom_label)
         else:
             if mode == "grid":
                 concat_img, adjusted_bboxes, img_regions = grid_concatenate_mode(
@@ -205,7 +129,8 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
                     query_image, support_images, support_infos["boxes"]
                 )
 
-            if verbose:
+            # 拼接调试图仅用于排查坐标问题，默认不生成；需要时设置 VISIONMIND_DEBUG_DUMP=1
+            if verbose and debug_dump_enabled():
                 debug_dir = os.path.join(os.getcwd(), "debug_output")
                 os.makedirs(debug_dir, exist_ok=True)
                 debug_path = os.path.join(debug_dir, f"debug_concat_{mode}_{i}.jpg")
@@ -221,7 +146,7 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
             if verbose:
                 print(f"[auto_annotate] 正在进行拼接模式({mode})推理，拼接图尺寸: {concat_img.shape[1]}x{concat_img.shape[0]}, 提示框数: {len(adjusted_bboxes)}")
 
-            results = example_predict(concat_img, bboxes=adjusted_bboxes, texts=texts, model_type=model_type, 
+            results = predict_fn(concat_img, bboxes=adjusted_bboxes, texts=texts, model_type=model_type, 
                                              refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon, img_size=img_size, 
                                              region=[0, 0, query_image.shape[1], query_image.shape[0]])
         all_results.append(results)

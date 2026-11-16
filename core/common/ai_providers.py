@@ -36,6 +36,7 @@ import time
 
 from core.common.config import Config
 from core.common.settings import settings
+from core.common.url_utils import normalize_base_url
 
 PROVIDERS_KEY = "ai_providers"
 DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -46,10 +47,18 @@ DEFAULT_MAX_OUTPUT = 4096
 # API Key 通过环境变量管理，明文不落 core.json：
 # - 每个提供商一个变量：VISIONMIND_AI_KEY_<提供商ID>（ID 大写，非字母数字转下划线）
 # - 全局兜底变量：VISIONMIND_AI_API_KEY（提供商专属变量缺失时使用）
-# - 持久化文件：项目根目录 .env（纳入 .gitignore，不进版本库）
+# - 持久化文件：userdata/.env（开发态为项目根 .env；已纳入 .gitignore，不进版本库）
 ENV_KEY_PREFIX = "VISIONMIND_AI_KEY_"
 ENV_KEY_GLOBAL = "VISIONMIND_AI_API_KEY"
-ENV_FILE = os.path.join(Config.ROOT_DIR, ".env")
+
+
+def _env_file() -> str:
+    """显式 .env 路径（开发态为项目根 .env；打包态为 userdata/.env），惰性求值。"""
+    from .app_paths import userdata_root
+    return os.path.join(userdata_root(), ".env")
+
+
+ENV_FILE = _env_file()
 
 
 def _get_data():
@@ -68,7 +77,7 @@ def _save(data):
 
 
 def _load_env_file():
-    """把项目根目录 .env 加载进当前进程环境（不覆盖已有环境变量）。"""
+    """把 .env（开发态项目根、打包态 userdata）加载进当前进程环境（不覆盖已有环境变量）。"""
     if not os.path.exists(ENV_FILE):
         return
     try:
@@ -213,10 +222,18 @@ def normalize_models(models):
 def _make_provider(pid, name, base_url, api_key, models, default_model=""):
     models = normalize_models(models)
     names = [m["name"] for m in models]
+    text = str(base_url or "").strip()
+    if text:
+        # 能修就修（IPv6 括号、缺 scheme、误填 /chat/completions）；
+        # 修不好保留原值，让用户在设置里看到自己填的内容并由初始化报错提示
+        fixed, _err = normalize_base_url(text)
+        text = fixed or text
+    else:
+        text = DEFAULT_BASE_URL
     return {
         "id": pid,
         "name": name or pid,
-        "base_url": (base_url or DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL,
+        "base_url": text,
         "api_key": (api_key or "").strip(),
         "models": models,
         "default_model": default_model or (names[0] if names else ""),
@@ -271,9 +288,16 @@ def ensure():
         if not p.get("default_model") or p.get("default_model") not in names:
             p["default_model"] = names[0] if names else ""
             changed = True
-        if not str(p.get("base_url", "")).strip():
+        raw_url = str(p.get("base_url", "")).strip()
+        if not raw_url:
             p["base_url"] = DEFAULT_BASE_URL
             changed = True
+        else:
+            # 历史配置里的粘贴错误在这里就地修正（如 http://::1] → http://[::1]）
+            fixed_url, _err = normalize_base_url(raw_url)
+            if fixed_url and fixed_url != raw_url:
+                p["base_url"] = fixed_url
+                changed = True
 
     data["providers"] = providers
     if providers:
@@ -378,7 +402,12 @@ def update_provider(pid, name=None, base_url=None, api_key=None,
     if name is not None:
         p["name"] = name
     if base_url is not None:
-        p["base_url"] = base_url.strip() or DEFAULT_BASE_URL
+        text = str(base_url).strip()
+        if text:
+            fixed, _err = normalize_base_url(text)
+            p["base_url"] = fixed or text
+        else:
+            p["base_url"] = DEFAULT_BASE_URL
     if api_key is not None:
         set_provider_api_key(pid, api_key)
         p["api_key"] = ""

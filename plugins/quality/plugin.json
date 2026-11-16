@@ -1,0 +1,10 @@
+{
+    "id": "quality",
+    "name": "图像质检",
+    "version": "1.0.0",
+    "description": "纯 CPU 的图像质量检查：模糊、曝光、分辨率",
+    "icon": "SEARCH",
+    "order": 4,
+    "dependencies": ["dashboard"],
+    "entry": "plugin.py:QualityPlugin"
+}

@@ -179,7 +179,7 @@ class PluginContext:
             "interact": ["交互", "绘制", "SAM", "打点", "视图", "缩放", "画布"],
             "edit": ["编辑", "删除", "撤销", "修改", "保存", "标注"],
             "nav": ["导航", "翻图", "切换", "文件", "项目"],
-            "batch": ["批量", "一键标注", "自动标注", "全部图片"],
+            "batch": ["批量", "一键", "一键标注", "自动标注", "全部图片", "示例", "基于示例", "few-shot", "整张图", "整图"],
             "resource": ["模型", "示例", "提示词", "规则", "资源"],
             "review": ["筛选", "审查", "过滤", "检查"],
             "category": ["类别", "分类", "标签"],
@@ -542,18 +542,29 @@ class PluginManager:
             instance.on_load(self.context)
             self.plugins[plugin_id] = instance
 
-            # 加载插件 AGENTS.md 知识段
-            agents_md = os.path.join(folder_path, "AGENTS.md")
-            if os.path.exists(agents_md):
+            # 加载插件提示词知识段：优先 AGENTS.md，其次 Prompt.md（插件约定载体）
+            prompt_file = ""
+            for fname in ("AGENTS.md", "Prompt.md"):
+                cand = os.path.join(folder_path, fname)
+                if os.path.exists(cand):
+                    prompt_file = cand
+                    break
+            if prompt_file:
                 from core.agent.prompt_manager import PromptManager, PromptSection
-                content = open(agents_md, "r", encoding="utf-8").read()
+                content = open(prompt_file, "r", encoding="utf-8").read()
+                # 关键词除 knowledge/插件 id 外，追加显示名（常为中文），
+                # 使 auto_inject 能按中文对话命中
+                kws = ["knowledge", plugin_id]
+                disp_name = meta.get("name") or ""
+                if disp_name and disp_name not in kws:
+                    kws.append(disp_name)
                 section = PromptSection(
                     section_id=plugin_id,
                     plugin_id=plugin_id,
                     title=meta.get("name", plugin_id),
                     description=meta.get("description", ""),
                     category="guide",
-                    keywords=["knowledge", plugin_id],
+                    keywords=kws,
                     content=content,
                     priority=4,
                 )

@@ -24,13 +24,12 @@
     "title": "示例模型",
     "type": "combo",
     "options": [
-      "trtsam3",
       "sam3",
       "sam3_radio",
       "yoloe-26x"
     ],
     "default": "sam3",
-    "value": "sam3",
+    "value": "sam3_local",
     "description": "选择用于自动标注的AI模型。sam3 支持示例推理与文本推理（概念分割）；yoloe-26x 为开放词汇的轻量分割模型。"
   },
   {
@@ -265,14 +264,6 @@
     "description": "YOLO系列模型文件的存储目录。包含YOLOE、YOLO11等模型的权重文件。"
   },
   {
-    "key": "trt_dir",
-    "title": "TensorRT模型目录",
-    "type": "string",
-    "default": "weights/trtsam3",
-    "value": "weights/trtsam3",
-    "description": "TensorRT加速模型文件的存储目录。包含TRT格式的SAM3模型引擎文件。"
-  },
-  {
     "key": "hqsam_dir",
     "title": "HQ-SAM模型目录",
     "type": "string",
@@ -431,46 +422,6 @@
     "default": "weights/sam3/bpe_simple_vocab_16e6.txt.gz",
     "value": "weights/sam3/bpe_simple_vocab_16e6.txt.gz",
     "description": "SAM3 BPE分词器词表文件路径。"
-  },
-  {
-    "key": "vision_encoder",
-    "title": "TRT视觉编码器",
-    "type": "string",
-    "default": "weights/trtsam3/vision-encoder.engine",
-    "value": "weights/trtsam3/vision-encoder.engine",
-    "description": "TensorRT视觉编码器引擎文件路径。"
-  },
-  {
-    "key": "text_encoder",
-    "title": "TRT文本编码器",
-    "type": "string",
-    "default": "weights/trtsam3/text-encoder.engine",
-    "value": "weights/trtsam3/text-encoder.engine",
-    "description": "TensorRT文本编码器引擎文件路径。"
-  },
-  {
-    "key": "geometry_encoder",
-    "title": "TRT几何编码器",
-    "type": "string",
-    "default": "weights/trtsam3/geometry-encoder.engine",
-    "value": "weights/trtsam3/geometry-encoder.engine",
-    "description": "TensorRT几何编码器引擎文件路径。"
-  },
-  {
-    "key": "decoder",
-    "title": "TRT解码器",
-    "type": "string",
-    "default": "weights/trtsam3/decoder.engine",
-    "value": "weights/trtsam3/decoder.engine",
-    "description": "TensorRT解码器引擎文件路径。"
-  },
-  {
-    "key": "tokenizer_path",
-    "title": "TRT分词器",
-    "type": "string",
-    "default": "weights/trtsam3/tokenizer.json",
-    "value": "weights/trtsam3/tokenizer.json",
-    "description": "TensorRT分词器配置文件路径。"
   },
   {
     "key": "vitmatte_onnx_path",
@@ -858,52 +809,26 @@
   {
     "key": "enabled_interactive_models",
     "value": [
-      "hqsam_onnx_l",
-      "hqsam_onnx_b",
-      "hqsam_tiny",
-      "hqsam_l",
-      "hqsam_b",
-      "sam2_onnx_l",
-      "sam2_onnx_b",
-      "sam2_l",
-      "sam2_b",
-      "sam_onnx_l",
-      "sam_onnx_b",
-      "mobilesam_onnx",
-      "sam_h",
-      "sam_l",
-      "sam_b"
+      "mobilesam_onnx"
     ]
   },
   {
     "key": "enabled_auto_models",
     "value": [
-      "fs_sam2_onnx_l",
-      "fs_sam2_onnx_b",
-      "fs_hqsam_onnx_l",
-      "fs_hqsam_onnx_b",
-      "fs_sam_onnx_l",
-      "fs_sam_onnx_b",
-      "fs_mobilesam_onnx",
-      "fs_sam3",
-      "sam3",
-      "trtsam3",
-      "yoloe-26s",
-      "yoloe-26n",
-      "yoloe-26x"
+      "sam3"
     ]
   },
   {
     "key": "export_format",
-    "value": "yoloseg"
+    "value": "yolo"
   },
   {
     "key": "current_project_name",
-    "value": "demo_shot"
+    "value": "自然图像"
   },
   {
     "key": "output_dir",
-    "value": "D:\\PycharmProjects\\Work\\VisionLeeQT\\projects\\demo_shot"
+    "value": "D:\\VisionMindProjects\\自然图像"
   },
   {
     "key": "ai_api_key",
@@ -942,13 +867,25 @@
           "api_key": "",
           "models": [
             {
+              "name": "agnes-2.5-pro",
+              "max_input_tokens": 256000,
+              "max_output_tokens": 32000,
+              "supports_image": true
+            },
+            {
+              "name": "agnes-3.0-flash",
+              "max_input_tokens": 256000,
+              "max_output_tokens": 32000,
+              "supports_image": true
+            },
+            {
               "name": "agnes-2.5-flash",
               "max_input_tokens": 256000,
               "max_output_tokens": 32000,
               "supports_image": true
             }
           ],
-          "default_model": "agnes-2.5-flash"
+          "default_model": "agnes-3.0-flash"
         },
         {
           "id": "pf1eb5da7",
@@ -966,7 +903,7 @@
           "default_model": "mimo-v2.5"
         }
       ],
-      "active_provider": "pf1eb5da7"
+      "active_provider": "default"
     },
     "description": "按提供商分组的多模型配置。每个模型可独立配置输入/输出 token 上限与是否支持图像。"
   },
@@ -976,7 +913,7 @@
   },
   {
     "key": "intent_analysis_enabled",
-    "value": "打开"
+    "value": "关闭"
   },
   {
     "key": "intent_analysis_cooldown",
@@ -998,13 +935,7 @@
     "type": "object",
     "value": {
       "interactive": [],
-      "auto": [
-        {
-          "name": "sam3-finetuned",
-          "category": "sam3",
-          "weight_path": "d:\\PycharmProjects\\Work\\VisionLeeQT\\weights\\sam3\\sam3.pt"
-        }
-      ],
+      "auto": [],
       "plain": [],
       "refine": []
     }
@@ -1014,19 +945,51 @@
     "value": "yolo26s"
   },
   {
-    "key": "lru_window_size",
-    "title": "LRU 工具窗口大小",
-    "description": "lru 策略每轮暴露的 action 工具数量上限；0=不裁剪，默认 16。保底工具（LRU 激活 + 与指令强相关的工具）永不被裁剪，超出窗口时窗口自动扩张。",
+    "key": "tool_expose_all",
+    "title": "工具全量暴露",
+    "type": "combo",
+    "options": [
+      "打开",
+      "关闭"
+    ],
+    "default": "打开",
+    "value": "打开",
+    "description": "打开时，工具总数不超过全量阈值就把全部工具放进 Agent 工具列表（精简 schema）；关闭则始终使用分层暴露。"
+  },
+  {
+    "key": "tool_expose_all_max",
+    "title": "全量暴露工具数上限",
     "type": "int",
     "min": 0,
-    "max": 200,
-    "default": 16,
-    "value": 16
+    "max": 1000,
+    "default": 110,
+    "value": 110,
+    "description": "工具总数不超过该值时使用全量暴露；超过后自动切换为分层暴露（检索 top-K + 全量目录兜底）。0 表示不限制。"
+  },
+  {
+    "key": "tool_max_count",
+    "title": "分层单轮工具数上限",
+    "type": "int",
+    "min": 4,
+    "max": 500,
+    "default": 64,
+    "value": 64,
+    "description": "分层暴露时单轮最多保留的未激活工具数量（已激活工具不占此名额）。"
+  },
+  {
+    "key": "tool_max_tokens",
+    "title": "工具 schema token 预算",
+    "type": "int",
+    "min": 2000,
+    "max": 100000,
+    "default": 12000,
+    "value": 12000,
+    "description": "单轮工具 schema 的 token 预算；超出时按检索相关度从低到高裁剪（已激活工具不裁）。"
   },
   {
     "key": "download_urls",
     "title": "模型权重下载地址",
-    "description": "文件名 -> 下载直链映射。ModelFactory 在本地权重缺失且加载失败时按文件名自动下载。仅收录可公开直链的权重；需授权或私有的（sam3.pt、trtsam3、vitmatte 目录）不在此列，需按 weights/README.md 手动获取。",
+    "description": "文件名 -> 下载直链映射。ModelFactory 在本地权重缺失且加载失败时按文件名自动下载。仅收录可公开直链的权重；需授权或私有的（sam3.pt、vitmatte 目录）不在此列，需按 weights/README.md 手动获取。",
     "type": "object",
     "value": {
       "sam_b.pt": "https://github.com/ultralytics/assets/releases/download/v8.4.0/sam_b.pt",
@@ -1055,5 +1018,31 @@
       "yoloe-26n-seg.pt": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yoloe-26n-seg.pt",
       "yolo26s-seg.pt": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26s-seg.pt"
     }
+  },
+  {
+    "key": "mcp_core_host",
+    "title": "MCP 监听地址",
+    "type": "string",
+    "default": "127.0.0.1",
+    "value": "127.0.0.1",
+    "description": "MCP Core 服务监听地址，默认仅本机。"
+  },
+  {
+    "key": "mcp_core_port",
+    "title": "MCP 监听端口",
+    "type": "int",
+    "min": 1024,
+    "max": 65535,
+    "default": 8792,
+    "value": 8792,
+    "description": "MCP Core 服务端口，客户端连接 http://<host>:<port>/mcp。"
+  },
+  {
+    "key": "mcp_core_stop_on_app_exit",
+    "title": "关闭软件时关闭 MCP",
+    "type": "bool",
+    "default": true,
+    "value": "打开",
+    "description": "默认开启：关闭软件时停止由软件启动的 MCP 服务；关闭后 MCP 继续常驻。"
   }
 ]

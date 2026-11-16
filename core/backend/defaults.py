@@ -43,7 +43,7 @@ def resolve_example_params(
     from core.common.settings import settings
 
     params = {
-        "model_type": model_type or settings.get("example_model", "trtsam3"),
+        "model_type": model_type or settings.get("example_model", "sam3"),
         "refine": refine if refine is not None else settings.get("high_precision", True),
         "smooth": smooth if smooth is not None else settings.get("mask_smooth_enabled", True),
         "smooth_epsilon": smooth_epsilon if smooth_epsilon is not None else settings.get("mask_smooth_epsilon", 0.001),

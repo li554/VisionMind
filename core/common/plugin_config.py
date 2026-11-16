@@ -24,10 +24,29 @@ class PluginConfig:
     def __init__(self, plugin_dir: str):
         """
         Args:
-            plugin_dir: 插件根目录路径
+            plugin_dir: 插件根目录路径（只读资源根下的插件模板目录）
         """
+        from .app_paths import resource_root, config_dir
         self.plugin_dir = plugin_dir
-        self.config_path = os.path.join(plugin_dir, "config.json")
+        template_path = os.path.join(plugin_dir, "config.json")
+        target_root = config_dir()
+        if target_root == resource_root():
+            # 开发态：读写均在插件目录内，与旧版一致
+            self.config_path = template_path
+        else:
+            # 打包态：模板在只读插件目录，读写走 userdata/config/plugins/<id>/config.json
+            plugin_id = os.path.basename(os.path.normpath(plugin_dir))
+            self.config_path = os.path.join(target_root, "plugins", plugin_id, "config.json")
+            if not os.path.exists(self.config_path) and os.path.exists(template_path):
+                try:
+                    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+                    import shutil
+                    shutil.copy2(template_path, self.config_path)
+                except Exception as e:
+                    print(f"[PluginConfig] 初始化用户配置失败，回退模板: {e}")
+                    self.config_path = template_path
+            elif not os.path.exists(self.config_path):
+                os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
         self._data: Dict[str, Any] = {}
         self._schema_data: list = []
         self.load()

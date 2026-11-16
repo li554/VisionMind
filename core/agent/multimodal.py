@@ -98,11 +98,56 @@ class ImageCodec:
         return x0, y0, x1, y1
 
     @classmethod
-    def encode_original(cls, path: str, max_side: int = 1536, quality: int = 80) -> str:
-        """① 原图: 缩放最长边 + JPEG 压缩 → data_url"""
+    def encode_original(cls, path: str, max_side: int = 1536, quality: int = 80,
+                        grid: bool = False) -> str:
+        """① 原图: 缩放最长边 + JPEG 压缩 → data_url
+
+        grid=True 时叠加坐标网格/刻度（刻度值是**原图像素坐标**），供 Agent 根据
+        图片估算 bbox；小图会适当放大，保证刻度文字可读。
+        """
         img = cls._load_rgb(path)
-        img = cls._resize_long_side(img, max_side)
+        if grid:
+            img = cls._draw_coordinate_grid(img, max_side)
+        else:
+            img = cls._resize_long_side(img, max_side)
         return cls._to_data_url(img, quality)
+
+    @classmethod
+    def _draw_coordinate_grid(cls, img, max_side: int = 1536):
+        """在原图（缩放到可读尺寸）上叠加坐标网格与刻度，返回 RGB 图。
+
+        Agent 从图中读到的刻度即原图像素坐标，可直接用于 bbox，避免把显示尺寸
+        与真实尺寸混淆。
+        """
+        h, w = img.shape[:2]
+        scale = 1.0
+        longest = max(h, w)
+        if longest > max_side:
+            scale = max_side / float(longest)
+        # 注意：不做放大。图片按原尺寸显示时，画面上的像素坐标即原图坐标，
+        # 网格刻度与坐标估算一致；放大后模型容易把“显示尺寸”当原图尺寸（曾出现
+        # bbox 超出原图 400x365 的情况）。
+        if abs(scale - 1.0) > 1e-6:
+            interp = cv2.INTER_AREA
+            img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
+                             interpolation=interp)
+        disp_h, disp_w = img.shape[:2]
+        step = 50
+        while step * scale < 55:
+            step *= 2
+        line_color = (255, 190, 0)    # RGB 橙色细线
+        text_color = (255, 255, 0)    # 黄色刻度
+        for x in range(0, w + 1, step):
+            dx = min(max(int(round(x * scale)), 0), disp_w - 1)
+            cv2.line(img, (dx, 0), (dx, disp_h - 1), line_color, 1)
+            cv2.putText(img, str(x), (min(dx + 2, disp_w - 30), 14),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, text_color, 1, cv2.LINE_AA)
+        for y in range(0, h + 1, step):
+            dy = min(max(int(round(y * scale)), 0), disp_h - 1)
+            cv2.line(img, (0, dy), (disp_w - 1, dy), line_color, 1)
+            cv2.putText(img, str(y), (2, min(dy + 12, disp_h - 2)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, text_color, 1, cv2.LINE_AA)
+        return img
 
     @classmethod
     def encode_crop(cls, path: str, bbox, padding_ratio: float = 0.1,
@@ -626,7 +671,7 @@ def build_image_user_message(marker: str) -> dict | None:
     padding = float(m.group(4)) if m.group(4) else None
     try:
         if mode == "original":
-            url = ImageCodec.encode_original(path)
+            url = ImageCodec.encode_original(path, grid=True)
         elif mode == "overlay":
             anns = _load_annotations_static(path)
             url = ImageCodec.encode_overlay(path, anns)
@@ -666,7 +711,13 @@ def build_image_user_message(marker: str) -> dict | None:
     return {
         "role": "user",
         "content": [
-            {"type": "text", "text": f"[系统: 已按 view_image 请求加载图片 {path} 到对话,请基于图片继续分析]"},
+            {"type": "text", "text": (
+                f"[系统: 已按 view_image 请求加载图片 {path} 到对话,请基于图片继续分析。"
+                "图中橙色网格的刻度是**原图像素坐标**；图片未放大时画面像素坐标与原图一致，"
+                "估算 bbox 请使用原图坐标（不要用聊天窗口里的显示尺寸）]"
+                if mode == "original" else
+                f"[系统: 已按 view_image 请求加载图片 {path} 到对话,请基于图片继续分析]"
+            )},
             {"type": "image_url", "image_url": {"url": url}},
         ],
     }

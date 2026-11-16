@@ -18,6 +18,51 @@ from dataclasses import dataclass, field
 
 from openai import OpenAI, APIError, BadRequestError, RateLimitError, APITimeoutError, APIConnectionError
 
+from core.common.url_utils import normalize_base_url, sanitize_proxy_env
+
+
+class InvalidBaseURL(ValueError):
+    """Base URL 无法解析。
+
+    openai/httpx 遇到 `http://::1]` 这类地址会在构造客户端时抛
+    `httpx.InvalidURL`，消息只有一句「Invalid port: ':1]'」，用户看不懂。
+    这里提前归一化/校验，异常里带上人话提示，由调用方决定怎么展示。
+    """
+
+
+def _cancelled(cancel_event) -> bool:
+    """协作式取消判据：Event 已 set 即视为用户要求中断。"""
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _raise_if_cancelled(cancel_event):
+    """中断检查点：抛 KeyboardInterrupt，由上层（LLMWorker）转为 stopped 信号。"""
+    if _cancelled(cancel_event):
+        raise KeyboardInterrupt("用户中断")
+
+
+def _cancel_wait(seconds: float, cancel_event=None) -> None:
+    """可中断的等待：无 cancel_event 时退化为 time.sleep。
+
+    重试退避（429 的 5/10/20s）期间用户点「停止」必须立刻生效，
+    否则停止按钮要等到退避结束才有反应——这是「点了中断不中断」的成因之一。
+    """
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise KeyboardInterrupt("用户中断")
+
+
+def _close_stream(stream) -> None:
+    """尽力关闭流式响应，释放连接；关闭失败不影响中断语义。"""
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
 
 @dataclass
 class ToolCall:
@@ -93,9 +138,13 @@ class LLM:
         **kwargs,
     ):
         self.model = model
-        # 平台存的是完整 chat.completions 端点,SDK 会自己拼路径,先归一化
-        if base_url and base_url.rstrip("/").endswith("/chat/completions"):
-            base_url = base_url.rstrip("/")[: -len("/chat/completions")]
+        # 平台存的是完整 chat.completions 端点,SDK 会自己拼路径,先归一化;
+        # 顺带修掉粘贴错误的 IPv6/端口写法,修不好就抛可读异常而不是 InvalidURL
+        if base_url:
+            raw_base_url = base_url
+            base_url, url_error = normalize_base_url(base_url)
+            if url_error:
+                raise InvalidBaseURL(f"{url_error}（原始值：{raw_base_url!r}）")
         # opencode-go 中转要求两个请求头(非空即可)：
         #   - X-Opencode-Session: 同一会话固定、跨会话不同(UUID v4),用于 GPU 上下文缓存
         #   - User-Agent: 需为常见 agent 工具的 UA,默认的 openai-python 会被风险拦截
@@ -108,7 +157,20 @@ class LLM:
                 "X-Opencode-Session": str(uuid.uuid4()),
                 "User-Agent": env_ua or "ClaudeCode/1.0.0 (claude-code; command-line)",
             }
-        self.client = OpenAI(api_key=api_key, base_url=base_url, default_headers=default_headers)
+        # httpx 构造 Client 时会把 NO_PROXY 的条目重写成 mounts，"[::1]" 这种写法
+        # 会让 URLPattern 直接抛 InvalidURL（与 base_url 无关），先修环境变量再建客户端
+        sanitize_proxy_env()
+        try:
+            self.client = OpenAI(
+                api_key=api_key, base_url=base_url, default_headers=default_headers,
+            )
+        except Exception as exc:  # noqa: BLE001 - 环境类错误转成可读异常
+            if type(exc).__name__ in ("InvalidURL", "ProxyError"):
+                raise InvalidBaseURL(
+                    f"HTTP 客户端初始化失败：{exc}。请检查 HTTP_PROXY/HTTPS_PROXY/NO_PROXY；"
+                    "NO_PROXY 里的 IPv6 地址要写 ::1，不能写 [::1]。"
+                ) from exc
+            raise
         self.extra = kwargs  # temperature, max_tokens, etc.
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
@@ -140,8 +202,16 @@ class LLM:
         messages: list[dict],
         tools: list[dict] | None = None,
         on_token=None,
+        cancel_event=None,
     ) -> LLMResponse:
-        """Send messages, stream back response, handle tool calls."""
+        """Send messages, stream back response, handle tool calls.
+
+        Args:
+            cancel_event: threading.Event；已 set 时立刻中断流式请求并抛
+                KeyboardInterrupt。流式循环内逐块检查，因此「停止」在收到下一
+                个 chunk 后立即生效（不再等整轮生成结束）。
+        """
+        _raise_if_cancelled(cancel_event)
         params: dict = {
             "model": self.model,
             "messages": messages,
@@ -156,10 +226,10 @@ class LLM:
         # _call_with_retry already exhausted - otherwise we'd double the retries
         params["stream_options"] = {"include_usage": True}
         try:
-            stream = self._call_with_retry(params)
+            stream = self._call_with_retry(params, cancel_event=cancel_event)
         except BadRequestError:
             params.pop("stream_options", None)
-            stream = self._call_with_retry(params)
+            stream = self._call_with_retry(params, cancel_event=cancel_event)
 
         content_parts: list[str] = []
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
@@ -167,6 +237,11 @@ class LLM:
         completion_tok = 0
 
         for chunk in stream:
+            # 每个 chunk 前检查取消：中断后必须立刻收尾并关闭 HTTP 流，
+            # 否则控制台会继续打印流式内容（用户可见的「中断了还在输出」）。
+            if _cancelled(cancel_event):
+                _close_stream(stream)
+                raise KeyboardInterrupt("用户中断")
             # usage info comes in the final chunk
             if chunk.usage:
                 # some providers send usage with null fields; coerce to 0 so the
@@ -218,21 +293,31 @@ class LLM:
             completion_tokens=completion_tok,
         )
 
-    def _call_with_retry(self, params: dict, max_retries: int = 3):
-        """Retry on transient errors with exponential backoff."""
+    def _call_with_retry(self, params: dict, max_retries: int = 4, cancel_event=None):
+        """Retry on transient errors with exponential backoff.
+
+        RateLimitError（429）通常是「每分钟 token/请求配额」耗尽，SDK 内部的重试间隔
+        只有数百毫秒，几乎必然再次 429。这里对 429 使用更长的退避（5s/10s/20s），
+        让配额窗口有机会恢复，避免一次多步 Agent 任务被瞬时限流打断。
+        """
         for attempt in range(max_retries):
             try:
                 return self.client.chat.completions.create(**params)
-            except (RateLimitError, APITimeoutError, APIConnectionError):
+            except RateLimitError:
                 if attempt == max_retries - 1:
                     raise
-                wait = 2 ** attempt
-                time.sleep(wait)
+                wait = min(30, 5 * (2 ** attempt))
+                print(f"[LLM] 触发 429 限流，{wait}s 后重试（第 {attempt + 1}/{max_retries} 次）")
+                _cancel_wait(wait, cancel_event)
+            except (APITimeoutError, APIConnectionError):
+                if attempt == max_retries - 1:
+                    raise
+                _cancel_wait(2 ** attempt, cancel_event)
             except APIError as e:
                 # retry 5xx server errors but not 4xx; base APIError has no status_code so read it defensively
                 status_code = getattr(e, "status_code", None)
                 if status_code and status_code >= 500 and attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
+                    _cancel_wait(2 ** attempt, cancel_event)
                 else:
                     raise
 
@@ -270,8 +355,13 @@ class LiteLLM(LLM):
         messages: list[dict],
         tools: list[dict] | None = None,
         on_token=None,
+        cancel_event=None,
     ) -> LLMResponse:
-        """Send messages via litellm, stream back response, handle tool calls."""
+        """Send messages via litellm, stream back response, handle tool calls.
+
+        cancel_event 语义与 LLM.chat 一致：已 set 时立刻关流并抛 KeyboardInterrupt。
+        """
+        _raise_if_cancelled(cancel_event)
         params: dict = {
             "model": self.model,
             "messages": messages,
@@ -284,7 +374,7 @@ class LiteLLM(LLM):
         # ask for usage stats in the final chunk; litellm drops this for providers
         # that don't support it (drop_params), so it's safe to always request
         params["stream_options"] = {"include_usage": True}
-        stream = self._call_with_retry(params)
+        stream = self._call_with_retry(params, cancel_event=cancel_event)
 
         content_parts: list[str] = []
         tc_map: dict[int, dict] = {}
@@ -292,6 +382,9 @@ class LiteLLM(LLM):
         completion_tok = 0
 
         for chunk in stream:
+            if _cancelled(cancel_event):
+                _close_stream(stream)
+                raise KeyboardInterrupt("用户中断")
             usage = getattr(chunk, "usage", None)
             if usage:
                 prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
@@ -338,7 +431,7 @@ class LiteLLM(LLM):
             completion_tokens=completion_tok,
         )
 
-    def _call_with_retry(self, params: dict, max_retries: int = 3):
+    def _call_with_retry(self, params: dict, max_retries: int = 3, cancel_event=None):
         """Retry on transient errors with exponential backoff via litellm."""
         import litellm
 
@@ -359,6 +452,6 @@ class LiteLLM(LLM):
                 )
                 is_server = any(kw in err for kw in ["500", "502", "503", "504"])
                 if (is_transient or is_server) and attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
+                    _cancel_wait(2 ** attempt, cancel_event)
                 else:
                     raise

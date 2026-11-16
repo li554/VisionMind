@@ -6,7 +6,7 @@ import cv2
 from ultralytics.models.sam import SAM2Predictor
 from .base import ModelInterface
 from .registry import register_model
-from ..utils import _cleanup_runs
+from ..utils import _ultralytics_runs_dir
 
 @register_model("sam2_b", img_size=640, weight_path_key="sam2_b_path", category="sam2", role="interactive")
 @register_model("sam2_l", img_size=640, weight_path_key="sam2_l_path", category="sam2", role="interactive")
@@ -59,7 +59,10 @@ class SAM2Wrapper(ModelInterface):
                 task="segment", 
                 mode="predict", 
                 imgsz=640, 
-                model=weight_path
+                model=weight_path,
+                project=_ultralytics_runs_dir(),
+                name="predict",
+                exist_ok=True
             )
             self.predictor = SAM2Predictor(overrides=overrides)
             print(f"[SAM2Wrapper] 加载完成。")
@@ -183,7 +186,6 @@ class SAM2Wrapper(ModelInterface):
             labels=labels,
         )
         
-        _cleanup_runs()
         return results
 
     def release(self):

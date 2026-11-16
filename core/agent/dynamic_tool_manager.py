@@ -1,22 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""
-DynamicToolManager — 上下文感知的动态工具管理器
+"""DynamicToolManager — Agent 工具暴露与激活队列管理。
 
-根据当前界面、用户输入关键词、最近使用分类以及显式激活的工具（LRU 队列）
-动态过滤需要暴露给 Agent 的 action 工具，避免一次性暴露所有分类导致
-工具 schema 过大。
+职责：
+1. 维护「已激活工具」LRU 队列（本任务内调用过/显式激活过的工具），并提供版本号
+   供策略在轮次边界重建工具集（激活的工具下一轮获得完整 schema）；
+2. 维护当前工具暴露策略（core/agent/tool_strategy.py，唯一实现 ``auto``：
+   全量优先 + 超阈值分层）；
+3. 提供当前界面 → 分类映射（用于检索加权与分层模式的分类入口工具）；
+4. 提供全部 scope=agent 工具的兜底索引（未暴露工具也可被执行器调用）。
 
-过滤策略：
-1. 始终包含 CORE_TOOL_NAMES 对应的核心工具（由调用方通过 core_tools 传入）
-2. 始终包含 NAVIGATION_CATEGORIES（导航分类）
-3. 根据 current_interface 从 INTERFACE_CATEGORIES 取该界面的默认分类
-4. 根据 user_input 中的关键词匹配 _DOMAIN_KEYWORDS，加入对应分类
-5. 合并 recent_categories（最近使用的工具分类）
-6. 附加显式激活的工具（_activated_tools LRU 队列），即使其分类不在
-   active_categories 中也保留，支持跨界面多轮对话
-7. 可选「窗口大小」（lru 策略的 window_size）：把暴露的 action 工具数裁到窗口内，
-   保底工具（LRU 激活 + 指令关键词命中）永不裁剪，超出时窗口自动扩张。
-   见 core/agent/tool_strategy.py 的 LRUStrategy 与 lru_window_size 设置项。
+旧的「人工分类关键词 + RuleScorer + 固定窗口」过滤逻辑已移除。
 """
 
 from collections import OrderedDict
@@ -24,8 +17,7 @@ from typing import List, Optional
 from core.corecoder.tools import Tool
 
 
-# 界面 objectName → 应额外暴露的 category
-# 用于记录各界面依赖哪些分类，以便统一收集所有分类
+# 界面 objectName → 应额外关注/加权的 category（检索加权 + 分层模式分类入口）
 INTERFACE_CATEGORIES = {
     "AnnotationInterface": ["标注", "画布", "自动标注", "录制", "视图"],
     "DashboardInterface": ["项目"],
@@ -42,7 +34,7 @@ INTERFACE_CATEGORIES = {
 # 所有界面都暴露的全局 category
 GLOBAL_CATEGORIES = ["导航", "基础控制", "循环控制", "流程控制", "断言", "计时器", "对话框交互", "输入模拟", "意图分析"]
 
-# 所有分类的并集（始终全部暴露，不按界面过滤）
+# 所有分类的并集（调试窗口展示用）
 ALL_CATEGORIES = sorted(set(GLOBAL_CATEGORIES + sum(INTERFACE_CATEGORIES.values(), []) + ["通用"]))
 
 # switch_to 快捷名映射
@@ -60,31 +52,14 @@ INTERFACE_SHORT_NAMES = {
     "TestInterface": "test_interface",
 }
 
-# 核心工具名称（始终可用，不受过滤影响）
+# 核心工具名称（始终可用，不参与工具暴露策略）
 CORE_TOOL_NAMES = {"ask_user", "bash", "write_file", "get_state", "search_tools",
                    "activate_tools", "list_prompt_sections", "inject_prompt", "get_active_prompts",
                    "generate_doc", "read_doc", "list_docs", "open_doc", "run_script"}
 
-# 导航工具分类（始终纳入）
-NAVIGATION_CATEGORIES = ["导航"]
-
-# 用户输入关键词 → 工具分类映射
-_DOMAIN_KEYWORDS = {
-    "标注": ["标注", "画框", "画矩形", "分割", "polygon", "rectangle", "标注框", "labelme", "打点"],
-    "画布": ["画布", "缩放", "平移", "截图", "canvas", "zoom", "pan"],
-    "自动标注": ["自动标注", "一键", "批量标注", "auto", "batch"],
-    "训练": ["训练", "train", "模型训练", "epoch", "loss"],
-    "推理": ["推理", "inference", "预测", "predict", "检测"],
-    "版本管理": ["版本", "version", "导出", "export", "coco", "yolo"],
-    "项目": ["项目", "project", "数据集", "dataset", "导入"],
-    "配置": ["配置", "config", "设置", "setting"],
-    "尺寸测量": ["尺寸", "测量", "kachi", "measure"],
-    "无监督训练": ["无监督", "unsupervised"],
-}
-
 
 class DynamicToolManager:
-    """根据当前界面动态管理 tool 列表"""
+    """Agent 工具暴露与激活队列管理器"""
 
     def __init__(self, main_window=None):
         """
@@ -94,29 +69,28 @@ class DynamicToolManager:
         self._main_window = main_window
         # LRU 工具激活队列：tool_name → token_count
         self._activated_tools: "OrderedDict[str, int]" = OrderedDict()
-        # 当前工具调度策略（默认 lru = 现状）。见 core/agent/tool_strategy.py
+        # 当前工具暴露策略（唯一实现 auto：全量优先 + 超阈值分层）
         self._strategy = self._default_strategy()
+        # 激活队列版本号：每次激活/使用/淘汰工具后 +1，策略在 on_round_end 据此重建
+        # 工具集，使「activate_tools 激活的工具」下一轮真正获得完整参数 schema。
+        self._activation_version = 0
 
     def _default_strategy(self):
         from core.agent.tool_strategy import create_strategy
-        return create_strategy("lru", self)
+        return create_strategy("auto", self)
 
     # ------------------------------------------------------------------
     # 工具调度策略开关
     # ------------------------------------------------------------------
 
     def set_strategy(self, name_or_strategy):
-        """切换工具调度策略。
-
-        支持传入已注册策略名（当前只有 "lru"）或一个 ToolStrategy 实例
-        （用于自定义策略，无需注册）。
-        """
+        """切换工具暴露策略（仅内置 ``auto``；旧名如 ``lru`` 作为兼容别名）。"""
         from core.agent.tool_strategy import create_strategy
         if isinstance(name_or_strategy, str):
             self._strategy = create_strategy(name_or_strategy, self)
         else:
             self._strategy = name_or_strategy
-        print(f"[DynamicToolManager] 切换工具调度策略: {self.strategy_name}")
+        print(f"[DynamicToolManager] 切换工具暴露策略: {self.strategy_name}")
 
     def get_strategy(self):
         """返回当前 ToolStrategy 实例。"""
@@ -124,55 +98,16 @@ class DynamicToolManager:
             self._strategy = self._default_strategy()
         return self._strategy
 
-    # ------------------------------------------------------------------
-    # lru 窗口大小（暴露工具数量上限）
-    # ------------------------------------------------------------------
-
-    def get_lru_window_size(self) -> int:
-        """当前 lru 策略生效的窗口大小（0 = 不裁剪；非 lru 策略返回 0）。"""
-        strategy = self.get_strategy()
-        getter = getattr(strategy, "configured_window_size", None)
-        return int(getter()) if callable(getter) else 0
-
-    def set_lru_window_size(self, size: int, persist: bool = True) -> int:
-        """设置 lru 窗口大小（默认写入 core.json，可在设置界面/调试窗口修改后即时生效）。
-
-        当前策略不是 lru 时只持久化配置（切换回 lru 后生效），不改变正在运行的策略行为。
-
-        Returns:
-            设置后实际生效的窗口大小（非 lru 策略返回写入值）。
-        """
-        from core.agent.tool_strategy import LRUStrategy
-
-        size = max(0, int(size))
-        strategy = self.get_strategy()
-        if isinstance(strategy, LRUStrategy):
-            applied = strategy.set_window_size(size, persist=persist)
-            print(f"[DynamicToolManager] lru 窗口大小 = {applied}"
-                  f"{'（不裁剪）' if applied <= 0 else ''}")
-            return applied
-
-        applied = size
-        if persist:
-            try:
-                from core.common.settings import settings
-                settings.set(LRUStrategy.SETTING_KEY, applied)
-            except Exception as e:
-                print(f"[DynamicToolManager] lru 窗口设置持久化失败: {e}")
-        print(f"[DynamicToolManager] 当前策略 {self.strategy_name} 非 lru，"
-              f"窗口大小 {applied} 仅已保存（切回 lru 后生效）")
-        return applied
-
-    def get_window_stats(self) -> dict:
-        """当前策略最近一次构建的窗口统计（非 lru 策略返回空 dict）。"""
-        return dict(getattr(self.get_strategy(), "last_window_stats", None) or {})
+    def get_exposure_stats(self) -> dict:
+        """当前策略最近一次构建的暴露统计（模式/覆盖/工具 token 等）。"""
+        return dict(getattr(self.get_strategy(), "last_exposure_stats", None) or {})
 
     @property
     def strategy_name(self) -> str:
-        """当前策略标签（带参数的策略会带上配置，如 lru@20）。"""
+        """当前策略展示标签（如 auto@full / auto@tiered）。"""
         strategy = self.get_strategy()
         return (getattr(strategy, "label", None)
-                or getattr(strategy, "name", "lru") or "lru")
+                or getattr(strategy, "name", "auto") or "auto")
 
     def set_main_window(self, main_window):
         """设置 MainWindow 引用"""
@@ -235,6 +170,8 @@ class DynamicToolManager:
             activated.append(full_name)
 
         if activated or ui_only:
+            if activated:
+                self._bump_activation_version()
             print(f"[DynamicToolManager] activate_tools: "
                   f"activated={activated}, ui_only={ui_only}, not_found={not_found}, "
                   f"queue_size={len(self._activated_tools)}")
@@ -243,7 +180,11 @@ class DynamicToolManager:
 
     def touch_tool(self, tool_name: str):
         """
-        工具被调用时移动到 LRU 最新位置。
+        工具被调用时移动到 LRU 最新位置；若该工具尚未在激活队列中则加入。
+
+        后者是「自愈」关键：LLM 可能通过 _tool_by_name 兜底直接调用了未暴露工具
+        （执行成功但本轮没有完整 schema）。把它记入激活队列后，策略在轮次边界
+        重建工具集，下一轮该工具就会带着完整参数 schema 出现。
 
         Args:
             tool_name: 工具名（短名或完整名）
@@ -261,6 +202,16 @@ class DynamicToolManager:
             self._activated_tools.move_to_end(full_name)
         elif tool_name in self._activated_tools:
             self._activated_tools.move_to_end(tool_name)
+        else:
+            # 未在队列中：若是 agent 可调用的注册工具则纳入激活队列（自愈）
+            try:
+                meta = registry.get_meta(full_name)
+            except Exception:
+                meta = None
+            if meta is not None and getattr(meta, "scope", None) == "agent":
+                self._activated_tools[full_name] = self._estimate_tool_tokens(meta)
+                self._activated_tools.move_to_end(full_name)
+                self._bump_activation_version()
 
     def evict_lru_tools(self, token_budget=None) -> list:
         """
@@ -316,6 +267,7 @@ class DynamicToolManager:
             total_tokens -= token_count
 
         if evicted:
+            self._bump_activation_version()
             print(f"[DynamicToolManager] evict_lru_tools: evicted={evicted}, "
                   f"remaining={len(self._activated_tools)}, total_tokens={total_tokens}")
 
@@ -325,96 +277,34 @@ class DynamicToolManager:
         """返回当前 LRU 队列中的工具名列表（按 LRU 顺序，最旧在前）"""
         return list(self._activated_tools.keys())
 
+    def activation_version(self) -> int:
+        """激活队列版本号（策略用它在轮次边界判断是否需要重建工具集）。"""
+        return self._activation_version
+
+    def _bump_activation_version(self):
+        self._activation_version += 1
+
     def reset_activated(self):
         """清空 _activated_tools 队列"""
         size = len(self._activated_tools)
         self._activated_tools.clear()
         if size:
+            self._bump_activation_version()
             print(f"[DynamicToolManager] reset_activated: cleared {size} tools")
 
     # ------------------------------------------------------------------
-    # 上下文感知过滤
+    # 当前界面 → 分类映射
     # ------------------------------------------------------------------
 
-    def get_keyword_domains(self, user_input: str) -> list:
-        """仅由 user_input 关键词命中的分类（get_active_domains 的来源 1）。
-
-        lru 窗口策略把它当作「保底分层」依据：指令明确提到的能力绝不因窗口被裁掉。
-        """
-        hit = []
-        if not user_input:
-            return hit
-        user_lower = user_input.lower()
-        for domain, keywords in _DOMAIN_KEYWORDS.items():
-            for kw in keywords:
-                if kw.lower() in user_lower:
-                    hit.append(domain)
-                    break
-        return hit
-
-    def get_interface_domains(self, current_interface: str) -> list:
-        """当前界面的默认分类（get_active_domains 的来源 2）。"""
+    def get_interface_categories(self, current_interface: str) -> list:
+        """当前界面对应的工具分类（检索加权 + 分层模式分类入口工具用）。"""
         return list(INTERFACE_CATEGORIES.get(current_interface or "", []))
-
-    def get_active_domains(self, user_input: str, current_interface: str,
-                           recent_categories: list) -> list:
-        """
-        根据上下文信息计算当前活跃的工具分类列表。
-
-        合并来源：
-        1. user_input 中的关键词匹配 _DOMAIN_KEYWORDS
-        2. current_interface 从 INTERFACE_CATEGORIES 获取的默认分类
-        3. recent_categories 最近使用的工具分类
-        4. NAVIGATION_CATEGORIES（始终包含）
-
-        Args:
-            user_input: 用户输入文本
-            current_interface: 当前界面 objectName
-            recent_categories: 最近使用的工具分类列表
-
-        Returns:
-            去重后的活跃分类列表
-        """
-        active = []
-        seen = set()
-
-        def _add_category(cat):
-            if cat and cat not in seen:
-                seen.add(cat)
-                active.append(cat)
-
-        # 1. 关键词匹配
-        for cat in self.get_keyword_domains(user_input):
-            _add_category(cat)
-
-        # 2. 当前界面的默认分类
-        for cat in self.get_interface_domains(current_interface):
-            _add_category(cat)
-
-        # 3. 最近使用的分类
-        if recent_categories:
-            for cat in recent_categories:
-                _add_category(cat)
-
-        # 4. 始终包含导航分类
-        for cat in NAVIGATION_CATEGORIES:
-            _add_category(cat)
-
-        # 5. 始终包含全局分类（所有界面都暴露，如 意图分析/基础控制 等）
-        for cat in GLOBAL_CATEGORIES:
-            _add_category(cat)
-
-        return active
 
     def get_tools_for_context(self, core_tools: Optional[List[Tool]] = None,
                               user_input: str = "",
                               current_interface: str = "",
                               recent_categories: Optional[list] = None) -> List[Tool]:
-        """生成上下文感知的工具列表（lru 现状行为）。
-
-        完整调度逻辑已迁移至 LRUStrategy.build_tools；本方法作为旧入口保留，
-        等价于「切到 lru 策略」的默认行为，避免两处逻辑漂移。
-        """
+        """生成本轮工具列表（等价于默认策略 build_tools 的旧入口）。"""
         return self.build_tools_for_context(
             core_tools=core_tools,
             user_input=user_input,
@@ -426,11 +316,7 @@ class DynamicToolManager:
                                 user_input: str = "",
                                 current_interface: str = "",
                                 recent_categories: Optional[list] = None) -> List[Tool]:
-        """按当前工具调度策略生成暴露给 Agent 的工具列表。
-
-        面向策略接口分发：delegate 到 self._strategy.build_tools(...)。
-        默认策略为 lru（= get_tools_for_context 现状行为）。
-        """
+        """按当前工具暴露策略生成本轮工具列表（delegate 到策略实例）。"""
         strategy = self.get_strategy()
         return strategy.build_tools(
             core_tools=core_tools,

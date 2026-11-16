@@ -12,7 +12,6 @@ with warnings.catch_warnings():
 
 from .base import ModelInterface, MockBoxes, MockMasks, MockResults
 from .registry import register_model
-from ..utils import _cleanup_runs
 
 @register_model("hqsam_b", img_size=1024, weight_path_key="sam_hq_b_path", category="hqsam", role="interactive")
 @register_model("hqsam_l", img_size=1024, weight_path_key="sam_hq_l_path", category="hqsam", role="interactive")
@@ -145,7 +144,6 @@ class HQSAMWrapper(ModelInterface):
             res = self._format_results(masks, scores, image)
             final_results.append(res)
         
-        _cleanup_runs()
         return final_results
 
     def _format_results(self, masks, scores, image):

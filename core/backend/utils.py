@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import importlib
 import json
 import os
-import shutil
 import tempfile
+import time
 from typing import List, Dict, Any, Tuple, Optional
 
 import cv2
@@ -54,21 +55,87 @@ def imwrite_unicode(path: str, image: np.ndarray, params: list = None,
         print(f"[imwrite_unicode] Failed to write image {path}: {e}")
         return False
 
-def _cleanup_runs():
-    """清理临时推理文件（系统临时目录中 Ultralytics 的 runs 输出）"""
-    runs_dir = _ultralytics_runs_dir()
-    if os.path.exists(runs_dir):
-        shutil.rmtree(runs_dir, ignore_errors=True)
-
 def _ultralytics_runs_dir():
-    """Ultralytics predict 的输出目录：置于系统临时目录，避免污染项目目录。"""
+    """Ultralytics 输出目录的兜底位置（系统临时目录）。
+
+    正常情况下不会被创建：configure_ultralytics_runs_dir() 会把 get_save_dir 换成
+    只算路径、不建目录的版本；这里只是"万一真要落盘"时的去处，避免落回项目目录。
+    """
     return os.path.join(tempfile.gettempdir(), "visionmind_ultralytics_runs")
 
-def download_file(url, save_path, retries: int = 3, timeout: int = 60) -> bool:
-    """下载文件到 save_path，支持重试与断点续传，并显示进度条。
 
-    先写入 `save_path + '.part'`，全部完成后原子重命名为 save_path；失败时保留
-    `.part` 供下次续传。因此 save_path 一旦存在即为完整文件，不会出现半截文件。
+_ULTRA_SAVE_DIR_PATCHED = False
+
+
+def configure_ultralytics_runs_dir():
+    """让 Ultralytics 不再创建、也不再使用工作目录下的 runs/。
+
+    根因：BasePredictor 构造时会调用 get_save_dir()，而 8.4.x 的实现里带着
+    `increment_path(..., mkdir=True)`——即使 save=False 也会在工作目录建出
+    runs/segment/predict*。所以这里不搬目录，而是把 get_save_dir 换成"只返回路径、
+    不创建目录"的版本：预测结果只在内存里，全程不落盘，自然也就不需要事后清理。
+
+    顺带把 RUNS_DIR 常量也指向临时目录，作为兜底（若有代码绕过 get_save_dir 直接读它）。
+    只改进程内变量，不写用户的 ultralytics settings.json；未安装 ultralytics 时静默跳过。
+    """
+    global _ULTRA_SAVE_DIR_PATCHED
+    runs_dir = _ultralytics_runs_dir()
+    from pathlib import Path
+
+    try:
+        import ultralytics.cfg as _cfg
+    except Exception:
+        return runs_dir  # 未安装 ultralytics：无需处理
+
+    if not _ULTRA_SAVE_DIR_PATCHED and hasattr(_cfg, "get_save_dir"):
+        def get_save_dir(args, name=None):
+            """只给出输出目录路径，不创建目录（替代 Ultralytics 会 mkdir 的实现）。"""
+            if getattr(args, "save_dir", None):
+                return Path(args.save_dir)
+            base = getattr(args, "project", None) or runs_dir
+            sub = name or getattr(args, "name", None) or getattr(args, "mode", None) or "predict"
+            path = Path(base) / str(sub)
+            try:
+                args.save_dir = str(path)
+            except Exception:
+                pass
+            return path
+
+        # get_save_dir 在多处被 from ... import，逐个替换模块内的同名引用
+        for mod_name in ("ultralytics.cfg", "ultralytics.engine.predictor",
+                         "ultralytics.engine.model", "ultralytics.engine.validator",
+                         "ultralytics.engine.trainer", "ultralytics.engine.tuner",
+                         "ultralytics.utils.tuner"):
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            if hasattr(mod, "get_save_dir"):
+                mod.get_save_dir = get_save_dir
+        _ULTRA_SAVE_DIR_PATCHED = True
+
+    for mod_name in ("ultralytics.utils", "ultralytics.cfg"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        if hasattr(mod, "RUNS_DIR"):
+            mod.RUNS_DIR = Path(runs_dir)
+    return runs_dir
+
+class _DownloadCancelled(Exception):
+    """内部信号：调用方通过 cancel_check 主动取消下载（保留 .part 供续传）。"""
+
+
+def download_file(url, save_path, retries: int = 3, timeout: int = 60,
+                  cancel_check=None) -> bool:
+    """下载文件到 save_path，支持重试、断点续传与主动取消，并显示进度条。
+
+    先写入 `save_path + '.part'`，全部完成后原子重命名为 save_path；失败或取消时
+    保留 `.part` 供下次续传。因此 save_path 一旦存在即为完整文件，不会出现半截文件。
+
+    `cancel_check`：可选无参回调，返回 True 时中断下载（视为暂停，返回 False），
+    用于模型管理页"暂停"——与失败同样保留 .part，下次继续。
     """
     filename = os.path.basename(save_path)
     parent = os.path.dirname(os.path.abspath(save_path))
@@ -78,6 +145,9 @@ def download_file(url, save_path, retries: int = 3, timeout: int = 60) -> bool:
 
     last_err = None
     for attempt in range(1, retries + 1):
+        if cancel_check is not None and cancel_check():
+            print(f"[download] {filename} 已暂停，保留 .part 待续传")
+            return False
         try:
             downloaded = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             headers = {"Range": f"bytes={downloaded}-"} if downloaded > 0 else {}
@@ -106,14 +176,22 @@ def download_file(url, save_path, retries: int = 3, timeout: int = 60) -> bool:
                 unit_divisor=1024,
             ) as bar:
                 for data in response.iter_content(1024 * 64):
+                    if cancel_check is not None and cancel_check():
+                        raise _DownloadCancelled()
                     f.write(data)
                     bar.update(len(data))
             os.replace(part_path, save_path)
             print(f"[download] {filename} 下载完成")
             return True
+        except _DownloadCancelled:
+            print(f"[download] {filename} 已暂停，保留 .part 待续传")
+            return False
         except Exception as e:
             last_err = e
             print(f"[download] {filename} 第 {attempt} 次下载失败: {e}")
+            if attempt < retries and not (cancel_check and cancel_check()):
+                # packaging-plan §10：5xx / 超时 / 连接重置退避 1s / 2s / 4s
+                time.sleep(2 ** (attempt - 1))
 
     print(f"[download] {filename} 下载失败: {last_err}")
     return False

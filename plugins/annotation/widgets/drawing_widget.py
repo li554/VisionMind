@@ -1487,7 +1487,6 @@ class DrawingWidget(QWidget):
         mouse_pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
         self.last_mouse_pos = QPointF(mouse_pos)
         img_pos = self.to_image_coords(mouse_pos)
-
         # 如果点击在图片外部，直接忽略
         if img_pos is None:
             return
@@ -2084,7 +2083,7 @@ class DrawingWidget(QWidget):
                 # 拖动点时鼠标在图像外，仅更新位置不处理拖动
                 self.last_mouse_pos = curr_pos
                 return
-            elif self.dragging_annotation != -1 and img_pos and self.drag_start_img_pos:
+            elif self.dragging_annotation not in (None, -1) and img_pos and self.drag_start_img_pos:
                 # Drag the entire annotation - 保留浮点数精度
                 dx = img_pos.x() - self.drag_start_img_pos.x()
                 dy = img_pos.y() - self.drag_start_img_pos.y()
@@ -2228,7 +2227,7 @@ class DrawingWidget(QWidget):
                 # Point was dragged, notify about update if needed
                 self.dragging_point = None
                 self.annotation_modified.emit()
-            elif self.dragging_annotation != -1:
+            elif self.dragging_annotation not in (None, -1):
                 # Annotation was dragged
                 self.dragging_annotation = -1
                 self.annotation_modified.emit()

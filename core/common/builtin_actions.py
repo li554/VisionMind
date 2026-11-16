@@ -220,13 +220,17 @@ class BuiltinActions:
             return False
         try:
             # 提供受限的eval环境，允许常见内置函数但禁止危险操作
+            # file_exists/list_dir/read_json：供测试断言核验落盘结果（防“界面假成功”）
             safe_builtins = {
                 'len': len, 'str': str, 'int': int, 'float': float, 'bool': bool,
                 'list': list, 'dict': dict, 'set': set, 'tuple': tuple,
                 'abs': abs, 'min': min, 'max': max, 'sum': sum,
                 'range': range, 'enumerate': enumerate, 'zip': zip,
+                'any': any, 'all': all,
                 'isinstance': isinstance, 'hasattr': hasattr, 'getattr': getattr,
                 'normpath': normpath,
+                'file_exists': os.path.exists, 'list_dir': os.listdir,
+                'read_json': lambda p: json.load(open(p, 'r', encoding='utf-8')),
                 'True': True, 'False': False, 'None': None,
             }
             fn = eval(check, {"__builtins__": safe_builtins}, {})
@@ -329,6 +333,7 @@ class BuiltinActions:
                 'list': list, 'dict': dict, 'set': set, 'tuple': tuple,
                 'abs': abs, 'min': min, 'max': max, 'sum': sum,
                 'range': range, 'enumerate': enumerate, 'zip': zip,
+                'any': any, 'all': all,
                 'isinstance': isinstance, 'hasattr': hasattr, 'getattr': getattr,
                 'normpath': normpath,
                 'True': True, 'False': False, 'None': None,
@@ -382,6 +387,234 @@ class BuiltinActions:
         ok = agent.is_ready()
         print(f"    [Agent] 初始化完成: {model} → {ok}")
         return ok
+
+    # ==================== AI 侧栏 UI 驱动（演示录制 / 端到端） ====================
+
+    TYPE_JS = """(function(){
+  var el = document.getElementById('input');
+  if (!el) { return 'no-input'; }
+  el.focus();
+  var txt = __TEXT__;
+  var delay = __DELAY__;
+  var i = 0;
+  window.__vmTypeDone = false;
+  function step() {
+    if (i >= txt.length) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__vmTypeDone = true;
+      return;
+    }
+    el.value += txt.charAt(i);
+    i += 1;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.scrollTop = el.scrollHeight;
+    setTimeout(step, delay);
+  }
+  step();
+  return 'typing';
+})()"""
+
+    SEND_JS = "(function(){var b=document.getElementById('send-btn'); if(!b){return 'no-btn';} b.click(); return 'clicked';})()"
+    SEND_ENABLED_JS = "(function(){var b=document.getElementById('send-btn'); return !!b && !b.disabled;})()"
+    NEW_CHAT_JS = "(function(){var b=document.getElementById('new-chat-btn'); if(!b){return 'no-btn';} b.click(); return 'clicked';})()"
+    CLEAR_JS = "(function(){var el=document.getElementById('input'); if(!el){return 'no-input';} el.value=''; el.dispatchEvent(new Event('input',{bubbles:true})); return 'cleared';})()"
+    INPUT_JS = "(function(){var el=document.getElementById('input'); return el ? el.value : '';})()"
+
+    @staticmethod
+    def _pump(ms: int):
+        """泵事件等待 ms 毫秒（不阻塞 Qt 事件循环）。"""
+        from PySide6.QtWidgets import QApplication
+        start = time.time()
+        while (time.time() - start) * 1000 < ms:
+            QApplication.processEvents()
+            time.sleep(0.01)
+
+    @staticmethod
+    def _sidebar_js(sidebar, script: str, timeout_ms: int = 5000):
+        """在侧栏 web 页面中执行 JS 并等待返回值（泵事件）。"""
+        from PySide6.QtWidgets import QApplication
+        if sidebar is None:
+            return None
+        view = getattr(sidebar, '_view', None)
+        if view is None:
+            return None
+        page = view.page()
+        box = {'done': False, 'result': None}
+
+        def _cb(result):
+            box['result'] = result
+            box['done'] = True
+
+        try:
+            page.runJavaScript(script, _cb)
+        except Exception as e:
+            print(f"    [Sidebar] JS 调用失败: {e}")
+            return None
+        start = time.time()
+        while not box['done']:
+            QApplication.processEvents()
+            if (time.time() - start) * 1000 > timeout_ms:
+                print(f"    [Sidebar] JS 等待超时（>{timeout_ms}ms）")
+                return None
+            time.sleep(0.01)
+        return box['result']
+
+    def _sidebar_set_visible(self, mw, visible: bool):
+        """显示/隐藏 AI 侧栏（走主窗口真实入口，分隔条与标题栏按钮状态同步）。"""
+        sidebar = getattr(mw, '_ai_sidebar', None)
+        if sidebar is None:
+            print("    [Sidebar] 主窗口未创建 AI 侧栏")
+            return None
+        if sidebar.isVisible() != visible:
+            mw.toggle_ai_sidebar()
+            self._pump(350)
+        return sidebar
+
+    def _sidebar_wait_ready(self, sidebar, timeout_ms: int = 20000) -> bool:
+        """等待侧栏 web 前端与输入框就绪。"""
+        start = time.time()
+        while (time.time() - start) * 1000 < timeout_ms:
+            self._pump(60)
+            if not getattr(sidebar, '_js_ready', False):
+                continue
+            if self._sidebar_js(sidebar, "!!document.getElementById('input')", 2000):
+                return True
+        print("    [Sidebar] web 前端未就绪")
+        return False
+
+    def _sidebar_type(self, sidebar, text: str, char_delay: int = 45) -> bool:
+        """在输入框里逐字输入（可见打字效果，与真人输入一致）。"""
+        script = (self.TYPE_JS
+                  .replace('__TEXT__', json.dumps(text, ensure_ascii=False))
+                  .replace('__DELAY__', str(int(char_delay))))
+        res = self._sidebar_js(sidebar, script, 5000)
+        if res != 'typing':
+            print(f"    [Sidebar] 输入框不可用: {res}")
+            return False
+        budget = int(char_delay) * len(text) + 12000
+        start = time.time()
+        while (time.time() - start) * 1000 < budget:
+            if self._sidebar_js(sidebar, "window.__vmTypeDone === true", 2000):
+                print(f"    [Sidebar] 已输入 {len(text)} 个字符（{char_delay}ms/字）")
+                return True
+            self._pump(40)
+        print("    [Sidebar] 输入超时")
+        return False
+
+    def _sidebar_send(self, sidebar, pause_ms: int = 0) -> bool:
+        """点击发送按钮（发送前可停留，便于念白对齐）。"""
+        value = self._sidebar_js(sidebar, self.INPUT_JS, 3000) or ''
+        if not value.strip():
+            print("    [Sidebar] 输入框为空，未发送")
+            return False
+        start = time.time()
+        while (time.time() - start) * 1000 < 5000:
+            if self._sidebar_js(sidebar, self.SEND_ENABLED_JS, 2000):
+                break
+            self._pump(50)
+        if pause_ms > 0:
+            print(f"    [Sidebar] 发送前停留 {pause_ms}ms")
+            self._pump(pause_ms)
+        res = self._sidebar_js(sidebar, self.SEND_JS, 3000)
+        if res == 'clicked':
+            print("    [Sidebar] 已点击发送")
+            return True
+        print(f"    [Sidebar] 无法点击发送: {res}")
+        return False
+
+    @action("agent.sidebar", description="驱动 AI 侧栏 UI（演示录制/端到端测试用）。\n"
+            "- op=show/hide/toggle: 显示/隐藏/切换侧栏（走主窗口真实入口）\n"
+            "- op=new_session: 新建对话\n"
+            "- op=type: 在输入框逐字输入 text（char_delay 毫秒/字，可见打字过程）\n"
+            "- op=send: 点击发送按钮（text 非空时先逐字输入）\n"
+            "- op=type_send: 逐字输入后停留 pause_before_send 毫秒再点击发送（录制常用）\n"
+            "- op=stop: 运行中点击停止\n"
+            "- op=clear: 清空输入框\n"
+            "- op=wait_ready: 等待 web 前端与输入框就绪\n"
+            "- op=wait_idle: 泵事件等待 Agent 执行结束（timeout 毫秒）\n"
+            "- op=state: 打印侧栏状态（可见/就绪/运行中/输入框内容）", category="基础控制",
+            params={"op": "str", "text": "str", "char_delay": "int", "pause_before_send": "int", "timeout": "int"})
+    def agent_sidebar(self, op: str = "toggle", text: str = "", char_delay: int = 45,
+                      pause_before_send: int = 500, timeout: int = 600000):
+        """AI 侧栏 UI 驱动：让录屏里能看到真实打字、真实点击发送。"""
+        if not self._engine or not getattr(self._engine, 'main_window', None):
+            return False
+        mw = self._engine.main_window
+        agent = getattr(mw, '_ai_agent', None)
+        op = (op or "toggle").strip().lower()
+
+        if op == "toggle":
+            mw.toggle_ai_sidebar()
+            self._pump(350)
+            sidebar = getattr(mw, '_ai_sidebar', None)
+            print(f"    [Sidebar] 切换侧栏 → visible={bool(sidebar and sidebar.isVisible())}")
+            return True
+        if op == "hide":
+            ok = self._sidebar_set_visible(mw, False) is not None
+            print(f"    [Sidebar] 隐藏侧栏: {ok}")
+            return ok
+        if op == "show":
+            sidebar = self._sidebar_set_visible(mw, True)
+            print(f"    [Sidebar] 显示侧栏: {sidebar is not None}")
+            return sidebar is not None
+
+        sidebar = self._sidebar_set_visible(mw, True)
+        if sidebar is None:
+            return False
+        if op in ("new_session", "new_chat", "new", "type", "send", "type_send", "stop", "clear", "wait_ready", "state"):
+            if not self._sidebar_wait_ready(sidebar):
+                return False
+
+        if op in ("new_session", "new_chat", "new"):
+            self._sidebar_js(sidebar, self.CLEAR_JS, 3000)
+            res = self._sidebar_js(sidebar, self.NEW_CHAT_JS, 3000)
+            self._pump(300)
+            print(f"    [Sidebar] 新建对话: {res}")
+            return res == 'clicked'
+        if op == "clear":
+            res = self._sidebar_js(sidebar, self.CLEAR_JS, 3000)
+            print(f"    [Sidebar] 清空输入框: {res}")
+            return res == 'cleared'
+        if op == "wait_ready":
+            print("    [Sidebar] web 前端就绪")
+            return True
+        if op == "state":
+            value = self._sidebar_js(sidebar, self.INPUT_JS, 3000) or ''
+            busy = bool(agent and agent.is_busy())
+            print(f"    [Sidebar] visible={sidebar.isVisible()} ready={getattr(sidebar, '_js_ready', False)} "
+                  f"busy={busy} input={len(value)} chars")
+            return True
+        if op == "stop":
+            busy = bool(agent and agent.is_busy())
+            if not busy:
+                print("    [Sidebar] Agent 当前空闲，无需停止")
+                return True
+            res = self._sidebar_js(sidebar, self.SEND_JS, 3000)
+            print(f"    [Sidebar] 停止请求: {res}")
+            return res == 'clicked'
+        if op == "wait_idle":
+            if agent is None:
+                return False
+            start = time.time()
+            while agent.is_busy():
+                self._pump(100)
+                if (time.time() - start) * 1000 > timeout:
+                    print(f"    [Sidebar] 等待 Agent 空闲超时（>{timeout}ms）")
+                    return False
+            elapsed = (time.time() - start) * 1000
+            print(f"    [Sidebar] Agent 空闲（等待 {elapsed:.0f}ms）")
+            return True
+
+        # type / send / type_send
+        if text:
+            if not self._sidebar_type(sidebar, text, char_delay):
+                return False
+        if op == "type":
+            return True
+        if op == "type_send" and not text:
+            print("    [Sidebar] type_send 需要 text")
+            return False
+        return self._sidebar_send(sidebar, pause_before_send if op == "type_send" else 0)
 
     @action("agent.chat", description="向 AI Agent 发送一条自然语言指令（异步执行）。\n"
             "- text: 要发送的指令文本\n"
@@ -585,6 +818,16 @@ class BuiltinActions:
         # 期望被调用的工具：默认取该 action 的显示名（去掉前缀后的一段，如 get_state）
         display_name = resolved.split(".", 1)[1] if "." in resolved else resolved
         expected = expect_tool or display_name
+        # 显式传入 expect_tool 时（而非默认推导），期望工具命中必须参与判定
+        expected_required = bool(expect_tool)
+
+        # 报告不复用：先删除旧报告，避免早退/超时时把上一轮结果误当本轮结果
+        if save_report:
+            try:
+                if os.path.exists(save_report):
+                    os.remove(save_report)
+            except OSError as e:
+                print(f"    [Agent] 清理旧报告失败（忽略）: {e}")
 
         # 生成指令（默认从 meta 语义生成，不泄露工具名；hint=True 时点名工具）
         prompt = instruction
@@ -596,17 +839,20 @@ class BuiltinActions:
         agent = getattr(mw, '_ai_agent', None)
         if agent is None:
             print("    [Agent] 主窗口未创建 AI Agent")
+            self._save_abort_report(save_report, prompt, "主窗口未创建 AI Agent")
             return False
 
         # ① 初始化（复用 agent.initialize，幂等；未配置 API Key 时返回 False）
         if not self.agent_initialize():
             print("    [Agent] Agent 初始化失败（请确认已配置 API Key）")
+            self._save_abort_report(save_report, prompt, "Agent 初始化失败")
             return False
 
         # ② 发送指令（等待前一任务退出后重置会话）
         if agent.is_busy():
             if not agent.stop_and_wait(max_wait):
                 print(f"    [Agent] 等待 Agent 空闲超时（>{max_wait}ms）")
+                self._save_abort_report(save_report, prompt, "等待 Agent 空闲超时")
                 return False
         # ---- 基准测试：策略注入与指标采集 ----
         # 工具调度策略（基准测试用）：不指定则维持当前策略不变
@@ -656,27 +902,21 @@ class BuiltinActions:
             metrics["context_total_tokens"] = (
                 metrics.get("context_system_tokens", 0) + metrics.get("context_tools_tokens", 0)
             )
-            # lru 窗口统计（窗口大小 / 实际窗口 / 保底数 / 裁剪数），便于对比窗口前后差异
+            # 工具暴露统计（模式/覆盖率/工具 token/裁剪），供基准报告与人工复核
             try:
                 tm = getattr(agent, '_tool_manager', None)
-                if tm is not None and hasattr(tm, 'get_window_stats'):
-                    metrics["lru_window"] = tm.get_lru_window_size()
-                    stats = tm.get_window_stats()
+                if tm is not None and hasattr(tm, 'get_exposure_stats'):
+                    stats = tm.get_exposure_stats()
                     if stats:
-                        metrics["lru_window_stats"] = {
+                        metrics["tool_exposure"] = {
                             k: stats.get(k) for k in
-                            ("window_size", "window_target", "max_window_size", "mandatory",
-                             "protected", "protect_min_score", "relevant_candidates",
-                             "activated_mandatory", "relevance_budget_trimmed",
-                             "candidates", "exposed_actions", "dropped", "auto_expanded",
-                             "keyword_domains", "active_domains",
-                             # 保底名单：基准报告需要能证明「保底集合里有没有任务期望工具」
-                             # （analyze 时不必再扒日志）；scorer 提供打分器统计
-                             "scorer", "protected_names", "dropped_names",
-                             "relevance_terms")
+                            ("mode", "catalog", "exposed", "coverage", "pinned",
+                             "dropped", "tool_tokens", "tool_token_budget",
+                             "max_count", "pinned_names", "dropped_names",
+                             "retrieval_top", "query_terms")
                         }
             except Exception as e:
-                print(f"    [Agent] 窗口统计采集失败（忽略）: {e}")
+                print(f"    [Agent] 工具暴露统计采集失败（忽略）: {e}")
 
             # ③ 泵事件等待 Agent 空闲（LLM 调用 + 工具执行期间主线程仍响应）
             import time as _time
@@ -686,8 +926,15 @@ class BuiltinActions:
                 QApplication.processEvents()
                 if _time.time() - start > max_wait / 1000.0:
                     print(f"    [Agent] 等待测试完成超时（>{max_wait}ms）")
+                    self._save_abort_report(save_report, prompt, f"等待 Agent 完成超时（>{max_wait}ms）")
                     return False
                 _time.sleep(0.2)
+
+            # 审计：把本轮真实会话落盘，便于人工复核（失败/异常路径也算一次尝试）
+            try:
+                agent.save_session()
+            except Exception as e:
+                print(f"    [Agent] 保存会话失败（忽略）: {e}")
 
         finally:
             # 任务结束恢复原策略，避免影响后续非基准运行
@@ -709,6 +956,7 @@ class BuiltinActions:
         messages = getattr(core_agent, 'messages', None) if core_agent else None
         if not messages:
             print("    [Agent] 无会话记录可判定")
+            self._save_abort_report(save_report, prompt, "无会话记录可判定")
             return False
 
         tool_calls, assistant_texts, plan_found = self._parse_session(messages)
@@ -723,13 +971,27 @@ class BuiltinActions:
 
         errors = [tc for tc in tool_calls if tc.get("ok") is False]
         no_error_ok = not errors
-        task_ok = any((t.strip()) for t in assistant_texts) or (tool_calls and all(tc.get("ok") is True for tc in tool_calls))
+        # 最终回复：只认「最后一条纯文本 assistant 消息」，避免把中途计划/叙述当收尾。
+        final_reply = ""
+        for content in reversed(assistant_texts):
+            if (content or "").strip():
+                final_reply = content
+                break
+        final_reply_ok = bool(final_reply.strip())
+        # worker 层异常（429/网络/未捕获异常）不会写进 messages，需单独采集：
+        worker_error = str(getattr(agent, "_last_error", "") or "")
+        worker_error_ok = not worker_error
+        if self_stop:
+            # 自停模式严格判定：多轮工具调用 + 无调用错 + 有最终文本回复 + 无 worker 异常 + 未跑飞
+            task_ok = final_reply_ok and bool(tool_calls) and no_error_ok and worker_error_ok
+        else:
+            # 单步工具测试允许「工具全部成功但模型没总结」，但同样不接受 worker 异常
+            task_ok = final_reply_ok or (tool_calls and all(tc.get("ok") is True for tc in tool_calls))
         plan_ok = plan_found is not False
 
-        # 自停完整性判定（多步真实对话指令）：不强制命中某个目标工具，
+        # 自停完整性判定（多步真实对话指令）：
         # 只看 agent 是否自主、正确地完整执行到自然停止 —— 无报错 + 有最终回复 + 未跑飞。
-        # 业务错误不计入"访问/调用错"（命中率单独统计），故此处 no_error_ok 指调用层无崩溃。
-        self_stop_runner_ok = bool(tool_calls) and no_error_ok and task_ok
+        self_stop_runner_ok = bool(tool_calls) and no_error_ok and task_ok and worker_error_ok
 
         # 防跑飞：工具调用过多，或反复调用同一工具（含失败重试）视为异常冗余，任务即使"完成"也不予通过
         _MAX_CALLS = 50
@@ -749,10 +1011,13 @@ class BuiltinActions:
                     seq = 1
 
         if self_stop:
-            # agent 自停完整性：多轮完整执行 + 无调用错 + 有最终回复 + 未跑飞。
-            all_ok = self_stop_runner_ok and runaway_ok and (plan_ok if require_plan else True)
+            # agent 自停完整性：多轮完整执行 + 无调用错 + 有最终回复 + 无 worker 异常 + 未跑飞。
+            # 若显式传了 expect_tool，则同时要求该工具被命中（可用于“指令必须先调用某工具”的验收）。
+            all_ok = (self_stop_runner_ok and runaway_ok
+                      and (plan_ok if require_plan else True)
+                      and (expected_hit if expected_required else True))
         else:
-            all_ok = expected_hit and no_error_ok and (plan_ok if require_plan else True) and task_ok and runaway_ok
+            all_ok = expected_hit and no_error_ok and (plan_ok if require_plan else True) and task_ok and runaway_ok and worker_error_ok
 
         # ---- 基准测试指标：工具命中率 / 轮次 ----
         # 命中定义（用户口径）=「正确访问」+「正确调用」：
@@ -800,14 +1065,19 @@ class BuiltinActions:
                 "no_error": no_error_ok,
                 "plan_followed": plan_ok,
                 "task_completed": task_ok,
+                "final_reply_ok": final_reply_ok,
+                "worker_error_ok": worker_error_ok,
                 "no_runaway": runaway_ok,
             },
             "details": {
                 "not_called": False if expected_hit else expected,
                 "errors": [{"name": e["name"], "result": (e.get("result") or "")[:200]} for e in errors],
-                "final_reply": (assistant_texts[-1] if assistant_texts else "")[:300],
+                "final_reply": (final_reply or "")[:300],
+                "worker_error": worker_error[:300],
             },
-            "tool_calls": [{"name": tc["name"], "arguments": tc["arguments"], "ok": tc["ok"]} for tc in tool_calls],
+            "tool_calls": [{"name": tc["name"], "arguments": tc["arguments"],
+                            "ok": tc["ok"], "result": (tc.get("result") or "")[:500]}
+                           for tc in tool_calls],
             "metrics": metrics,
         }
         self._print_action_test_report(report, tool_calls)
@@ -879,6 +1149,32 @@ class BuiltinActions:
                 f"执行完成后简要说明结果。")
 
     @staticmethod
+    def _save_abort_report(save_report, instruction, reason):
+        """早退/异常路径也落一份报告，避免旧报告被误当本轮结果。"""
+        if not save_report:
+            return
+        report = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "kind": "action_test",
+            "instruction": instruction,
+            "passed": False,
+            "aborted": True,
+            "abort_reason": reason,
+            "checks": {
+                "expected_tool_called": False,
+                "no_error": False,
+                "plan_followed": False,
+                "task_completed": False,
+                "final_reply_ok": False,
+                "worker_error_ok": False,
+                "no_runaway": False,
+            },
+            "details": {"abort_reason": reason},
+            "tool_calls": [],
+        }
+        BuiltinActions._save_action_test_report(report, save_report)
+
+    @staticmethod
     def _print_action_test_report(report, tool_calls):
         """打印工具自测报告到控制台"""
         print("========== [工具调用自测] ==========")
@@ -897,6 +1193,10 @@ class BuiltinActions:
         print(f"    {'✅' if c['no_error'] else '❌'} 调用无报错")
         print(f"    {'✅' if c['plan_followed'] else '❌'} 按计划执行")
         print(f"    {'✅' if c['task_completed'] else '❌'} 任务完成（有最终回复）")
+        if "final_reply_ok" in c:
+            print(f"    {'✅' if c['final_reply_ok'] else '❌'} 最终回复非空")
+        if "worker_error_ok" in c:
+            print(f"    {'✅' if c['worker_error_ok'] else '❌'} 无 worker 异常（429/网络等）")
         d = report["details"]
         if d["not_called"]:
             print(f"    [未调用] {d['not_called']}")
@@ -918,6 +1218,173 @@ class BuiltinActions:
             print(f"    [Agent] 自测报告已保存: {path}")
         except Exception as e:
             print(f"    [Agent] 自测报告保存失败: {e}")
+
+    # ==================== 工具暴露离线评估（测试用） ====================
+
+    @action("control.eval_tool_retrieval",
+            description="离线评估当前工具暴露方案（auto：全量优先 + 超阈值分层）：\n"
+                        "- 对代表性指令构建真实工具集，统计暴露覆盖率、期望工具召回、工具 schema token；\n"
+                        "- 输出容量外推（150/200/300/500 工具时的 schema token）与分层兜底目录体积；\n"
+                        "- cases：可选，[{name, instruction, expected:[工具display_name], interface}]；缺省用内置用例；\n"
+                        "- save_report：报告输出路径；\n"
+                        "- 仅测试用（scope=ui），不启动 Agent、不调用 LLM",
+            category="基础控制", params={"cases": "list", "save_report": "str"}, scope="ui")
+    def eval_tool_retrieval(self, cases=None, save_report="outputs/tool_retrieval_eval.json"):
+        """离线评估工具暴露覆盖率/召回/token 与容量外推（不调用 Agent/LLM）。"""
+        if not self._engine or not getattr(self._engine, "main_window", None):
+            return False
+        mw = self._engine.main_window
+        agent = getattr(mw, "_ai_agent", None)
+        manager = getattr(agent, "_tool_manager", None) if agent else None
+        if manager is None:
+            from core.agent.dynamic_tool_manager import DynamicToolManager
+            manager = DynamicToolManager(mw)
+        from core.agent.token_budget import estimate_tools_tokens
+        from core.agent.tool_index import CapabilityIndex
+        from core.common.action_registry import ActionRegistry
+        registry = ActionRegistry.instance()
+        index = CapabilityIndex.instance().ensure(registry)
+
+        default_cases = [
+            {"name": "示例标注全流程",
+             "instruction": "打开自然图像项目的ADE_val_00000022.jpg这张图片，然后分割出左上角第一个窗户；"
+                            "将其添加为示例，然后基于该示例标注整张图片。",
+             "expected": ["manual.select_project", "manual.find_images", "manual.select_image",
+                          "batch.one_click_by_current", "resource.set_as_example",
+                          "manual.get_annotations_for_image", "manual.clear_annotations"],
+             "interface": "AnnotationInterface"},
+            {"name": "用参考示例标完整图",
+             "instruction": "用图里左上角那扇窗当参考，把整张图相似的窗都标出来",
+             "expected": ["batch.one_click_by_current", "resource.list_examples",
+                          "resource.set_as_example", "manual.get_state"],
+             "interface": "AnnotationInterface"},
+            {"name": "抠出指定目标（无词表词）",
+             "instruction": "把画面左上角那个目标抠出来，存成一条标注",
+             "expected": ["manual.predict_mask_with_bbox", "manual.add_annotation",
+                          "manual.save_current"],
+             "interface": "AnnotationInterface"},
+            {"name": "导出 COCO",
+             "instruction": "把当前项目导出成 COCO 格式",
+             "expected": ["export", "list_versions"],
+             "interface": "VersionInterface"},
+            {"name": "统计分析",
+             "instruction": "统计当前项目里每类标注的数量",
+             "expected": ["manual.get_state", "manual.get_annotations_for_image"],
+             "interface": "DashboardInterface"},
+            {"name": "数据集划分",
+             "instruction": "把这批图按 8:2 划分训练和验证集",
+             "expected": ["manual.dataset_splits", "manual.set_split"],
+             "interface": "AnnotationInterface"},
+            {"name": "隐藏全部标注",
+             "instruction": "把当前图片的标注都藏起来，我要看原图",
+             "expected": ["manual.toggle_annotation_visibility", "manual.set_annotation_visibility"],
+             "interface": "AnnotationInterface"},
+            {"name": "类别重命名",
+             "instruction": "把 window 这个类别改名叫窗户",
+             "expected": ["manual.rename_category", "manual.merge_categories"],
+             "interface": "AnnotationInterface"},
+            {"name": "清理示例库",
+             "instruction": "把示例库里的示例全部清掉",
+             "expected": ["resource.clear_example_library", "resource.list_examples"],
+             "interface": "AnnotationInterface"},
+            {"name": "导航下一张",
+             "instruction": "切换到下一张图片",
+             "expected": ["manual.navigate"],
+             "interface": "AnnotationInterface"},
+            {"name": "导入外部数据集",
+             "instruction": "把一个外部数据集导入到项目里",
+             "expected": ["import_dataset", "import_images"],
+             "interface": "DashboardInterface"},
+            {"name": "局部查看标注",
+             "instruction": "看一下第 3 张图里那条标注的局部放大图",
+             "expected": ["manual.select_image", "manual.get_annotations_for_image"],
+             "interface": "AnnotationInterface"},
+        ]
+        cases = cases or default_cases
+        rows = []
+        for case in cases:
+            instruction = case.get("instruction", "")
+            expected = list(case.get("expected") or [])
+            iface = case.get("interface") or manager.get_current_interface()
+            tools = manager.build_tools_for_context(
+                core_tools=[], user_input=instruction, current_interface=iface,
+                recent_categories=[])
+            names = [t.name for t in tools]
+            tool_tokens = estimate_tools_tokens(tools)
+            catalog_names = {e.display_name for e in index.entries()}
+            exposure = manager.get_exposure_stats() or {}
+            hits = [e for e in expected if e in names]
+            coverage = len(catalog_names & set(names)) / max(1, len(catalog_names))
+            rows.append({
+                "case": case.get("name", ""),
+                "instruction": instruction,
+                "expected": expected,
+                "hits": hits,
+                "miss": [e for e in expected if e not in hits],
+                "recall": len(hits) / len(expected) if expected else 1.0,
+                "exposure_mode": exposure.get("mode", ""),
+                "exposed_count": len(names),
+                "coverage": round(coverage, 4),
+                "tool_tokens": tool_tokens,
+                "exposed_sample": names[:30],
+            })
+
+        total_expected = sum(len(r["expected"]) for r in rows) or 1
+        total_hits = sum(len(r["hits"]) for r in rows)
+        avg_count = int(sum(r["exposed_count"] for r in rows) / max(1, len(rows)))
+        avg_tokens = int(sum(r["tool_tokens"] for r in rows) / max(1, len(rows)))
+        per_tool = avg_tokens / max(1, avg_count)
+        projection = {
+            n: {"tool_schema_tokens_est": int(per_tool * n),
+                "payload_kb_est": round(per_tool * n * 3.2 / 1024, 1)}
+            for n in (150, 200, 300, 500)
+        }
+        try:
+            catalog_tokens = {
+                "desc": int(len(index.render_catalog(detail="desc")) / 1.6),
+                "names": int(len(index.render_catalog(detail="names")) / 1.6),
+            }
+        except Exception:
+            catalog_tokens = {}
+        report = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "catalog_size": len(index.entries()),
+            "exposure_mode": rows[0]["exposure_mode"] if rows else "",
+            "expected_recall": round(total_hits / total_expected, 4),
+            "avg_coverage": round(sum(r["coverage"] for r in rows) / max(1, len(rows)), 4),
+            "avg_exposed_count": avg_count,
+            "avg_tool_tokens": avg_tokens,
+            "per_tool_tokens": round(per_tool, 1),
+            "catalog_tokens": catalog_tokens,
+            "capacity_projection": projection,
+            "rows": rows,
+        }
+
+        print("========== [工具暴露方案离线评估] ==========")
+        print(f"  工具总数: {report['catalog_size']}   暴露模式: {report['exposure_mode'] or '-'}")
+        print(f"  期望工具召回: {total_hits}/{total_expected} = {report['expected_recall']:.1%}"
+              f"   平均覆盖率: {report['avg_coverage']:.1%}")
+        print(f"  本轮暴露工具: 平均 {avg_count} 个   schema token 平均 {avg_tokens}"
+              f"（{per_tool:.0f}/工具）")
+        if catalog_tokens:
+            print(f"  兜底目录 token: 带描述≈{catalog_tokens['desc']} / 仅名称≈{catalog_tokens['names']}")
+        print("  容量外推（全量 schema）: " +
+              " ".join(f"N={n}→≈{v['tool_schema_tokens_est']}t" for n, v in projection.items()))
+        for r in rows:
+            mark = "✅" if not r["miss"] else "❌"
+            print(f"  {mark} {r['case']}: 命中 {r['hits']}  暴露 {r['exposed_count']} 个"
+                  f"  tokens {r['tool_tokens']}  模式 {r['exposure_mode']}")
+        print("======================================")
+        try:
+            from core.common.config import Config
+            path = save_report or os.path.join(Config.OUTPUTS_DIR, "tool_retrieval_eval.json")
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+            print(f"  [Eval] 报告已保存: {path}")
+        except Exception as e:
+            print(f"  [Eval] 报告保存失败: {e}")
+        return True
 
     # ==================== 意图分析（操作/状态实时分析） ====================
 
@@ -984,21 +1451,27 @@ class BuiltinActions:
                         })
                         pending[tc.get("id")] = idx
                     if plan_found is None:
-                        plan_found = ("## 执行计划" in plan_text + content) or ("执行计划" in plan_text + content)
+                        plan_found = "执行计划" in (plan_text + content)
                 else:
                     assistant_texts.append(content)
                     if plan_found is None:
                         plan_text += "\n" + content
+                        plan_found = "执行计划" in plan_text
             elif role == "tool":
                 tid = m.get("tool_call_id")
                 if tid in pending:
                     idx = pending[tid]
                     result = m.get("content") or ""
                     tool_calls[idx]["result"] = result
-                    # 失败判定：既支持 ❌/Error 前缀，也支持 JSON 结构错误（如 {"status": "error"}）
+                    # 失败判定：❌/Error/中文"错误:" 前缀，或 JSON 结构错误（如 {"status": "error"}）
                     stripped = result.lstrip()
                     json_error = '"status": "error"' in stripped[:600] or '"status":"error"' in stripped[:600]
-                    tool_calls[idx]["ok"] = not (stripped.startswith("❌") or stripped.startswith("Error") or json_error)
+                    tool_calls[idx]["ok"] = not (
+                        stripped.startswith("❌")
+                        or stripped.startswith("Error")
+                        or stripped.startswith("错误")
+                        or json_error
+                    )
         return tool_calls, assistant_texts, plan_found
 
     @staticmethod

@@ -8,7 +8,6 @@ from typing import List, Any, Optional
 
 from .base import ModelInterface, MockBoxes, MockMasks, MockResults
 from .registry import register_model
-from ..utils import _cleanup_runs
 
 # 可视化调试开关
 DEBUG_VIS = False

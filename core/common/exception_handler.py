@@ -14,12 +14,42 @@ from PySide6.QtWidgets import QMessageBox, QApplication
 # 配置日志
 log_file = None
 
+# faulthandler 的输出文件句柄：必须常驻，否则句柄被 GC 后崩溃时的栈会写丢。
+_fault_log_handle = None
+
+
+def _install_faulthandler(log_path):
+    """把 faulthandler 接到崩溃日志 —— 原生崩溃时唯一能留下的证据。
+
+    本项目实测的闪退签名是 Qt6Core.dll 里的 abort()（异常码 0xC0000409，
+    fail-fast）：进程被直接杀掉，Python 的 excepthook、threading.excepthook、
+    qInstallMessageHandler 都不会执行，所以 crash_log 里常常只有一行
+    "Application exiting normally"。faulthandler 挂在信号层面，能在这个时刻
+    把所有线程的 Python 栈 flush 到文件，下一次闪退就能看出是哪个线程/哪一行
+    （正常退出不会写任何东西）。
+    """
+    global _fault_log_handle
+    if _fault_log_handle is not None:
+        return
+    try:
+        import faulthandler
+        handle = open(log_path, "a", encoding="utf-8", errors="replace")
+        handle.write(
+            "===== faulthandler armed at "
+            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} =====\n"
+        )
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+        _fault_log_handle = handle
+    except Exception as e:  # 诊断设施失败绝不能影响启动
+        print(f"[ExceptionHandler] faulthandler 安装失败: {e}")
+
 def setup_exception_logging(log_path=None):
     """设置异常日志记录"""
     global log_file
     if log_path is None:
-        from .config import Config
-        log_dir = os.path.join(Config.ROOT_DIR, "logs")
+        from .app_paths import logs_dir
+        log_dir = logs_dir()
         log_path = f"{log_dir}/crash_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
     
     # 确保日志目录存在
@@ -49,6 +79,7 @@ def setup_exception_logging(log_path=None):
     root_logger.addHandler(console_handler)
     
     log_file = log_path
+    _install_faulthandler(log_path)
     return log_path
 
 def log_exception(exc_type, exc_value, exc_traceback, context=""):

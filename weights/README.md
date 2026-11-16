@@ -29,7 +29,7 @@
 > 用于**手动核对 / 离线部署**，一般无需手动放置。
 >
 > ⚠️ 少数权重**无法自动下载**，仍需手动获取（详见第四、五节）：
-> `sam3.pt`（需 HuggingFace 授权）、`trtsam3` 引擎（私有包）、VitMatte（HF 整目录）。
+> `sam3.pt`（需 HuggingFace 授权）、VitMatte（HF 整目录）。
 >
 > ⚠️ Ultralytics 系权重（`sam_b.pt`、`sam2.1_b.pt`、`mobile_sam.pt`、`yolo*.pt`、
 > `yoloe-26*-seg.pt`、`mobileclip2_b.ts` …）的下载链接规则统一为：
@@ -69,7 +69,6 @@ weights/
 | `yolo_dir` | `weights/yolo` | YOLO / YOLOE 权重目录 |
 | `hqsam_dir` | `weights/hqsam` | HQ-SAM 权重目录 |
 | `refine_dir` / `vitmatte_dir` | `weights/refine` / `…/vitmatte-small-composition-1k` | 细化模型目录 |
-| `trt_dir` | `weights/trtsam3` | TensorRT 版 SAM3 引擎目录（`trtsam3` 依赖私有包 `trtsam`，开源版不可用，见第四节） |
 
 ---
 
@@ -159,10 +158,6 @@ ONNX 版需要 **编码器 + 解码器** 两个文件，成对放置，缺一不
 > `sam3` 依赖 `clip` 包的特殊 fork：`pip install git+https://github.com/ultralytics/CLIP.git`
 > （否则会报 `'SimpleTokenizer' object is not callable`）。
 >
-> ⚠️ `trtsam3`（TensorRT 版 SAM3）依赖私有包 `trtsam`，**未发布到公共 PyPI，开源版不可用**；
-> 但它默认出现在 `core/core.json → enabled_auto_models` 中，启动时会加载失败——可在
-> 「设置 → 模型配置」里移除该项，或忽略该失败提示。
->
 > `yoloe-26s` 对应的权重文件名是 `yolo26s-seg.pt`（不含 `e`，与配置 `yoloe_26s_path` 一致），
 > 与 `yoloe-26x/n-seg.pt` 的命名不同，按上表/下载脚本放置即可。
 
@@ -206,6 +201,11 @@ optimum-cli export onnx --model weights/refine/vitmatte-small-composition-1k \
 ```bash
 pip install segmentation-refinement
 ```
+
+权重文件固定为 `weights/refine/model`（无扩展名，约 258.5 MB）。其直链即该包内置的官方地址
+`https://github.com/hkchengrex/CascadePSP/releases/download/v1.0/model`
+（MD5 `7478d4a9c42ab52beb6d7e9683402fe0`），已登记在 `resources/models.json`，可在
+「模型管理」页直接下载；手动下载后放到上述路径即可，包启动时会直接复用、不再联网。
 
 ### 5.3 混合细化（hybrid）
 
@@ -326,10 +326,9 @@ hf download hustvl/vitmatte-small-composition-1k --local-dir weights/refine/vitm
    |------|-------------|
    | 控制台打印「模型加载失败」 | 目标文件不存在或路径与 `core.json` 不一致，按第二节核对 |
    | `hqsam_b/l/tiny` 在菜单里找不到 | 未安装可选依赖：`pip install segment-anything-hq`（只影响 HQ-SAM 的 `.pt` 版；`hqsam_onnx_*` 不需要它） |
-   | `trtsam3` 加载失败 / 提示缺少 `trtsam` | 属预期：`trtsam` 为私有包、未公开，开源版不支持；在设置中移除 `trtsam3` 或忽略即可（见第四节） |
    | `'SimpleTokenizer' object is not callable` | 装了标准 `clip` 而非 fork：`pip install git+https://github.com/ultralytics/CLIP.git` |
    | `FileNotFoundError: VitMatte模型目录不存在` | `vitmatte_dir` 下缺 `config.json` 等文件，按 5.1 重新下载整个目录 |
-   | 自动下载失败 / 卡住 | 确认网络与 `core.json → download_urls` 是否含该文件名；中断会保留分片、重试可续传；无直链的 `sam3.pt` / `trtsam3` / VitMatte 仍需手动放置（见第四、五节） |
+   | 自动下载失败 / 卡住 | 确认网络与 `core.json → download_urls` 是否含该文件名；中断会保留分片、重试可续传；无直链的 `sam3.pt` / VitMatte 仍需手动放置（见第四、五节） |
 
 3. 权重文件缺失不影响程序启动，只是对应模型不可用；切换模型时会自动释放上一个模型占用的显存。
 

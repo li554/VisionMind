@@ -1,4 +1,44 @@
-outputs/*
+# ============================================================
+# VisionMind .gitignore
+# 发布内容：core/ plugins/ resources/ docs/（not-exposed 除外）、
+#           scripts/、README 等；config 仅本地测试流程使用
+# 不发布：tests/（内部测试）、external/（外围工程）、
+#         docs/not-exposed/（内部文档）、output/（运行产物）
+# ============================================================
+
+# 运行产物 / 本地缓存
+output/
+outputs/
+logs/*
+debug_output/
+/runs/
+core/runs/*
+results/*
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# 本地配置与密钥
+settings.json
+.env
+config/*
+
+# 权重与模型（体积大，按需下载）
+weights/*
+!weights/README.md
+
+# 内部测试（不随仓库发布）
+tests/
+
+# 外围工程（视频、安装器、推理服务等，不随程序发布）
+external/
+
+# 内部文档（不暴露给 Git）
+docs/ours/
+docs/architecture/
+
+# 未启用的插件与试验目录
 plugins/flow/*
 plugins/generation/*
 plugins/inference/*
@@ -6,27 +46,18 @@ plugins/kachi/*
 plugins/testing/*
 plugins/unsupervised/*
 plugins/training/*
-config/*
-__pycache__/*
-**/__pycache__/*
-.idea/*
-weights/*
-!weights/README.md
-projects/*
-settings.json
-.env
-.trae/*
-.gitignore
-venv/*
-.vscode/*
+
+# 编辑器 / 工具目录
+.idea/
+.vscode/
 .trae/*
 .mimocode/*
 X-AnyLabeling/*
-results/*
-scripts/*
-logs/*
-core/runs/*
-_test_titlebar.py
 .ppt/*
-/docs/
-blog/*
+venv/
+
+# 杂项
+_test_titlebar.py
+
+# 运行状态（首次启动标记等；现已归到 outputs/state，此项仅忽略历史残留）
+state/

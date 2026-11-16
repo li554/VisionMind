@@ -8,6 +8,7 @@ VS Code 风格的配置界面
 """
 import os
 import json
+import threading
 from PySide6.QtCore import Signal, Qt, QSize
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout, QWidget, QScrollArea,
@@ -975,10 +976,24 @@ class AIProviderSection(QFrame):
                     default_model = m['name']
                 models.append(m)
         from core.common.ai_providers import update_provider
+        from core.common.url_utils import normalize_base_url
+        base_url_text = self._base_url_edit.text().strip()
+        if base_url_text:
+            fixed, url_error = normalize_base_url(base_url_text)
+            if url_error:
+                QMessageBox.warning(self, 'Base URL 无效',
+                                    f'{base_url_text}\n\n{url_error}')
+                self._base_url_edit.setFocus()
+                return
+            if fixed != base_url_text:
+                # 自动修正（去多余方括号/尾斜杠、补 http://、去掉 /chat/completions），
+                # 写回输入框让用户看到实际保存的地址
+                self._base_url_edit.setText(fixed)
+                base_url_text = fixed
         update_provider(
             p['id'],
             name=self._name_edit.text().strip(),
-            base_url=self._base_url_edit.text().strip(),
+            base_url=base_url_text,
             api_key=self._api_key_edit.text().strip(),
             models=models,
             default_model=default_model,
@@ -1012,6 +1027,83 @@ class AIProviderSection(QFrame):
         set_active_provider(p['id'])
         self.providers_changed.emit()
         self._reload()
+
+
+
+class MCPServiceSection(QFrame):
+    """MCP Core 服务手动开关（启动/停止 + 状态）。"""
+
+    _finished = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from qfluentwidgets import StrongBodyLabel, CaptionLabel, PushButton, PrimaryPushButton
+        self._error = ""
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(8)
+        header = StrongBodyLabel("MCP Core 服务")
+        layout.addWidget(header)
+        self._status = CaptionLabel("状态：检测中…")
+        layout.addWidget(self._status)
+        row = QHBoxLayout()
+        self._btn = PrimaryPushButton("启动 MCP 服务")
+        self._btn.clicked.connect(self._on_click)
+        row.addWidget(self._btn)
+        refresh = PushButton("刷新")
+        refresh.clicked.connect(self._refresh)
+        row.addWidget(refresh)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self._token = CaptionLabel("")
+        self._token.setWordWrap(True)
+        layout.addWidget(self._token)
+        self._finished.connect(self._on_finished)
+        self._refresh()
+
+    def _refresh(self):
+        try:
+            from core.common import mcp_core_launcher
+            st = mcp_core_launcher.status()
+        except Exception as e:
+            self._status.setText(f"状态：获取失败 ({type(e).__name__}: {e})")
+            return
+        if st.get("running"):
+            self._status.setText(f"状态：运行中 · {st.get('endpoint')}")
+            self._btn.setText("停止 MCP 服务")
+            self._btn.setEnabled(True)
+            self._token.setText(f"token：{st.get('token_path')}（客户端从该文件读取）")
+        else:
+            self._status.setText("状态：已停止")
+            self._btn.setText("启动 MCP 服务")
+            self._btn.setEnabled(True)
+            self._token.setText(f"启动后 token 写入：{st.get('token_path')}")
+
+    def _on_click(self):
+        from core.common import mcp_core_launcher
+        try:
+            st = mcp_core_launcher.status()
+        except Exception as e:
+            self._status.setText(f"状态：获取失败 ({e})")
+            return
+        self._btn.setEnabled(False)
+        self._status.setText("状态：处理中…")
+        target = mcp_core_launcher.stop if st.get("running") else mcp_core_launcher.start
+
+        def run():
+            self._error = ""
+            try:
+                target()
+            except Exception as e:
+                self._error = f"{type(e).__name__}: {e}"
+            self._finished.emit()
+
+        threading.Thread(target=run, daemon=True, name="mcp-core-ui-toggle").start()
+
+    def _on_finished(self):
+        if self._error:
+            self._status.setText(f"操作失败：{self._error}")
+        self._refresh()
 
 
 # ============================================================
@@ -1140,13 +1232,12 @@ class ConfigInterface(Interface):
         refine_keys = ['refine_method', 'refine_use_onnx', 'refine_fast',
                        'refine_image_size', 'refine_trimap_thickness',
                        'refine_use_roi', 'refine_roi_margin']
-        paths_keys = ['weights_dir', 'sam_dir', 'sam2_dir', 'yolo_dir', 'trt_dir', 'hqsam_dir', 'refine_dir',
+        paths_keys = ['weights_dir', 'sam_dir', 'sam2_dir', 'yolo_dir', 'hqsam_dir', 'refine_dir',
                       'sam_b_path', 'sam_l_path', 'sam_vit_h_path', 'mobile_sam_path',
                       'sam_hq_b_path', 'sam_hq_l_path', 'sam_hq_tiny_path',
                       'sam2_b_path', 'sam2_l_path', 'sam2_hq_b_path', 'sam2_hq_l_path',
                       'yoloe_26x_path', 'yoloe_26n_path', 'yoloe_26s_path', 'yolo11n_path', 'yolov8n_path',
                       'sam3_path', 'sam3_bpe_path',
-                      'vision_encoder', 'text_encoder', 'geometry_encoder', 'decoder', 'tokenizer_path',
                       'vitmatte_onnx_path',
                       'sam_onnx_b_encoder_path', 'sam_onnx_b_decoder_path',
                       'sam_onnx_l_encoder_path', 'sam_onnx_l_decoder_path',
@@ -1194,8 +1285,7 @@ class ConfigInterface(Interface):
             ('SAM 系列权重与 ONNX',
              ('sam_dir', 'sam_b_path', 'sam_l_path', 'sam_vit_h_path', 'mobile_sam_path', 'sam_onnx_')),
             ('SAM2 权重与 ONNX', ('sam2_',)),
-            ('SAM3 权重与组件', ('sam3_', 'vision_encoder', 'text_encoder', 'geometry_encoder',
-                              'decoder', 'tokenizer_path')),
+            ('SAM3 权重与组件', ('sam3_',)),
             ('HQ-SAM 与细化', ('sam_hq_', 'hqsam_', 'vitmatte_onnx_path', 'refine_dir')),
             ('YOLO 系列权重', ('yolo_dir', 'yoloe_', 'yolo11n_path', 'yolov8n_path')),
         ]
@@ -1239,13 +1329,23 @@ class ConfigInterface(Interface):
             'ai_providers', 'agent', 'AI 提供商',
             '按提供商分组管理大语言模型 API 配置。')
         self._add_ai_providers_section(ai_providers_page)
-        # 其他 AI 相关设置（意图分析复用对话 Agent 的提供商/模型，无需独立配置 API Key）
-        # lru_window_size：lru 调度策略每轮暴露的工具数量上限（0=不裁剪）
-        ai_other_keys = ['lru_window_size', 'intent_analysis_cooldown']
+        # 其他 AI 相关设置（工具暴露策略参数；意图分析复用对话 Agent 的提供商/模型）
+        ai_other_keys = ['tool_expose_all', 'tool_expose_all_max', 'tool_max_count',
+                         'tool_max_tokens', 'intent_analysis_cooldown']
         ai_other_items = [s for s in schema if s.get('key') in ai_other_keys]
         if ai_other_items:
-            self._build_schema_page('ai_agent', 'agent', 'AI 助手配置', '工具窗口与意图分析', ai_other_items,
-                                    description='lru 工具窗口控制每轮暴露的工具数量；意图分析复用对话 Agent 的提供商与模型')
+            self._build_schema_page('ai_agent', 'agent', 'AI 助手配置', '工具暴露与意图分析', ai_other_items,
+                                    description='工具暴露采用「全量优先 + 超阈值分层」；'
+                                                'tool_expose_all_max 为全量阈值，tool_max_count/tool_max_tokens '
+                                                '为分层模式下的数量/token 预算')
+        # MCP Core 独立服务（软件内手动启停，不随软件自动启动）
+        mcp_keys = ['mcp_core_host', 'mcp_core_port', 'mcp_core_stop_on_app_exit']
+        mcp_items = [s for s in schema if s.get('key') in mcp_keys]
+        if mcp_items:
+            page = self._build_schema_page('ai_mcp', 'agent', 'MCP 服务', 'MCP Core 独立服务', mcp_items,
+                                           description='手动启动/停止独立 MCP 服务；'
+                                                       'token 保存在 output/state/mcp_core.json。')
+            page.add_section(MCPServiceSection())
 
     def _add_ai_providers_section(self, page):
         """在页面上挂载 AI 提供商管理面板，并在变更时重新初始化 Agent。"""
@@ -1257,6 +1357,7 @@ class ConfigInterface(Interface):
         """从 schema 列表构建设置页面（description 用于页头说明）"""
         page = self._create_page(page_id, group_id, title, description)
         self._add_schema_section(page, section_title, items)
+        return page
 
     def _add_schema_section(self, page, section_title, items):
         """把一组 schema 项构建为一个设置分组并装入页面
@@ -2099,41 +2200,32 @@ class ConfigInterface(Interface):
             return widget.text()
 
     def _load_plugin_setting(self, plugin_id, key, default):
-        """从 config.json 加载插件配置值，annotation 插件走全局 settings"""
+        """从插件配置加载值（打包态读 userdata 副本），annotation 插件走全局 settings"""
         if plugin_id == 'annotation':
             return settings.get(key, default)
         try:
             from core.common.config import Config
+            from core.common.plugin_config import PluginConfig
             import os
-            config_path = os.path.join(Config.ROOT_DIR, 'plugins', plugin_id, 'config.json')
-            if os.path.exists(config_path):
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                for item in config:
-                    if item.get('key') == key:
-                        return item.get('value', item.get('default', default))
-            return default
+            plugin_dir = os.path.join(Config.ROOT_DIR, 'plugins', plugin_id)
+            return PluginConfig(plugin_dir).get(key, default)
         except:
             return default
 
     def _save_plugin_setting(self, plugin_id, key, value):
-        """保存插件配置值到 config.json，annotation 插件走全局 settings"""
+        """保存插件配置值（打包态写 userdata 副本），annotation 插件走全局 settings"""
         if plugin_id == 'annotation':
             settings.set(key, value)
             return
         try:
             from core.common.config import Config
+            from core.common.plugin_config import PluginConfig
             import os
-            config_path = os.path.join(Config.ROOT_DIR, 'plugins', plugin_id, 'config.json')
-            if os.path.exists(config_path):
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                for item in config:
-                    if item.get('key') == key:
-                        item['value'] = value
-                        break
-                with open(config_path, 'w', encoding='utf-8') as f:
-                    json.dump(config, f, indent=2, ensure_ascii=False)
+            plugin_dir = os.path.join(Config.ROOT_DIR, 'plugins', plugin_id)
+            config = PluginConfig(plugin_dir)
+            if key in config:
+                config.set(key, value)
+                config.save()
         except Exception as e:
             print(f"[ConfigInterface] Failed to save plugin setting: {e}")
 

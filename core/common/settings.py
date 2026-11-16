@@ -40,8 +40,9 @@ class CoreSettingsManager(QObject):
 
     def __init__(self, filename="core/core.json"):
         super().__init__()
-        root_dir = Config.ROOT_DIR
-        self.filepath = os.path.join(root_dir, filename)
+        from .app_paths import user_config_path
+        # 打包态：模板（只读资源根）+ 用户目录副本（可写）。开发态两者相同，行为不变。
+        self.filepath = user_config_path(filename)
         self._schema_data: list = []
         self._data: dict = {}
         self.load()

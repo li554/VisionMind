@@ -1,0 +1,62 @@
+[
+    {
+        "key": "blur_threshold",
+        "title": "模糊阈值（Laplacian 方差）",
+        "type": "float",
+        "min": 1.0,
+        "max": 1000.0,
+        "default": 80.0,
+        "value": 80.0,
+        "description": "灰度图 Laplacian 方差低于该值判定为模糊；阈值越高越严格。"
+    },
+    {
+        "key": "brightness_min",
+        "title": "亮度下限",
+        "type": "float",
+        "min": 0.0,
+        "max": 255.0,
+        "default": 35.0,
+        "value": 35.0,
+        "description": "灰度均值低于该值判定为欠曝。"
+    },
+    {
+        "key": "brightness_max",
+        "title": "亮度上限",
+        "type": "float",
+        "min": 0.0,
+        "max": 255.0,
+        "default": 225.0,
+        "value": 225.0,
+        "description": "灰度均值高于该值判定为过曝。"
+    },
+    {
+        "key": "min_width",
+        "title": "最小宽度",
+        "type": "int",
+        "min": 1,
+        "max": 10000,
+        "default": 320,
+        "value": 320,
+        "description": "图片宽度低于该值判定为分辨率不足。"
+    },
+    {
+        "key": "min_height",
+        "title": "最小高度",
+        "type": "int",
+        "min": 1,
+        "max": 10000,
+        "default": 240,
+        "value": 240,
+        "description": "图片高度低于该值判定为分辨率不足。"
+    },
+    {
+        "key": "max_images",
+        "title": "单次最多扫描张数",
+        "type": "int",
+        "min": 1,
+        "max": 100000,
+        "default": 500,
+        "value": 500,
+        "description": "limit=0 时按该上限截断，避免大项目一次扫描过久。"
+    }
+]

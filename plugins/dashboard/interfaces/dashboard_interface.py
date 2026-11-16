@@ -47,10 +47,13 @@ class ProjectCard(CardWidget):
     project_clicked = Signal(str)
     import_requested = Signal(str)
     delete_requested = Signal(str)
+    rename_requested = Signal(str)
 
     def __init__(self, project_info, parent=None):
         super().__init__(parent)
+        # name 是磁盘目录名（项目唯一标识），display_name 仅用于展示
         self.project_name = project_info['name']
+        self.display_name = project_info.get('display_name') or self.project_name
         from core.service.project_service import normalize_task_type, TASK_TYPE_DISPLAY
         self.task_type = normalize_task_type(project_info.get('task_type', 'det'))
         self.setFixedHeight(220)
@@ -66,8 +69,10 @@ class ProjectCard(CardWidget):
 
         title_layout = QVBoxLayout()
         title_layout.setSpacing(2)
-        self.title_label = SubtitleLabel(self.project_name)
+        self.title_label = SubtitleLabel(self.display_name)
         self.title_label.setProperty("class", "ProjectTitle")
+        if self.display_name != self.project_name:
+            self.title_label.setToolTip("目录: %s" % self.project_name)
         title_layout.addWidget(self.title_label)
 
         task_text = TASK_TYPE_DISPLAY.get(self.task_type, "目标检测")
@@ -76,6 +81,15 @@ class ProjectCard(CardWidget):
         title_layout.addWidget(self.type_label)
         header_layout.addLayout(title_layout)
         header_layout.addStretch()
+
+        # Rename button - 只改显示名，不移动磁盘目录
+        self.rename_btn = TransparentToolButton(FluentIcon.EDIT, self)
+        self.rename_btn.setFixedSize(32, 32)
+        self.rename_btn.setIconSize(QSize(16, 16))
+        self.rename_btn.setToolTip("重命名项目")
+        self.rename_btn.setObjectName("ProjectRenameButton")
+        self.rename_btn.clicked.connect(self._on_rename_clicked)
+        header_layout.addWidget(self.rename_btn)
 
         # Delete button - Using ToolButton for better icon display
         self.del_btn = TransparentToolButton(FluentIcon.DELETE, self)
@@ -146,6 +160,15 @@ class ProjectCard(CardWidget):
             self.import_requested.emit(self.project_name)
         except Exception as e:
             print(f"[ProjectCard] Error in import click: {e}", file=sys.stderr)
+            traceback.print_exc()
+            raise
+
+    def _on_rename_clicked(self):
+        """重命名按钮点击处理 - 带异常捕获"""
+        try:
+            self.rename_requested.emit(self.project_name)
+        except Exception as e:
+            print(f"[ProjectCard] Error in rename click: {e}", file=sys.stderr)
             traceback.print_exc()
             raise
 
@@ -352,6 +375,7 @@ class DashboardInterface(QFrame):
             card.project_clicked.connect(self._on_card_clicked)
             card.import_requested.connect(self._on_card_import)
             card.delete_requested.connect(self._on_card_delete)
+            card.rename_requested.connect(self._on_card_rename)
             self.grid.addWidget(card, i // cols, i % cols)
 
         # Add empty widgets to keep cards aligned to the top-left if there are few projects
@@ -410,6 +434,16 @@ class DashboardInterface(QFrame):
             traceback.print_exc()
             raise
 
+    def _on_card_rename(self, project_name):
+        """处理卡片重命名请求 - 带详细异常捕获"""
+        try:
+            print(f"[Dashboard] Rename requested for project: {project_name}")
+            self.rename_project_ui(project_name)
+        except Exception as e:
+            print(f"[Dashboard] Error handling rename for '{project_name}': {e}", file=sys.stderr)
+            traceback.print_exc()
+            raise
+
     @action("project.delete_project", description="删除指定的项目及其所有数据。\n- project_name: 要删除的项目名称\n- skip_confirm: 是否跳过确认对话框（默认 false）\n- 谨慎使用，删除不可恢复", category="项目", params={"project_name": "str", "skip_confirm": "bool"}, scope="ui")
     def delete_project(self, project_name: str = "", skip_confirm: bool = False):
         if not project_name:
@@ -433,6 +467,71 @@ class DashboardInterface(QFrame):
             self.refresh_projects()
         else:
             InfoBar.error("删除失败", "无法删除项目文件夹", parent=self)
+
+    @action("project.rename_project_ui",
+            description="重命名项目显示名（不移动磁盘目录）。\n- project_name: 项目目录名\n- new_name: 新的显示名；留空时弹出输入对话框\n- 仅修改 project_info.json 的 display_name，目录、图片、标注与版本均不变",
+            category="项目", params={"project_name": "str", "new_name": "str"}, scope="ui")
+    def rename_project_ui(self, project_name: str = "", new_name: str = ""):
+        """重命名 UI 包装：校验/落盘在 service 层，事件驱动刷新项目列表。"""
+        if not project_name:
+            return {"status": "error", "message": "项目名称不能为空"}
+
+        current_display = ""
+        for p in self.dashboard_service.get_all_projects():
+            if p.get('name') == project_name:
+                current_display = p.get('display_name') or project_name
+                break
+        if not current_display:
+            return {"status": "error", "message": "项目不存在: %s" % project_name}
+
+        if not new_name:
+            new_name = self._prompt_project_display_name(current_display)
+            if new_name is None:
+                return {"status": "cancelled", "message": "已取消重命名"}
+
+        res = self.dashboard_service.rename_project(project_name, new_name)
+        if res.get("status") == "success":
+            if res.get("changed"):
+                InfoBar.success("重命名成功", res.get("message", ""), duration=2000, parent=self)
+            else:
+                InfoBar.info("提示", res.get("message", ""), duration=2000, parent=self)
+        else:
+            InfoBar.error("重命名失败", res.get("message", ""), parent=self)
+        return res
+
+    def _prompt_project_display_name(self, current_display):
+        """弹出显示名输入对话框；取消时返回 None。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("重命名项目")
+        dialog.setMinimumWidth(400)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
+
+        layout.addWidget(SubtitleLabel("修改项目显示名称"))
+        layout.addWidget(BodyLabel("仅修改显示名，项目目录、图片与标注保持不变。"))
+
+        name_input = LineEdit()
+        name_input.setText(current_display)
+        name_input.selectAll()
+        name_input.setPlaceholderText("请输入新的项目名称")
+        layout.addWidget(name_input)
+
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+        cancel_btn = PushButton("取消")
+        ok_btn = PrimaryPushButton("确定")
+        cancel_btn.clicked.connect(dialog.reject)
+        ok_btn.clicked.connect(dialog.accept)
+        name_input.returnPressed.connect(dialog.accept)
+        btn_layout.addWidget(cancel_btn)
+        btn_layout.addWidget(ok_btn)
+        layout.addLayout(btn_layout)
+
+        if not dialog.exec():
+            return None
+        return name_input.text().strip()
 
     @action("project.import_images", background=True, description="从指定目录导入图片到项目中。\n- project_name: 目标项目名称\n- source_dir: 图片源目录路径\n- 导入的图片会自动复制到项目目录", category="项目", params={"project_name": "str", "source_dir": "str"}, scope="ui")
     def import_images(self, project_name: str = "", source_dir: str = ""):

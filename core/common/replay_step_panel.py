@@ -1,294 +1,620 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""
-回放步骤进度面板
+"""回放步骤进度面板（浮层卡片）
 
-回放时显示一个浮动面板，实时展示当前执行的步骤，
-让用户可以感知回放进度和当前操作。
+回放 / 录制演示视频时的浮动进度面板，支持三种形态：
+
+- `full`   完整卡片：标题栏 + 进度条 + 步骤列表 + 暂停/停止
+- `mini`   迷你胶囊：只显示「回放 3/12」，点击展开，可拖拽
+- `hidden` 完全不显示（录制演示视频时使用，避免挡住界面）
+
+面板不抢焦点（`WA_ShowWithoutActivating` + `WindowDoesNotAcceptFocus`），
+自动回放过程中不会打断侧栏输入、画布拖拽等操作。
 """
 
-from PySide6.QtCore import Qt, QPoint, Signal
-from PySide6.QtGui import QColor, QFont
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QProgressBar, QScrollArea, QFrame,
-)
-from qfluentwidgets import (
-    PushButton, PrimaryPushButton, ProgressBar,
-    BodyLabel, CaptionLabel, StrongBodyLabel,
-    TransparentPushButton, FluentIcon as FIF,
-    isDarkTheme,
-)
 from typing import List, Dict, Optional
 
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QFrame, QGraphicsDropShadowEffect,
+)
 
-class StepItemWidget(QFrame):
-    """单个步骤项"""
+try:
+    from qfluentwidgets import isDarkTheme
+except Exception:  # pragma: no cover - 主题探测失败时按深色处理
+
+    def isDarkTheme() -> bool:
+        return True
+
+
+# ---------------------------------------------------------------------------
+# 配色
+# ---------------------------------------------------------------------------
+
+DARK = {
+    "card": "#1c1d24",
+    "border": "#31333d",
+    "title": "#e8e9ee",
+    "text": "#d6d8e0",
+    "sub": "#8f95a3",
+    "track": "#2a2c35",
+    "accent": "#22d3ee",
+    "ok": "#34d399",
+    "fail": "#f87171",
+    "btn": "#272932",
+    "btn_hover": "#333644",
+    "running_bg": "rgba(34, 211, 238, 26)",
+}
+
+LIGHT = {
+    "card": "#ffffff",
+    "border": "#e4e6eb",
+    "title": "#1f2328",
+    "text": "#3d4249",
+    "sub": "#7b8291",
+    "track": "#eceef2",
+    "accent": "#0891b2",
+    "ok": "#059669",
+    "fail": "#dc2626",
+    "btn": "#f3f4f7",
+    "btn_hover": "#e7e9ef",
+    "running_bg": "rgba(8, 145, 178, 22)",
+}
+
+SHADOW_MARGIN = 14  # 顶层窗口留给投影的边距
+CARD_WIDTH = 296
+
+
+def _palette() -> dict:
+    return DARK if isDarkTheme() else LIGHT
+
+
+def _ui_font() -> QFont:
+    font = QFont()
+    font.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "sans-serif"])
+    return font
+
+
+# ---------------------------------------------------------------------------
+# 小组件
+# ---------------------------------------------------------------------------
+
+
+class _ProgressLine(QWidget):
+    """3px 圆角进度条（自绘）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(3)
+        self._value = 0
+
+    def set_value(self, value: int):
+        self._value = max(0, min(100, int(value)))
+        self.update()
+
+    def paintEvent(self, event):
+        c = _palette()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect()
+        radius = rect.height() / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c["track"]))
+        p.drawRoundedRect(rect, radius, radius)
+        if self._value > 0:
+            w = max(int(rect.width() * self._value / 100.0), int(rect.height()))
+            p.setBrush(QColor(c["accent"]))
+            p.drawRoundedRect(rect.adjusted(0, 0, w - rect.width(), 0), radius, radius)
+
+
+class StepItemWidget(QWidget):
+    """单个步骤项：状态字形 + 描述（超长省略）。"""
 
     def __init__(self, index: int, action: str, description: str, parent=None):
         super().__init__(parent)
         self._index = index
         self._action = action
-        self._description = description
+        self._full_text = description or action or ""
         self._state = "pending"  # pending / running / completed / failed
         self._setup_ui()
+        self._update_style()
 
     def _setup_ui(self):
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setContentsMargins(8, 3, 8, 3)
         layout.setSpacing(8)
 
-        # 步骤序号
-        self._index_label = CaptionLabel(f"{self._index + 1}.")
-        self._index_label.setFixedWidth(24)
-        layout.addWidget(self._index_label)
-
-        # 步骤描述
-        self._desc_label = BodyLabel(self._description or self._action)
-        self._desc_label.setWordWrap(True)
-        layout.addWidget(self._desc_label, 1)
-
-        # 状态图标
-        self._state_label = CaptionLabel("")
-        self._state_label.setFixedWidth(20)
+        self._state_label = QLabel("")
+        self._state_label.setFixedWidth(12)
+        self._state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._state_label)
 
-        self._update_style()
+        self._desc_label = QLabel(self._full_text)
+        self._desc_label.setToolTip(self._full_text)
+        self._desc_label.setMinimumWidth(0)
+        layout.addWidget(self._desc_label, 1)
 
     def set_state(self, state: str):
         """设置步骤状态: pending / running / completed / failed"""
         self._state = state
         self._update_style()
 
-    def _update_style(self):
-        dark = isDarkTheme()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_elide()
 
-        if self._state == "pending":
-            color = "gray" if dark else "#999"
-            self._desc_label.setStyleSheet(f"color: {color};")
-            self._state_label.setText("")
-        elif self._state == "running":
-            color = "#00b4d8" if not dark else "#48cae4"
-            self._desc_label.setStyleSheet(
-                f"color: {color}; font-weight: bold;"
-            )
-            self._state_label.setText("▶")
-            self._state_label.setStyleSheet(f"color: {color};")
+    def _apply_elide(self):
+        metrics = QFontMetrics(self._desc_label.font())
+        avail = max(self._desc_label.width() - 2, 40)
+        self._desc_label.setText(
+            metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        )
+
+    def _update_style(self):
+        c = _palette()
+        glyph, color, weight = "·", c["sub"], QFont.Weight.Normal
+        bg = "transparent"
+        if self._state == "running":
+            glyph, color, weight = "▶", c["accent"], QFont.Weight.DemiBold
+            bg = c["running_bg"]
         elif self._state == "completed":
-            color = "#2d6a4f" if not dark else "#52b788"
-            self._desc_label.setStyleSheet(f"color: {color};")
-            self._state_label.setText("✓")
-            self._state_label.setStyleSheet(f"color: {color};")
+            glyph, color = "✓", c["ok"]
         elif self._state == "failed":
-            color = "#e63946" if not dark else "#ff6b6b"
-            self._desc_label.setStyleSheet(f"color: {color};")
-            self._state_label.setText("✗")
-            self._state_label.setStyleSheet(f"color: {color};")
+            glyph, color = "✗", c["fail"]
+
+        self._state_label.setText(glyph)
+        self._state_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self._desc_label.setStyleSheet(
+            f"color: {color}; font-size: 12px; font-weight: {int(weight)};"
+        )
+        self.setStyleSheet(
+            f"StepItemWidget {{ background-color: {bg}; border-radius: 5px; }}"
+        )
+        self._apply_elide()
+
+
+class _DragHandle(QWidget):
+    """可拖拽区域：按下拖动移动目标窗口。"""
+
+    moved = Signal()
+
+    def __init__(self, target: QWidget, parent=None):
+        super().__init__(parent)
+        self._target = target
+        self._offset = None
+        self._press_pos = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.globalPosition().toPoint()
+            self._offset = self._press_pos - self._target.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._target.move(event.globalPosition().toPoint() - self._offset)
+            self.moved.emit()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._offset = None
+        self._press_pos = None
+        event.accept()
+
+    def click_without_drag(self, event, tolerance: int = 4) -> bool:
+        """判断本次释放是否为「点击」（未发生明显拖动）。"""
+        if self._press_pos is None:
+            return True
+        return (event.globalPosition().toPoint() - self._press_pos).manhattanLength() <= tolerance
+
+
+# ---------------------------------------------------------------------------
+# 主面板
+# ---------------------------------------------------------------------------
 
 
 class ReplayStepPanel(QWidget):
-    """回放步骤进度面板"""
+    """回放步骤进度面板。"""
 
     stop_requested = Signal()
     pause_requested = Signal(bool)  # True=暂停, False=继续
 
-    def __init__(self, parent=None):
+    MODES = ("full", "mini", "hidden")
+
+    def __init__(self, parent=None, mode: str = "full"):
         super().__init__(parent)
         self._steps: List[Dict] = []
         self._step_widgets: List[StepItemWidget] = []
         self._current_index = -1
         self._is_paused = False
-        self._drag_pos = QPoint()
+        self._mode = mode if mode in self.MODES else "full"
 
-        self._setup_ui()
         self._setup_window_flags()
+        self._setup_ui()
+        self._apply_theme()
+
+    # ---------------- 窗口 ----------------
 
     def _setup_window_flags(self):
-        """设置窗口标志：无边框、置顶、工具窗口"""
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFont(_ui_font())
 
     def _setup_ui(self):
-        dark = isDarkTheme()
-        bg_color = "#1e1e2e" if dark else "#ffffff"
-        border_color = "#45475a" if dark else "#e0e0e0"
+        root = QVBoxLayout(self)
+        root.setContentsMargins(SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN)
+        root.setSpacing(0)
 
-        self.setStyleSheet(f"""
-            ReplayStepPanel {{
-                background-color: {bg_color};
-                border: 1px solid {border_color};
-                border-radius: 8px;
-            }}
-        """)
+        self._card = self._build_card()
+        root.addWidget(self._card)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        self._pill = self._build_pill()
+        root.addWidget(self._pill)
 
-        # 标题栏（可拖拽）
-        title_bar = QWidget()
-        title_bar.setFixedHeight(36)
-        title_bar.setStyleSheet(f"background-color: {'#313244' if dark else '#f5f5f5'}; border-top-left-radius: 8px; border-top-right-radius: 8px;")
-        title_layout = QHBoxLayout(title_bar)
-        title_layout.setContentsMargins(12, 0, 8, 0)
+        self._apply_mode()
 
-        self._title_label = StrongBodyLabel("回放进度")
-        title_layout.addWidget(self._title_label)
+    def _add_shadow(self, widget: QWidget):
+        effect = QGraphicsDropShadowEffect(widget)
+        effect.setBlurRadius(26)
+        effect.setOffset(0, 6)
+        effect.setColor(QColor(0, 0, 0, 140 if isDarkTheme() else 60))
+        widget.setGraphicsEffect(effect)
 
-        title_layout.addStretch()
+    def _build_card(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("ReplayCard")
+        card.setFixedWidth(CARD_WIDTH)
 
-        self._close_btn = TransparentPushButton(FIF.CLOSE, "")
-        self._close_btn.setFixedSize(28, 28)
-        self._close_btn.clicked.connect(self.hide)
-        title_layout.addWidget(self._close_btn)
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        main_layout.addWidget(title_bar)
+        # ---- 标题栏（可拖拽）----
+        header = _DragHandle(self, card)
+        header.setFixedHeight(38)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 0, 8, 0)
+        header_layout.setSpacing(6)
 
-        # 内容区域
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(12, 8, 12, 8)
-        content_layout.setSpacing(8)
+        self._dot = QLabel()
+        self._dot.setFixedSize(7, 7)
+        header_layout.addWidget(self._dot)
 
-        # 进度信息
-        info_layout = QHBoxLayout()
-        self._progress_label = BodyLabel("步骤: 0/0")
-        info_layout.addWidget(self._progress_label)
-        info_layout.addStretch()
-        self._scenario_label = CaptionLabel("")
-        info_layout.addWidget(self._scenario_label)
-        content_layout.addLayout(info_layout)
+        self._title_label = QLabel("回放进度")
+        header_layout.addWidget(self._title_label)
+        header_layout.addStretch()
 
-        # 进度条
-        self._progress_bar = ProgressBar()
-        self._progress_bar.setFixedHeight(4)
-        content_layout.addWidget(self._progress_bar)
+        self._collapse_btn = self._icon_button("–", "收起为迷你面板")
+        self._collapse_btn.clicked.connect(lambda: self.set_mode("mini"))
+        header_layout.addWidget(self._collapse_btn)
 
-        # 步骤列表（滚动区域）
+        self._close_btn = self._icon_button("×", "隐藏面板（不中断回放）")
+        self._close_btn.clicked.connect(self.hide_panel)
+        header_layout.addWidget(self._close_btn)
+
+        outer.addWidget(header)
+        self._header = header
+
+        # ---- 内容区 ----
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(12, 2, 12, 12)
+        body_layout.setSpacing(8)
+
+        info = QHBoxLayout()
+        info.setSpacing(8)
+        self._progress_label = QLabel("步骤 0/0")
+        info.addWidget(self._progress_label)
+        info.addStretch()
+        self._scenario_label = QLabel("")
+        self._scenario_label.setMinimumWidth(0)
+        self._scenario_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        info.addWidget(self._scenario_label, 1)
+        body_layout.addLayout(info)
+
+        self._progress_bar = _ProgressLine()
+        body_layout.addWidget(self._progress_bar)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMaximumHeight(300)
-        scroll.setStyleSheet("QScrollArea { border: none; }")
+        scroll.setMinimumHeight(0)
+        scroll.setMaximumHeight(232)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }"
+                             "QScrollArea > QWidget > QWidget { background: transparent; }")
 
         self._steps_container = QWidget()
         self._steps_layout = QVBoxLayout(self._steps_container)
         self._steps_layout.setContentsMargins(0, 0, 0, 0)
-        self._steps_layout.setSpacing(2)
+        self._steps_layout.setSpacing(1)
         self._steps_layout.addStretch()
 
         scroll.setWidget(self._steps_container)
         self._scroll = scroll
-        content_layout.addWidget(scroll, 1)
+        body_layout.addWidget(scroll, 1)
 
-        # 控制按钮
-        btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(8)
-
-        self._pause_btn = PushButton(FIF.PAUSE, "暂停")
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self._pause_btn = self._text_button("暂停")
         self._pause_btn.clicked.connect(self._on_pause_clicked)
-        btn_layout.addWidget(self._pause_btn)
+        btns.addWidget(self._pause_btn, 1)
 
-        self._stop_btn = PushButton(FIF.CANCEL, "停止")
+        self._stop_btn = self._text_button("停止")
         self._stop_btn.clicked.connect(self._on_stop_clicked)
-        btn_layout.addWidget(self._stop_btn)
+        btns.addWidget(self._stop_btn, 1)
+        body_layout.addLayout(btns)
 
-        content_layout.addLayout(btn_layout)
+        outer.addWidget(body)
+        self._add_shadow(card)
+        return card
 
-        main_layout.addWidget(content)
+    def _build_pill(self) -> QWidget:
+        pill = _DragHandle(self)
+        pill.setObjectName("ReplayPill")
+        layout = QHBoxLayout(pill)
+        layout.setContentsMargins(11, 0, 11, 0)
+        layout.setSpacing(7)
+
+        self._pill_dot = QLabel()
+        self._pill_dot.setFixedSize(7, 7)
+        layout.addWidget(self._pill_dot)
+
+        self._pill_label = QLabel("回放 0/0")
+        layout.addWidget(self._pill_label)
+
+        self._pill_arrow = QLabel("⌃")
+        layout.addWidget(self._pill_arrow)
+
+        pill.setFixedHeight(30)
+        pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._add_shadow(pill)
+
+        def _on_release(event, _pill=pill):
+            if _pill.click_without_drag(event):
+                self.set_mode("full")
+            _DragHandle.mouseReleaseEvent(_pill, event)
+
+        pill.mouseReleaseEvent = _on_release
+        return pill
+
+    def _icon_button(self, text: str, tooltip: str) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setToolTip(tooltip)
+        btn.setFixedSize(22, 22)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setObjectName("ReplayIconBtn")
+        return btn
+
+    def _text_button(self, text: str) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setFixedHeight(26)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setObjectName("ReplayTextBtn")
+        return btn
+
+    # ---------------- 主题 ----------------
+
+    def _apply_theme(self):
+        c = _palette()
+        self._title_label.setStyleSheet(
+            f"color: {c['title']}; font-size: 13px; font-weight: 600;"
+        )
+        self._dot.setStyleSheet(
+            f"background-color: {c['accent']}; border-radius: 3px;"
+        )
+        self._pill_dot.setStyleSheet(
+            f"background-color: {c['accent']}; border-radius: 3px;"
+        )
+        self._card.setStyleSheet(
+            f"QFrame#ReplayCard {{ background-color: {c['card']};"
+            f" border: 1px solid {c['border']}; border-radius: 12px; }}"
+        )
+        self._pill.setStyleSheet(
+            f"QWidget#ReplayPill {{ background-color: {c['card']};"
+            f" border: 1px solid {c['border']}; border-radius: 15px; }}"
+        )
+        self._progress_label.setStyleSheet(
+            f"color: {c['sub']}; font-size: 11px;"
+        )
+        self._scenario_label.setStyleSheet(
+            f"color: {c['sub']}; font-size: 11px;"
+        )
+        self._pill_label.setStyleSheet(
+            f"color: {c['title']}; font-size: 12px; font-weight: 600;"
+        )
+        self._pill_arrow.setStyleSheet(f"color: {c['sub']}; font-size: 11px;")
+        btn_style = (
+            f"QPushButton#ReplayIconBtn {{ background: transparent; border: none;"
+            f" color: {c['sub']}; font-size: 15px; border-radius: 5px; }}"
+            f"QPushButton#ReplayIconBtn:hover {{ background-color: {c['btn_hover']};"
+            f" color: {c['title']}; }}"
+        )
+        self._collapse_btn.setStyleSheet(btn_style)
+        self._close_btn.setStyleSheet(btn_style)
+        text_btn_style = (
+            f"QPushButton#ReplayTextBtn {{ background-color: {c['btn']};"
+            f" border: none; border-radius: 6px; color: {c['text']}; font-size: 12px; }}"
+            f"QPushButton#ReplayTextBtn:hover {{ background-color: {c['btn_hover']};"
+            f" color: {c['title']}; }}"
+        )
+        self._pause_btn.setStyleSheet(text_btn_style)
+        self._stop_btn.setStyleSheet(text_btn_style)
+        self._progress_bar.update()
+        for item in self._step_widgets:
+            item._update_style()
+
+    # ---------------- 形态 ----------------
+
+    def set_mode(self, mode: str):
+        """切换面板形态: full / mini / hidden。"""
+        if mode not in self.MODES:
+            mode = "full"
+        self._mode = mode
+        self._apply_mode()
+
+    def mode(self) -> str:
+        return self._mode
+
+    def _apply_mode(self):
+        full = self._mode == "full"
+        mini = self._mode == "mini"
+        self._card.setVisible(full)
+        self._pill.setVisible(mini)
+        if self._mode == "hidden":
+            self.hide()
+            return
+        self.adjustSize()
+        if self.isVisible():
+            self.show()
+
+    # ---------------- 数据 ----------------
 
     def set_steps(self, steps: List[Dict], scenario_name: str = ""):
         """设置步骤列表"""
-        self._steps = steps
-        self._scenario_label.setText(scenario_name)
+        self._steps = steps or []
         self._current_index = -1
+        self._set_scenario_text(scenario_name)
 
-        # 清空现有步骤
         for w in self._step_widgets:
+            self._steps_layout.removeWidget(w)
             w.deleteLater()
         self._step_widgets.clear()
 
-        # 创建步骤 widget
-        for i, step in enumerate(steps):
+        for i, step in enumerate(self._steps):
             action = step.get("action", "")
-            desc = step.get("description", action)
+            desc = step.get("description", "") or action
             item = StepItemWidget(i, action, desc)
             self._steps_layout.insertWidget(i, item)
             self._step_widgets.append(item)
 
         self._update_progress()
+        self.adjustSize()
+
+    def _set_scenario_text(self, name: str):
+        name = name or ""
+        self._scenario_full = name
+        metrics = QFontMetrics(self._scenario_label.font())
+        self._scenario_label.setText(
+            metrics.elidedText(name, Qt.TextElideMode.ElideRight, 120)
+        )
+        self._scenario_label.setToolTip(name)
 
     def set_current_step(self, index: int):
         """设置当前执行步骤"""
-        if self._current_index >= 0 and self._current_index < len(self._step_widgets):
-            # 上一步未标记完成，标记为 completed
-            pass
-
         self._current_index = index
-
         if 0 <= index < len(self._step_widgets):
             self._step_widgets[index].set_state("running")
-            # 滚动到当前步骤
             self._scroll.ensureWidgetVisible(self._step_widgets[index])
-
         self._update_progress()
 
     def set_step_completed(self, index: int, success: bool = True):
         """标记步骤完成"""
         if 0 <= index < len(self._step_widgets):
             self._step_widgets[index].set_state("completed" if success else "failed")
+        self._update_progress()
 
     def _update_progress(self):
-        """更新进度显示"""
         total = len(self._steps)
         current = self._current_index + 1 if self._current_index >= 0 else 0
-        self._progress_label.setText(f"步骤: {current}/{total}")
-
-        if total > 0:
-            self._progress_bar.setValue(int(current / total * 100))
-        else:
-            self._progress_bar.setValue(0)
+        percent = int(current / total * 100) if total else 0
+        self._progress_label.setText(f"步骤 {current}/{total}")
+        self._progress_bar.set_value(percent)
+        self._pill_label.setText(f"回放 {current}/{total}")
 
     def _on_pause_clicked(self):
-        """暂停/继续按钮"""
         self._is_paused = not self._is_paused
-        if self._is_paused:
-            self._pause_btn.setIcon(FIF.PLAY)
-            self._pause_btn.setText("继续")
-        else:
-            self._pause_btn.setIcon(FIF.PAUSE)
-            self._pause_btn.setText("暂停")
+        self._pause_btn.setText("继续" if self._is_paused else "暂停")
         self.pause_requested.emit(self._is_paused)
 
     def _on_stop_clicked(self):
-        """停止按钮"""
         self.stop_requested.emit()
         self.hide()
 
-    # ---- 拖拽支持 ----
+    # ---------------- 显示 ----------------
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-            event.accept()
-
-    def mouseReleaseEvent(self, event):
-        event.accept()
-
-    def show_panel(self, x: int = 100, y: int = 100):
-        """显示面板在指定位置"""
-        self.move(x, y)
+    def show_panel(self, x: int = 100, y: int = 100, mode: Optional[str] = None):
+        """在指定位置显示面板（x/y 为卡片左上角，含投影偏移补偿）。"""
+        if mode:
+            self.set_mode(mode)
+        if self._mode == "hidden":
+            self.hide()
+            return
+        self.adjustSize()
+        self.move(int(x) - SHADOW_MARGIN, int(y) - SHADOW_MARGIN)
         self.show()
         self.raise_()
 
+    # 锚点名称 -> 参考窗口的哪个角
+    ANCHORS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+    def show_at_corner(self, anchor: str = "bottom-left", margin: int = 24,
+                       mode: Optional[str] = None):
+        """按锚点贴到参照窗口（默认主窗口）的某个角显示。"""
+        if mode:
+            self.set_mode(mode)
+        if self._mode == "hidden":
+            self.hide()
+            return
+        self.adjustSize()
+        card_x, card_y = self._corner_position(anchor, margin)
+        self.move(card_x - SHADOW_MARGIN, card_y - SHADOW_MARGIN)
+        self.show()
+        self.raise_()
+
+    def reposition(self):
+        """已显示时按当前锚点重新摆放（步骤数量变化后高度会变）。"""
+        if not self.isVisible() or self._mode == "hidden":
+            return
+        self.adjustSize()
+        card_x, card_y = self._corner_position(self._anchor, self._anchor_margin)
+        self.move(card_x - SHADOW_MARGIN, card_y - SHADOW_MARGIN)
+
+    def _reference_rect(self):
+        parent = self.parentWidget()
+        if parent is not None:
+            win = parent.window()
+            if win is not None and win.isVisible():
+                geo = win.frameGeometry()
+                return geo.x(), geo.y(), geo.width(), geo.height()
+            geo = parent.frameGeometry()
+            return geo.x(), geo.y(), geo.width(), geo.height()
+        screen = self.screen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            return geo.x(), geo.y(), geo.width(), geo.height()
+        return 0, 0, 1920, 1080
+
+    def _corner_position(self, anchor: str, margin: int):
+        if anchor not in self.ANCHORS:
+            anchor = "bottom-left"
+        self._anchor = anchor
+        self._anchor_margin = margin
+        rx, ry, rw, rh = self._reference_rect()
+        card_w = self.width() - 2 * SHADOW_MARGIN
+        card_h = self.height() - 2 * SHADOW_MARGIN
+        if anchor.endswith("right"):
+            card_x = rx + rw - margin - card_w
+        else:
+            card_x = rx + margin
+        if anchor.startswith("bottom"):
+            card_y = ry + rh - margin - card_h
+        else:
+            card_y = ry + margin
+        return card_x, card_y
+
     def hide_panel(self):
-        """隐藏面板"""
+        """隐藏面板（不中断回放）"""
         self.hide()

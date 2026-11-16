@@ -7,7 +7,7 @@ import os
 from ultralytics.models.sam import SAM3SemanticPredictor
 from .base import ModelInterface
 from .registry import register_model
-from ..utils import _cleanup_runs
+from ..utils import _ultralytics_runs_dir
 
 
 def _ensure_tokenizer_callable():
@@ -80,12 +80,16 @@ class SAM3Wrapper(ModelInterface):
             # 先补 SimpleTokenizer 可调用接口，避免 ultralytics 8.4.x SAM3
             # 文本编码器 `self.tokenizer(text, ...)` 抛 `not callable`
             _ensure_tokenizer_callable()
+            # 修正解码器 _get_coords 的签名调用差异（框/示例提示切换特征图尺寸时）
+            from .ultralytics_compat import apply_ultralytics_sam3_compat
+            apply_ultralytics_sam3_compat()
             if not weight_path or not os.path.exists(weight_path):
                 weight_path = get_path("sam3_path")
             
             if not os.path.exists(weight_path):
                 print(f"[SAM3Wrapper] 错误: 权重文件不存在 {weight_path}")
                 return False
+            # 构造 predictor 时 Ultralytics 会算 save_dir，global 补丁保证不建目录
             try:
                 # 参考用户代码：使用 SAM3SemanticPredictor 并设置 overrides
                 self.predictor = SAM3SemanticPredictor(overrides=dict(
@@ -96,7 +100,10 @@ class SAM3Wrapper(ModelInterface):
                     half=True, # 改为 False 尝试解决部分环境下的属性错误
                     save=False, 
                     imgsz=(644, 644), 
-                    verbose=False
+                    verbose=False,
+                    project=_ultralytics_runs_dir(),
+                    name="predict",
+                    exist_ok=True
                 ),bpe_path=get_path("sam3_bpe_path"))
             except Exception as e:
                 print(f"[SAM3Wrapper] only ultralytics 8.0237 needs bpe_path, {e}, try without bpe_path")
@@ -109,7 +116,10 @@ class SAM3Wrapper(ModelInterface):
                     half=True, # 改为 False 尝试解决部分环境下的属性错误
                     save=False, 
                     imgsz=(644, 644), 
-                    verbose=False
+                    verbose=False,
+                    project=_ultralytics_runs_dir(),
+                    name="predict",
+                    exist_ok=True
                 ))
             return True
         except Exception as e:
@@ -176,6 +186,14 @@ class SAM3Wrapper(ModelInterface):
             self._last_img_size = img_size
             if hasattr(self.predictor, 'args'):
                 self.predictor.args.imgsz = (img_size, img_size)
+
+        # 置信度阈值：让 conf 参数生效（此前被忽略，固定为加载时的 0.5）
+        if hasattr(self.predictor, 'args') and conf is not None:
+            try:
+                if abs(float(self.predictor.args.conf) - float(conf)) > 1e-9:
+                    self.predictor.args.conf = float(conf)
+            except (TypeError, ValueError):
+                pass
         
         # 准备提示词
         bboxes_xyxy = None
@@ -190,7 +208,6 @@ class SAM3Wrapper(ModelInterface):
                 text=texts, 
                 save=False
             )
-            _cleanup_runs()
             return results
         except Exception as e:
             print(f"[SAM3Wrapper] 推理失败: {e}")

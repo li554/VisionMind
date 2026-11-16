@@ -9,7 +9,6 @@ import torch
 
 from .base import ModelInterface, MockBoxes, MockMasks, MockResults
 from .registry import register_model
-from ..utils import _cleanup_runs
 
 
 class SegmentAnythingHQONNX:
@@ -311,14 +310,12 @@ class HQSAMONNXWrapper(ModelInterface):
             mock_masks = MockMasks(masks_tensor.cpu().numpy(), scores_tensor.cpu().numpy())
             result = MockResults(boxes, mock_masks, image, {0: 'object'})
 
-            _cleanup_runs()
             return [result]
             
         except Exception as e:
             print(f"[HQSAMONNXWrapper] 预测失败: {e}")
             import traceback
             traceback.print_exc()
-            _cleanup_runs()
             return []
 
     def release(self):

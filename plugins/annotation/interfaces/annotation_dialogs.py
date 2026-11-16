@@ -211,6 +211,25 @@ class AddCustomModelDialog(BaseDialog):
             InfoBar.warning("提示", "权重文件路径无效或文件不存在", parent=self)
             return
 
+        # 家族归属校验：名字暴露的家族与所选类别角色不同才拦下（角色相同时
+        # 允许改名类别，如 sam 与 sam_onnx 都是交互式）。
+        # 典型场景：在「交互模型」里添加 sam3_ftt.pt —— SAM3 是示例/文本提示
+        # 推理模型（role=auto），不是交互式点选模型。
+        hint_category = ModelFactory.category_for_model_name(name)
+        hint_role = ModelFactory.role_for_category(hint_category) if hint_category else None
+        selected_role = ModelFactory.role_for_category(category)
+        if (hint_category and hint_category != category
+                and hint_role and selected_role and hint_role != selected_role):
+            role_labels = {"interactive": "交互模型", "auto": "示例模型",
+                           "plain": "普通模型", "refine": "细化模型"}
+            InfoBar.warning(
+                "模型归属不匹配",
+                f"「{name}」属于 {hint_category} 家族（应作为"
+                f"{role_labels.get(hint_role, hint_role or '对应角色')}添加），"
+                f"与当前所选类别 {category} 不符。请切换到正确的模型管理页面再添加。",
+                parent=self)
+            return
+
         self.result_data = {
             "name": name,
             "category": category,

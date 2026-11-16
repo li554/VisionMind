@@ -32,3 +32,9 @@ PyYAML==6.0.3
 # litellm               # CoreCoder 非 OpenAI 兼容提供商后端
 # segment-anything==1.0 # SAM 官方参考包 (仅使用 ONNX 权重时不需要)
 # segment-anything-hq   # HQ-SAM(.pt) 依赖: 不装则 hqsam_b/l/tiny 不注册, 交互模型请改用 hqsam_onnx_b/l
+
+# ---------- 推理服务 (inference_server, 可选) ----------
+# 仅在使用 HTTP / MCP 推理服务时需要; 桌面端不依赖
+# fastapi==0.141.1      # HTTP 接口框架 (pip install fastapi)
+# uvicorn==0.52.1       # ASGI 服务器 (pip install uvicorn)
+# mcp==2.3.0            # MCP 服务端 SDK (pip install mcp)

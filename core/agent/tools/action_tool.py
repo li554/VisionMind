@@ -71,6 +71,13 @@ class ActionTool(Tool):
             if tuple_error:
                 return f"❌ {self.name} 失败: {tuple_error}"
 
+            # dict 返回约定：{"status": "error", "message": ...} / {"error": ...} 视为失败。
+            # 否则后台 action（批量/推理类）的业务失败会被报成 ✅ 成功，Agent 无法判断
+            # 成败只能反复重试或换方案（曾导致示例标注失败的指令被误判为成功）。
+            dict_error = self._extract_dict_error(result)
+            if dict_error:
+                return f"❌ {self.name} 失败: {dict_error}"
+
             if result is None:
                 return f"✅ {self.name} 执行成功"
             elif isinstance(result, str):
@@ -101,6 +108,23 @@ class ActionTool(Tool):
             err = last.get("error")
             if isinstance(err, str) and err:
                 return err
+        return None
+
+    @staticmethod
+    def _extract_dict_error(result):
+        """从 dict 返回中提取业务失败信息（status=error / 非空 error 字段）。
+
+        成功结果里也可能带 "error": None（旧接口约定），只有非空字符串才视为失败。
+        """
+        if not isinstance(result, dict):
+            return None
+        status = result.get("status")
+        if isinstance(status, str) and status.lower() in ("error", "failed", "failure"):
+            msg = result.get("message") or result.get("error") or status
+            return str(msg)
+        err = result.get("error")
+        if isinstance(err, str) and err.strip():
+            return err
         return None
 
     def _serialize(self, data):

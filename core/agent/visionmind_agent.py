@@ -69,9 +69,23 @@ class LLMWorker(QThread):
                     def wrapped(**kwargs):
                         # 工具执行前检查停止标志
                         if self._stop_requested:
+                            # 停止也必须有终止回执，否则前端该工具行永远停在 running
+                            self.tool_result.emit(name, "已停止：用户中断执行，工具未运行")
                             raise KeyboardInterrupt("用户已停止执行")
                         self._set_tool_abort_event()
-                        result = orig(**kwargs)
+                        try:
+                            result = orig(**kwargs)
+                        except KeyboardInterrupt:
+                            self.tool_result.emit(name, "已停止：用户中断执行")
+                            raise
+                        except BaseException as exc:
+                            # 任何异常都要先回执终止态再抛给 CoreCoder：
+                            # 只抛不回执会让界面留下一条永远 running 的工具行，
+                            # 轮次结束时被清扫成"⚠ 未收到执行结果"（见 app.js sweepStuckRows）
+                            self.tool_result.emit(
+                                name, f"❌ 执行失败: {type(exc).__name__}: {exc}"
+                            )
+                            raise
                         self.tool_result.emit(name, result)
                         return result
                     return wrapped
@@ -87,9 +101,19 @@ class LLMWorker(QThread):
                     def make_wrapper(name, orig):
                         def wrapped(*args, **kwargs):
                             if self._stop_requested:
+                                self.tool_result.emit(name, "已停止：用户中断执行，工具未运行")
                                 raise KeyboardInterrupt("用户已停止执行")
                             self._set_tool_abort_event()
-                            result = orig(*args, **kwargs)
+                            try:
+                                result = orig(*args, **kwargs)
+                            except KeyboardInterrupt:
+                                self.tool_result.emit(name, "已停止：用户中断执行")
+                                raise
+                            except BaseException as exc:
+                                self.tool_result.emit(
+                                    name, f"❌ 执行失败: {type(exc).__name__}: {exc}"
+                                )
+                                raise
                             self.tool_result.emit(name, result)
                             return result
                         return wrapped
@@ -99,6 +123,10 @@ class LLMWorker(QThread):
 
         try:
             def on_token(token):
+                # 停止后到达的流式片段一律丢弃：否则「已停止」之后界面
+                # 还会继续打印内容（迟到 token 甚至会在侧栏新建一条幽灵回复）。
+                if self._stop_requested:
+                    return
                 self.token_received.emit(token)
 
             def on_tool(name, args):
@@ -115,7 +143,14 @@ class LLMWorker(QThread):
                 self.stopped.emit()
                 return
 
-            result = self.agent.chat(self.user_input, on_token=on_token, on_tool=on_tool)
+            # cancel_event 让「停止」在流式生成过程中即刻生效：
+            # Llm.chat 每收到一个 chunk 都会检查，命中即关流并抛 KeyboardInterrupt。
+            result = self.agent.chat(
+                self.user_input,
+                on_token=on_token,
+                on_tool=on_tool,
+                cancel_event=self._stop_event,
+            )
             print(f"[LLMWorker] LLM 回复: {result[:200]}...")
 
             # 如果在 agent.chat 执行期间被停止，发出 stopped 信号而非 finished
@@ -168,6 +203,7 @@ class VisionMindAgent(QObject):
         self._recent_tool_categories = []  # 最近使用的工具分类列表
         self._compression_history = []  # 压缩历史记录
         self._last_response = ""  # 最近一次 Agent 完整回复（供自动化测试断言）
+        self._last_error = ""  # 最近一次 worker 异常（429/网络/未捕获异常），正常结束应清空
         self._plan_mode = False  # 计划模式:仅开放只读工具,产出计划待用户审批
 
     def initialize(self, api_key: str, base_url: str, model: str, main_window=None,
@@ -195,7 +231,7 @@ class VisionMindAgent(QObject):
         from core.agent.multimodal import build_image_user_message
         agent_holder = {"agent": None}
 
-        def multimodal_chat(messages, tools=None, on_token=None):
+        def multimodal_chat(messages, tools=None, on_token=None, cancel_event=None):
             agent = agent_holder["agent"]
             if agent is not None:
                 pending = []
@@ -212,7 +248,8 @@ class VisionMindAgent(QObject):
                 if pending:
                     agent.messages.extend(pending)
                     messages = agent._full_messages()
-            result = original_chat(messages, tools=tools, on_token=on_token)
+            result = original_chat(messages, tools=tools, on_token=on_token,
+                                   cancel_event=cancel_event)
             return result
 
         original_chat = llm.chat
@@ -226,7 +263,11 @@ class VisionMindAgent(QObject):
         # Task 9: 初始化 TokenBudgetManager。
         # max_context 与 corecoder Agent 默认 128_000 对齐,避免按 32_000 过早
         # 触发消息压缩(压缩会额外调用 LLM 摘要引发卡顿,且曾注入中间 system)。
-        self._token_budget = TokenBudgetManager(max_context_tokens=128_000)
+        # system_prompt_token_limit 需大于 Prompt.md 基础提示词(约 2.3k tokens),
+        # 否则 auto_inject 永远放不下任何插件知识段（曾导致 Agent 缺少
+        # 「示例 → 一键标注」等链路知识而四处 search_tools/试错）。
+        self._token_budget = TokenBudgetManager(max_context_tokens=128_000,
+                                                system_prompt_token_limit=8192)
         # 注: 统计推送延后到 __init__ 末尾(系统提示词/工具就绪后)，避免初始全 0
 
         # CoreCoder 基础工具 + 提示词管理工具 + 工具发现/激活
@@ -346,6 +387,16 @@ class VisionMindAgent(QObject):
         self._push_context_stats()
 
         print(f"[VisionMindAgent] 初始化完成，模型: {model}，工具数: {len(tools)}")
+
+        # 关闭排空：LLMWorker 是 QThread，退出期若仍在线程里跑流式请求，
+        # Qt 会 qFatal("QThread: Destroyed while thread is still running")
+        # ——表现为 0xC0000409 直接闪退、没有任何 Python 异常可看。
+        # 登记后由 ShutdownCoordinator 在对象树析构前先取消请求再等线程退出。
+        try:
+            from core.lifecycle import register_drainable
+            register_drainable("agent.visionmind", self)
+        except Exception as exc:
+            print(f"[VisionMindAgent] 登记关闭排空失败: {exc}")
 
     def is_ready(self) -> bool:
         """检查 Agent 是否已初始化"""
@@ -510,6 +561,22 @@ class VisionMindAgent(QObject):
     def _build_system(self, tools) -> str:
         from core.agent.system_prompt import build_system_prompt
         system = build_system_prompt(tools)
+        # 分层模式/预算裁剪导致工具未全量暴露时，追加全量能力目录作为兜底：
+        # 目录里列出全部工具名（>150 个时自动只列名称），模型始终能知道有什么、按需激活。
+        try:
+            stats = self._tool_manager.get_exposure_stats() if self._tool_manager else {}
+            coverage = float(stats.get("coverage", 1.0) or 1.0)
+            if coverage < 0.999:
+                from core.agent.tool_index import CapabilityIndex
+                from core.common.action_registry import ActionRegistry
+                index = CapabilityIndex.instance().ensure(ActionRegistry.instance())
+                catalog = index.render_catalog()
+                if catalog:
+                    system += "\n\n" + catalog
+                    print(f"[VisionMindAgent] 工具未被全量暴露（coverage={coverage:.1%}），"
+                          f"已追加能力目录兜底（{len(catalog)} 字符）")
+        except Exception as e:
+            print(f"[VisionMindAgent] 追加能力目录失败（忽略）: {e}")
         if self._plan_mode:
             system += self.PLAN_PREAMBLE
         return system
@@ -587,6 +654,8 @@ class VisionMindAgent(QObject):
             return
 
         self._conversation_turn += 1
+        # 新一轮任务：清空上一轮的 worker 异常状态（正常结束/异常结束都会重新写入）
+        self._last_error = ""
         # bash 门控随新任务重置:解锁仅在上一个任务内有效,新任务需重新申请
         if getattr(self, "_bash_gate", None) is not None:
             self._bash_gate.reset()
@@ -734,7 +803,7 @@ class VisionMindAgent(QObject):
         # 启动 LLMWorker
         self._worker = LLMWorker(self._agent, content, self._tool_manager)
         self._worker.finished.connect(self._on_worker_finished)
-        self._worker.error.connect(self.error_occurred.emit)
+        self._worker.error.connect(self._on_worker_error)
         self._worker.tool_called.connect(self._on_tool_called)
         self._worker.tool_result.connect(self._on_tool_result)
         self._worker.token_received.connect(self.token_received.emit)
@@ -744,8 +813,15 @@ class VisionMindAgent(QObject):
     def _on_worker_finished(self, result: str):
         """worker 正常完成：记录最近回复并转发响应信号"""
         self._last_response = result
+        self._last_error = ""
         self._push_context_stats()
         self.response_ready.emit(result)
+
+    def _on_worker_error(self, error_msg: str):
+        """worker 异常结束（429/网络/未捕获异常）：记录错误，供自测/验收判定失败。"""
+        self._last_error = error_msg or "unknown worker error"
+        self._push_context_stats()
+        self.error_occurred.emit(error_msg)
 
     def _on_tool_result(self, tool_name: str, result: str):
         """工具结果:消息历史增长,推送上下文统计后转发"""
@@ -858,6 +934,17 @@ class VisionMindAgent(QObject):
 
         return AskUserTool(requester)
 
+    def drain(self, timeout_ms: int = 5000) -> bool:
+        """Drainable 契约：取消在途请求并等待 worker 退出（关闭路径调用）。
+
+        返回 True 表示 worker 已停止（或本就不在运行）。超时不阻塞关闭，
+        由 ShutdownCoordinator 记录到未排空清单。
+        """
+        if not (self._worker and self._worker.isRunning()):
+            return True
+        print(f"[VisionMindAgent] 关闭排空：等待 worker 退出（预算 {timeout_ms}ms）")
+        return self.stop_and_wait(max(1, int(timeout_ms)))
+
     def stop(self):
         """用户请求停止当前执行。
 
@@ -957,6 +1044,7 @@ class VisionMindAgent(QObject):
         self._recent_tool_categories = []
         self._compression_history = []
         self._last_response = ""
+        self._last_error = ""
         # 标记系统提示词需重建
         from core.agent.system_prompt import mark_dirty
         mark_dirty()

@@ -15,7 +15,7 @@ class ViewImageTool(Tool):
     name = "view_image"
     description = (
         "请求在对话中查看一张图片。mode 可选:\n"
-        "- original: 原图\n"
+        "- original: 原图（叠加橙色的原图像素坐标网格/刻度，便于估算 bbox 坐标）\n"
         "- local: 指定标注的区域裁剪(需 annotation_index)\n"
         "- overlay: 全图叠加标注渲染\n"
         "- overlay_local: 指定标注区域叠加渲染(需 annotation_index)\n"

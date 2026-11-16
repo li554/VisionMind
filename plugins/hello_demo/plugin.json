@@ -1,0 +1,10 @@
+{
+    "id": "hello_demo",
+    "name": "Hello 示例",
+    "version": "1.0.0",
+    "description": "插件开发教程的最小可用示例",
+    "icon": "PEOPLE",
+    "order": 90,
+    "dependencies": ["dashboard"],
+    "entry": "plugin.py:HelloDemoPlugin"
+}

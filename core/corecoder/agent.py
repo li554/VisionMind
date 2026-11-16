@@ -12,7 +12,7 @@ which means it's done working and ready to report back.
 
 import concurrent.futures
 import inspect
-from .llm import LLM
+from .llm import LLM, _cancelled, _raise_if_cancelled
 from .tools import ALL_TOOLS
 from .tools.base import Tool
 from .tools.agent import AgentTool
@@ -58,16 +58,27 @@ class Agent:
     def _tool_schemas(self) -> list[dict]:
         return [t.schema() for t in self.tools]
 
-    def chat(self, user_input: str, on_token=None, on_tool=None) -> str:
-        """Process one user message. May involve multiple LLM/tool rounds."""
+    def chat(self, user_input: str, on_token=None, on_tool=None,
+             cancel_event=None) -> str:
+        """Process one user message. May involve multiple LLM/tool rounds.
+
+        Args:
+            cancel_event: threading.Event；宿主在用户点「停止」时 set。
+                在每个 LLM 轮次开始前、每轮工具执行结束后检查，命中即抛
+                KeyboardInterrupt（已发放的 tool_calls 会先回填占位结果，
+                避免历史里出现「无回复的 tool_calls」污染下一次请求）。
+        """
         self.messages.append({"role": "user", "content": user_input})
+        _raise_if_cancelled(cancel_event)
         self.context.maybe_compress(self.messages, self.llm)
 
         for _ in range(self.max_rounds):
+            _raise_if_cancelled(cancel_event)
             resp = self.llm.chat(
                 messages=self._full_messages(),
                 tools=self._tool_schemas(),
                 on_token=on_token,
+                cancel_event=cancel_event,
             )
 
             # no tool calls -> LLM is done, return text
@@ -107,6 +118,11 @@ class Agent:
                 # message without replies, poisoning the next request; backfill
                 self._answer_pending_tool_calls(resp.tool_calls)
                 raise
+
+            # 工具跑完（结果均已回填）后立刻检查中断：用户点「停止」时
+            # 不应再发起下一轮 LLM 请求。
+            if _cancelled(cancel_event):
+                raise KeyboardInterrupt("用户中断")
 
             # compress if tool outputs are big
             self.context.maybe_compress(self.messages, self.llm)

@@ -210,7 +210,6 @@ class YOLOTrainedWrapper(ModelInterface):
                 mock_results.append(mock_result)
 
             print(f"[YOLOTrainedWrapper] 返回 {len(mock_results)} 个 MockResults")
-            _cleanup_runs()
             return mock_results
 
         except Exception as e:

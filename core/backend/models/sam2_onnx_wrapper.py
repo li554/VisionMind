@@ -9,7 +9,6 @@ import torch
 
 from .base import ModelInterface, MockBoxes, MockMasks, MockResults
 from .registry import register_model
-from ..utils import _cleanup_runs
 
 
 class SAM2ImageEncoder:
@@ -440,14 +439,12 @@ class SAM2ONNXWrapper(ModelInterface):
             result = MockResults(boxes, mock_masks, image, {0: 'object'})
 
             print(f"[SAM2ONNXWrapper] Returning result with masks")
-            _cleanup_runs()
             return [result]
             
         except Exception as e:
             print(f"[SAM2ONNXWrapper] 预测失败: {e}")
             import traceback
             traceback.print_exc()
-            _cleanup_runs()
             return []
 
     def release(self):

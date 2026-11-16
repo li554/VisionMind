@@ -46,12 +46,22 @@ class ModelManager(QObject):
                                             name="model.load")
         # 加载代次：过期的完成回调不得清掉当前这次加载的状态
         self._load_generation = 0
+        # 加载期间到来的切换请求。旧实现直接 return 丢弃，但调用方在调用本方法
+        # 之前已经把"当前模型"改成新名字（属性 + 设置项），于是界面显示新模型、
+        # 实际加载的却是上一个 —— 用户看到的就是"切了没反应/切不回"。
+        # 现在记下最后一次请求，当前加载结束后自动接着加载它。
+        self._pending_request = None
 
     def load_model_async(self, model_type, is_interactive=False):
         """异步加载模型（在后台线程池上执行，调用方不持有线程对象）。"""
         if self._model_loading:
+            self._pending_request = (model_type, is_interactive)
+            print(f"[ModelManager] 已有模型加载在进行中，排队切换: {model_type}")
             return
+        self._start_load(model_type, is_interactive)
 
+    def _start_load(self, model_type, is_interactive):
+        """真正发起一次加载（调用方保证当前没有加载在跑）。"""
         self._model_loading = True
         self.model_load_started.emit(model_type)
 
@@ -95,6 +105,12 @@ class ModelManager(QObject):
             return
         self._model_loading = False
         self.model_load_finished.emit(success, message)
+        # 期间被丢弃的切换请求在这里补上（只补最后一次，中间态没有意义）
+        pending = self._pending_request
+        self._pending_request = None
+        if pending is not None:
+            print(f"[ModelManager] 执行排队中的模型切换: {pending[0]}")
+            self._start_load(*pending)
 
     def drain(self, timeout_ms=5000):
         """Drainable 契约：等待在途模型加载结束（关闭路径调用）。

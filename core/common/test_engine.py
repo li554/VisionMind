@@ -257,6 +257,8 @@ class TestEngine(QObject):
         steps = self.current_scenario.get('steps', [])
         if self._step_panel:
             self._step_panel.set_steps(steps, scenario_name)
+            # 步骤数量决定了面板高度，贴底部时需要重新定位
+            self._step_panel.reposition()
 
         if steps:
             self._execute_steps(steps)
@@ -565,17 +567,22 @@ class TestEngine(QObject):
         """显示回放步骤进度面板"""
         try:
             from core.common.replay_step_panel import ReplayStepPanel
-            self._step_panel = ReplayStepPanel(parent=self.main_window)
+            # 形态与位置均可由测试配置控制：
+            #   settings.step_panel        full / mini / hidden（录制演示视频时用 hidden）
+            #   settings.step_panel_anchor 主窗口四角之一，默认 bottom-left
+            #   settings.step_panel_margin 距离边缘的像素，默认 24
+            panel_mode = str(self.settings.get('step_panel', 'full') or 'full').lower()
+            anchor = str(self.settings.get('step_panel_anchor', 'bottom-left') or 'bottom-left')
+            margin = int(self.settings.get('step_panel_margin', 24) or 0)
+            self._step_panel = ReplayStepPanel(parent=self.main_window, mode=panel_mode)
             self._step_panel.stop_requested.connect(self._on_stop_requested)
             self._step_panel.pause_requested.connect(self._on_pause_requested)
-            # 在主窗口右上角显示
-            if self.main_window:
-                x = self.main_window.x() + self.main_window.width() - 320
-                y = self.main_window.y() + 60
+            if panel_mode == 'hidden':
+                self._step_panel.hide_panel()
+                print("[TestEngine] 回放步骤面板已隐藏（settings.step_panel=hidden）")
             else:
-                x, y = 100, 100
-            self._step_panel.show_panel(x, y)
-            print("[TestEngine] 回放步骤面板已显示")
+                self._step_panel.show_at_corner(anchor, margin)
+                print(f"[TestEngine] 回放步骤面板已显示（{panel_mode} @ {anchor}）")
         except Exception as e:
             print(f"[TestEngine] 显示步骤面板失败: {e}")
 

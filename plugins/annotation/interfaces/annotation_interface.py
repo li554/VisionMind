@@ -41,6 +41,12 @@ from . import get_category_color
 # Project root calculation
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+
+def _projects_dir_default():
+    """项目数据目录默认值（开发态为项目根 projects/；打包态落 userdata/projects/）。"""
+    from core.common.app_paths import projects_dir
+    return projects_dir()
+
 class _ReferencePopup(QWidget):
     """搜索框 @ 引用候选弹层（Tool 无焦点窗口，键盘事件仍留在搜索框）
 
@@ -152,22 +158,7 @@ class CategoryItemWidget(QWidget):
         # 颜色方块
         self._color_label = QLabel()
         self._color_label.setFixedSize(14, 14)
-        pixmap = QPixmap(14, 14)
-        if isinstance(color, QColor):
-            c = color
-        elif isinstance(color, str):
-            c = QColor(color)
-            if not c.isValid():
-                c = QColor(0, 255, 255)
-        elif hasattr(color, '__len__') and len(color) >= 3:
-            try:
-                c = QColor(*[int(v) for v in color[:3]])
-            except (TypeError, ValueError):
-                c = QColor(0, 255, 255)
-        else:
-            c = QColor(0, 255, 255)
-        pixmap.fill(c)
-        self._color_label.setPixmap(pixmap)
+        self.set_color(color)
         layout.addWidget(self._color_label)
 
         # 类别名称
@@ -190,6 +181,25 @@ class CategoryItemWidget(QWidget):
         self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._delete_btn.clicked.connect(lambda: self.delete_requested.emit(self._name))
         layout.addWidget(self._delete_btn)
+
+    def set_color(self, color):
+        """就地更新颜色方块（不重建整行，保留行内控件的点击状态）。"""
+        pixmap = QPixmap(14, 14)
+        if isinstance(color, QColor):
+            c = color
+        elif isinstance(color, str):
+            c = QColor(color)
+            if not c.isValid():
+                c = QColor(0, 255, 255)
+        elif hasattr(color, '__len__') and len(color) >= 3:
+            try:
+                c = QColor(*[int(v) for v in color[:3]])
+            except (TypeError, ValueError):
+                c = QColor(0, 255, 255)
+        else:
+            c = QColor(0, 255, 255)
+        pixmap.fill(c)
+        self._color_label.setPixmap(pixmap)
 
 
 class AnnotationInterface(Interface):
@@ -301,12 +311,12 @@ class AnnotationInterface(Interface):
         
         # Save settings
         self.auto_save_enabled = True  # 自动保存开关
-        self.outputs_root = settings.get("outputs_root", os.path.join(PROJECT_ROOT, "projects"))
+        self.outputs_root = settings.get("outputs_root", _projects_dir_default())
         # 如果 outputs_root 为空，使用默认值
         if not self.outputs_root:
-            self.outputs_root = os.path.join(PROJECT_ROOT, "projects")
+            self.outputs_root = _projects_dir_default()
         self.output_dir = settings.get("output_dir", os.path.join(self.outputs_root, "default_project"))  # 输出目录
-        self.model_type = settings.get("example_model", "trtsam3")  # 自动标注模型类型
+        self.model_type = settings.get("example_model", "sam3")  # 自动标注模型类型
         self.interactive_model_type = settings.get("default_interactive_model", "sam_b")
         
         # Ensure outputs_root exists
@@ -454,6 +464,10 @@ class AnnotationInterface(Interface):
             # 同步 service 最新当前标注到画布（共享引用下通常已是同一列表，此处为保险）
             self.manual.set_current_annotations(self.manual.current_annotations)
             self.refresh_label_list()
+            # 底部计数与对象列表同源（内存 current_annotations）：否则 add/delete 后
+            # 对象列表已变、计数仍停留在"装载时"的旧值。走事件刷新，不额外提供手工刷新方法。
+            self.status_label.setText(
+                f"已加载现有标注: {len(self.manual.current_annotations or [])} 个")
             self.draw_area.update()
         except Exception:
             if settings.DEBUG:
@@ -648,7 +662,7 @@ class AnnotationInterface(Interface):
         project_name = settings.get("current_project_name")
         if project_name:
             # Try to load from project service indirectly
-            project_path = os.path.join(PROJECT_ROOT, "projects", project_name)
+            project_path = os.path.join(_projects_dir_default(), project_name)
             info_path = os.path.join(project_path, "project_info.json")
             if os.path.exists(info_path):
                 try:
@@ -3644,7 +3658,10 @@ class AnnotationInterface(Interface):
         item = self.category_list.itemAt(pos)
         if not item: return
 
-        name = item.text()
+        # 行是 setItemWidget 挂上去的，QListWidgetItem.text() 恒为空字符串；
+        # 之前用 item.text() 取名，右键"重命名/删除"拿到空名字后直接 return 或报错。
+        widget = self.category_list.itemWidget(item)
+        name = widget._name if widget is not None else item.text()
         menu = RoundMenu(parent=self)
 
         rename_action = Action(FIF.EDIT, "重命名")
@@ -4815,23 +4832,49 @@ class AnnotationInterface(Interface):
                 break
 
     def refresh_category_list(self):
+        # 顺序恒定：按类别字典（项目 classes 文件）的定义顺序渲染，不因"最近使用"
+        # 重排。此前的 recent-first 排序会让单击某个类别后该行跳到第一位。
+        ordered_cats = list(self.categories)
+
+        # 行集合与顺序都没变时只就地更新颜色/选中，**不重建**：
+        # 重建会销毁 itemWidget，单击（先于双击的 itemClicked）触发的重建会把
+        # 第二下点击连同 item 一起丢掉，导致双击重命名永远弹不出来。
+        current_rows = []
+        for i in range(self.category_list.count()):
+            it = self.category_list.item(i)
+            w = self.category_list.itemWidget(it)
+            current_rows.append(w._name if w is not None else it.text())
+        if current_rows == ordered_cats:
+            self.category_list.blockSignals(True)
+            try:
+                for i, cat in enumerate(ordered_cats):
+                    w = self.category_list.itemWidget(self.category_list.item(i))
+                    if w is not None:
+                        w.set_color(self.categories.get(cat))
+                if self.current_category in ordered_cats:
+                    self.category_list.setCurrentRow(ordered_cats.index(self.current_category))
+                else:
+                    self.category_list.clearSelection()
+            finally:
+                self.category_list.blockSignals(False)
+            return
+
         self.category_list.blockSignals(True)
-        self._clear_list_widget(self.category_list)
-        self.category_list.blockSignals(False)
-        recent = [c for c in self._recent_categories if c in self.categories]
-        remaining = [c for c in self.categories if c not in recent]
-        ordered_cats = recent + remaining
-        for cat in ordered_cats:
-            color = self.categories[cat]
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 30))
-            self.category_list.addItem(item)
-            widget = CategoryItemWidget(cat, color)
-            widget.rename_requested.connect(self._rename_category_ui)
-            widget.delete_requested.connect(lambda name: self.remove_category(name))
-            self.category_list.setItemWidget(item, widget)
-            if cat == self.current_category:
-                self.category_list.setCurrentItem(item)
+        try:
+            self._clear_list_widget(self.category_list)
+            for cat in ordered_cats:
+                color = self.categories[cat]
+                item = QListWidgetItem()
+                item.setSizeHint(QSize(0, 30))
+                self.category_list.addItem(item)
+                widget = CategoryItemWidget(cat, color)
+                widget.rename_requested.connect(self._rename_category_ui)
+                widget.delete_requested.connect(lambda name: self.remove_category(name))
+                self.category_list.setItemWidget(item, widget)
+                if cat == self.current_category:
+                    self.category_list.setCurrentItem(item)
+        finally:
+            self.category_list.blockSignals(False)
 
     @action("category.delete_category", description="删除指定的标注类别。\n- category_name：要删除的类别名称（可选），留空时弹出确认对话框\n- skip_confirm：是否跳过确认对话框（默认 False）\n- 删除类别后：从 categories 列表中移除\n- 自动移除当前图片中属于该类别的标注\n- 批量更新所有标注文件中该类别的标注\n- 如果删除的类别是 current_category，自动切换到第一个可用类别", category="标注", params={"category_name": "str", "skip_confirm": "bool"}, scope="ui")
     def remove_category(self, target=None, category_name: str = "", skip_confirm: bool = False):
@@ -4900,6 +4943,7 @@ class AnnotationInterface(Interface):
     def rename_category(self, old_name: str = "", new_name: str = ""):
         if not old_name or not new_name:
             return "错误: rename_category 需要 old_name 和 new_name 参数"
+        prev_order = list(self.categories)
         categories, annotations, result = self.manual.rename_category(
             old_name, new_name, self.draw_area.annotations
         )
@@ -4908,6 +4952,7 @@ class AnnotationInterface(Interface):
         if result.get("error"):
             return result["error"]
         self.categories = categories
+        self._restore_category_order(prev_order, old_name, new_name)
         self.manual.set_current_annotations(annotations)
         if result.get("changed"):
             # 标注列表/画布刷新由 save_current 发布的 annotation:annotations_changed 事件处理器完成
@@ -4938,6 +4983,21 @@ class AnnotationInterface(Interface):
         # service 已持久化类别，save=False 避免重复持久化
         self._refresh_category_state(update_list=True, update_colors=True, save=False)
         return True
+
+    def _restore_category_order(self, prev_order, old_name: str, new_name: str):
+        """重命名后保持该类别的原位置。
+
+        服务层重命名是「删旧名 + 追加新名」，字典顺序会把该类别挪到列表末尾；
+        这里按重命名前的顺序把它插回原位，避免用户看到类别"跳"到最下面。
+        """
+        if not prev_order or old_name not in prev_order:
+            return
+        if new_name not in self.categories or old_name in self.categories:
+            return
+        rest = [c for c in prev_order if c != old_name]
+        rest.insert(min(prev_order.index(old_name), len(rest)), new_name)
+        if set(rest) == set(self.categories):
+            self.categories = {c: self.categories[c] for c in rest}
 
     def _rename_category_ui(self, target=None, old_name: str = ""):
         if old_name and target is None:
@@ -4990,6 +5050,7 @@ class AnnotationInterface(Interface):
                 InfoBar.success("合并成功", f"已将 '{old_name}' 合并到 '{new_name}'", parent=self)
                 return
 
+            prev_order = list(self.categories)
             categories, annotations, result = self.manual.rename_category(
                 old_name, new_name, self.draw_area.annotations
             )
@@ -4999,6 +5060,7 @@ class AnnotationInterface(Interface):
                 InfoBar.warning("重命名失败", result["error"], parent=self)
                 return
             self.categories = categories
+            self._restore_category_order(prev_order, old_name, new_name)
             self.manual.set_current_annotations(annotations)
             if result.get("changed"):
                 # 标注列表/画布刷新由 save_current 持久化时发布的 annotation:annotations_changed 事件处理器完成
@@ -5019,7 +5081,9 @@ class AnnotationInterface(Interface):
     def _restore_custom_models_from_config(self):
         from core.backend.core import ModelFactory
         from core.backend.path_resolver import get_custom_models
-        for role in ("interactive", "auto"):
+        # 四个角色全部恢复：旧实现只恢复 interactive/auto，于是 plain（普通
+        # 已训练模型）与 refine（细化模型）的自定义条目重启后从菜单里消失。
+        for role in ("interactive", "auto", "plain", "refine"):
             models = get_custom_models(role)
             for info in models:
                 ModelFactory.register_custom_model(info["name"], info["category"], info["weight_path"], role=role)
@@ -5127,14 +5191,19 @@ class AnnotationInterface(Interface):
     def _change_model(self, model_name, index, combo, settings_key, predictor_getter, is_interactive, role=None):
         """通用模型切换：按名称或索引更新 combo、当前模型、设置并异步加载"""
         if model_name:
-            for i in range(combo.count()):
-                if model_name == combo.itemText(i):
-                    combo.blockSignals(True)
-                    combo.setCurrentIndex(i)
-                    combo.blockSignals(False)
-                    break
-            else:
-                return f"错误: 未知的模型 '{model_name}'"
+            # 自定义模型是在会话内注册的，隐藏 combo 不会自动收录它（旧代码
+            # 只重建了菜单、没刷新 combo）。此时按名字切换会在 combo 里找不到
+            # 目标，旧实现直接 return 一个没人显示的字符串 —— 用户看到的就是
+            # "菜单里点了自定义模型，毫无反应"。这里先刷新 combo，仍找不到
+            # 就按注册表事实补进去（combo 只是视图，可用性由 ModelFactory 决定）。
+            if combo.findText(model_name) < 0:
+                self._refresh_model_combos()
+            if combo.findText(model_name) < 0:
+                combo.addItem(model_name)
+            idx = combo.findText(model_name)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
         elif index is None or index < 0 or index >= combo.count():
             return
         else:
@@ -5216,6 +5285,10 @@ class AnnotationInterface(Interface):
             self._rebuild_interactive_model_menu()
         if hasattr(self, '_auto_model_menu'):
             self._rebuild_auto_model_menu()
+        if hasattr(self, '_plain_model_menu'):
+            self._rebuild_plain_model_menu()
+        if hasattr(self, '_refine_model_menu'):
+            self._rebuild_refine_model_menu()
 
     @Slot()
     def on_sam_commit(self):
@@ -5366,7 +5439,7 @@ class AnnotationInterface(Interface):
             return ", ".join(selected_prompts)
         return ""
 
-    @action("resource.open_prompt_library", description="打开提示词管理对话框。\n- 查看、添加和编辑提示词\n- 提示词用于 one_click_by_text 自动标注\n- 编辑后自动保存到项目设置", category="自动标注")
+    @action("resource.open_prompt_library", description="打开提示词管理对话框。\n- 查看、添加和编辑提示词\n- 提示词用于 batch.one_click_by_current(mode='text') 自动标注\n- 编辑后自动保存到项目设置", category="自动标注")
     def open_prompt_library_manager(self):
         if self.prompt_library is None:
             self.prompt_library = []
@@ -5667,6 +5740,10 @@ class AnnotationInterface(Interface):
         rebuild_method = rebuild_map.get(role)
         if rebuild_method and hasattr(self, rebuild_method):
             getattr(self, rebuild_method)()
+        # 菜单与隐藏 combo 必须一起刷新：只重建菜单时按名字切换会在 combo 里
+        # findText 失败，新加的模型依旧点不动。
+        if hasattr(self, "_refresh_model_combos"):
+            self._refresh_model_combos()
         return result
 
     def remove_custom_model(self, name: str, role: str = "auto"):
@@ -5680,6 +5757,8 @@ class AnnotationInterface(Interface):
         rebuild_method = rebuild_map.get(role)
         if rebuild_method and hasattr(self, rebuild_method):
             getattr(self, rebuild_method)()
+        if hasattr(self, "_refresh_model_combos"):
+            self._refresh_model_combos()
         return result
 
     def _add_new_categories_from_annotations(self, annotations):

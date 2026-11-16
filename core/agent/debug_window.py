@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, StrongBodyLabel,
-    CaptionLabel, InfoBar, SpinBox
+    CaptionLabel, InfoBar
 )
 
 
@@ -149,49 +149,36 @@ class SystemPromptDebugDialog(QDialog):
             self._prompt_edit.setPlainText("Agent 未初始化")
 
     def _build_active_tools_block(self, agent) -> str:
-        """构建活跃工具集信息块"""
+        """构建工具暴露信息块（追加到系统提示词预览）。"""
         tm = getattr(agent, '_tool_manager', None)
         if tm is None:
             return "(工具管理器未就绪)"
 
         try:
             current_interface = tm.get_current_interface()
-            active_domains = tm.get_active_domains(
-                "", current_interface, getattr(agent, '_recent_tool_categories', [])
-            )
             activated_tools = tm.get_activated_tool_names()
-
-            # 核心工具名集合
+            exposure = tm.get_exposure_stats() or {}
             try:
                 from core.agent.dynamic_tool_manager import CORE_TOOL_NAMES
                 core_tools = sorted(CORE_TOOL_NAMES)
             except Exception:
                 core_tools = []
 
-            lines = ["--- 活跃工具集 ---"]
+            lines = ["--- 工具暴露 ---"]
             lines.append(f"核心工具: {', '.join(core_tools) if core_tools else '(无)'}")
             lines.append(f"当前界面: {current_interface or '(未检测)'}")
-            lines.append(f"活跃分类: {', '.join(active_domains) if active_domains else '(无)'}")
-            lines.append(f"显式激活工具: {', '.join(activated_tools) if activated_tools else '(无)'}")
-
-            # lru 窗口（0 = 不裁剪）
-            try:
-                window = tm.get_lru_window_size()
-                stats = tm.get_window_stats()
-                lines.append(
-                    f"LRU 工具窗口: {window if window > 0 else '∞ (不裁剪)'}"
-                    + (f"（实际 {stats.get('window_target')}，"
-                       f"候选 {stats.get('candidates')}，裁剪 {stats.get('dropped')}）"
-                       if stats else "")
-                )
-            except Exception:
-                pass
-
+            lines.append(f"暴露策略: {tm.strategy_name}")
+            if exposure:
+                lines.append(f"工具总数: {exposure.get('catalog')} → 本轮暴露: "
+                             f"{exposure.get('exposed')} (覆盖率 {exposure.get('coverage', 0):.1%})")
+                lines.append(f"schema token: {exposure.get('tool_tokens')}/"
+                             f"{exposure.get('tool_token_budget')}")
+            lines.append(f"已激活工具: {', '.join(activated_tools) if activated_tools else '(无)'}")
             recent = getattr(agent, '_recent_tool_categories', [])
             lines.append(f"最近使用分类: {', '.join(recent) if recent else '(无)'}")
             return "\n".join(lines)
         except Exception as e:
-            return f"(活跃工具集获取失败: {type(e).__name__}: {e})"
+            return f"(工具暴露信息获取失败: {type(e).__name__}: {e})"
 
     # ------------------------------------------------------------------
     # 已注入知识段 Tab（含 LRU 信息）
@@ -322,58 +309,13 @@ class SystemPromptDebugDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _make_tool_manager_tab(self) -> QWidget:
-        """工具管理 Tab：LRU 窗口大小调节行 + 工具分类详情"""
+        """工具管理 Tab：工具暴露状态 + 工具分类详情"""
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
-
-        row = QHBoxLayout()
-        row.addWidget(StrongBodyLabel("LRU 工具窗口"))
-        self._window_spin = SpinBox()
-        self._window_spin.setRange(0, 200)
-        self._window_spin.setFixedWidth(90)
-        self._window_spin.setToolTip("lru 策略每轮暴露的 action 工具数量上限；0 = 不裁剪")
-        row.addWidget(self._window_spin)
-        row.addWidget(CaptionLabel("0 = 不裁剪；保底工具（激活 + 指令命中）永不裁剪"))
-        apply_btn = PushButton("应用")
-        apply_btn.clicked.connect(self._apply_window_size)
-        row.addWidget(apply_btn)
-        row.addStretch()
-        layout.addLayout(row)
-
         layout.addWidget(self._tool_manager_edit, 1)
         return container
-
-    def _apply_window_size(self):
-        """把窗口大小写入 core.json 并刷新工具面（Agent 忙时下一轮生效）。"""
-        agent = self._find_agent()
-        tm = getattr(agent, '_tool_manager', None) if agent else None
-        if tm is None:
-            InfoBar.warning("无法应用", "工具管理器未就绪", parent=self)
-            return
-        size = int(self._window_spin.value())
-        try:
-            applied = tm.set_lru_window_size(size, persist=True)
-        except Exception as e:
-            InfoBar.error("应用失败", f"{type(e).__name__}: {e}", parent=self)
-            return
-        rebuilt = False
-        try:
-            if agent is not None and not agent.is_busy() and hasattr(agent, '_update_tools'):
-                agent._update_tools(
-                    user_input="",
-                    recent_categories=list(getattr(agent, '_recent_tool_categories', []) or []),
-                )
-                rebuilt = True
-        except Exception as e:
-            print(f"[DebugWindow] 应用窗口后重建工具面失败（下一轮自动生效）: {e}")
-        tip = f"lru 窗口大小 = {applied}" + ("（不裁剪）" if applied <= 0 else "")
-        if rebuilt:
-            InfoBar.success("已应用", tip, parent=self)
-        else:
-            InfoBar.info("已保存", f"{tip}；Agent 正在执行，将在下一轮生效", parent=self)
-        self.refresh()
 
     def _refresh_tool_manager(self, agent):
         from core.common.action_registry import ActionRegistry
@@ -404,66 +346,57 @@ class SystemPromptDebugDialog(QDialog):
             except Exception:
                 current_interface = ""
             try:
-                active_domains = tm.get_active_domains(
-                    "", current_interface, getattr(agent, '_recent_tool_categories', [])
-                )
-            except Exception:
-                active_domains = []
-            try:
                 activated_tools = tm.get_activated_tool_names()
             except Exception:
                 activated_tools = []
         else:
             current_interface = ""
-            active_domains = []
             activated_tools = []
 
-        lines = ["== 工具分类管理 =="]
-        lines.append(f"当前界面: {current_interface or '(未检测)'}")
-        lines.append(f"活跃分类: {', '.join(active_domains) if active_domains else '(无)'}")
-        lines.append(f"激活工具(LRU): {', '.join(activated_tools) if activated_tools else '(无)'}")
+        # 激活队列是完整 action 名（annotation.manual.x），分类详情里是短名，这里统一短名
+        activated_short = [n.split(".", 1)[1] if "." in n else n for n in activated_tools]
 
-        # lru 窗口状态（含最近一次构建的裁剪统计）
+        lines = ["== 工具暴露管理 =="]
+        lines.append(f"当前界面: {current_interface or '(未检测)'}")
+        lines.append(f"暴露策略: {tm.strategy_name if tm is not None else '-'}")
+        lines.append(f"已激活工具: {', '.join(activated_short) if activated_short else '(无)'}")
+
+        exposure = {}
         if tm is not None:
             try:
-                self._window_spin.setValue(int(tm.get_lru_window_size()))
-            except Exception:
-                pass
-            try:
+                exposure = tm.get_exposure_stats() or {}
                 strategy = tm.get_strategy()
-                status_fn = getattr(strategy, "window_status_text", None)
+                status_fn = getattr(strategy, "exposure_status_text", None)
                 if callable(status_fn):
-                    window_text = status_fn()
-                else:
-                    window_text = (f"== LRU 工具窗口 ==\n"
-                                   f"当前策略 {tm.strategy_name} 不使用窗口")
-                lines.append("")
-                lines.append(window_text)
+                    lines.append("")
+                    lines.append(status_fn())
             except Exception as e:
-                lines.append(f"(窗口状态获取失败: {type(e).__name__}: {e})")
+                lines.append(f"(暴露状态获取失败: {type(e).__name__}: {e})")
         lines.append("")
 
         # 激活工具集合（用于判断 [激活] 标记）
-        activated_set = set(activated_tools)
+        activated_set = set(activated_short)
+        # 当前界面分类（用于分类排序/标记）
+        iface_cats = set(tm.get_interface_categories(current_interface)) if tm is not None else set()
+        exposed_set = set(exposure.get("exposed_names") or [])
 
         lines.append("== 分类详情 ==")
-        # 排序：活跃分类在前，非活跃在后；按 category 名字母序
-        active_set = set(active_domains)
+        # 排序：当前界面分类在前，其余按 category 名字母序
         sorted_cats = sorted(
             categories.keys(),
-            key=lambda c: (0 if c in active_set else 1, c)
+            key=lambda c: (0 if c in iface_cats else 1, c)
         )
 
         for cat in sorted_cats:
             metas = categories[cat]
-            is_active = cat in active_set
-            tag = "[活跃]" if is_active else "[非活跃]"
+            exposed_cnt = sum(1 for m in metas if m.name in exposed_set) if exposed_set else 0
+            tag = f"[暴露 {exposed_cnt}/{len(metas)}]" if exposed_set else "[全部]"
             lines.append(f"{tag} {cat} ({len(metas)} 个工具)")
             for meta in metas:
                 # 激活工具追加 LRU 位置
-                if meta.name in activated_set and activated_tools:
-                    idx = activated_tools.index(meta.name)
-                    total = len(activated_tools)
+                if meta.name in activated_set and activated_short:
+                    idx = activated_short.index(meta.name)
+                    total = len(activated_short)
                     pos_str = f" (LRU 位置: {idx + 1}/{total}"
                     if idx == total - 1:
                         pos_str += ", 最新使用"

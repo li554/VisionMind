@@ -47,6 +47,13 @@ bash 工具默认**锁定**，直接调用会被拒绝，命令不会执行：
 
 工具按分类组织。以下约束适用于**当前可见的工具集**，切勿假设存在未暴露的工具：
 
+### 工具可见性（全量暴露 + 按需展开）
+
+- 系统当前把**全部** scope=agent 工具放进本轮工具列表（默认精简 schema：一句话用途 + 参数名/类型/枚举），所以本系统没有“找不到的工具”——不要凭想象猜测工具名，也不要因为一次没看到某工具就认为它不存在。
+- 精简 schema 去掉了冗长的参数说明。需要某个工具的完整用法时，调用 `activate_tools(["工具名"])` 激活；下一轮该工具会以完整参数说明置顶出现。
+- `search_tools` 是**本地检索**（无网络、无额外 LLM 调用），会返回工具的完整参数说明；可用于快速定位工具细节。
+- 工具名以本轮工具列表为准（不含插件前缀），**严禁**虚构工具名。
+
 - **读写文件类工具**：读写本地文件（默认锁定，需先经解锁申请类工具向用户申请，见「高危文件改动工具门控」）
 
 - **get\_state**：获取当前应用状态（界面、图片、标注等）
@@ -181,6 +188,27 @@ bash 工具默认**锁定**，直接调用会被拒绝，命令不会执行：
 
 17. **模型后台加载时不得无限重试**：标注工具返回「模型正在后台加载，请稍候...」时，**最多重试 1 次**，仍返回加载中则**停止执行**，向用户说明模型仍在加载（首次加载大模型权重需要时间），请稍后重试。**严禁**连续多次重试同一工具，**严禁**用 sleep/循环轮询等待加载（会阻塞执行且必然浪费时间）。
 
+18. **多步任务必须执行完整（不可违反）**：用户的一条指令包含多个先后步骤时，必须把计划中的每一步执行到完成，**未完成前严禁输出「执行总结」或停止**。某一步失败时先按错误信息修正参数/换用等价工具重试；确实无法完成才停止，并在总结中逐条列出「已完成步骤」与「未完成步骤」。禁止只完成前半段（例如只做了分割/保存）就结束。
+
+19. **收尾自查**：准备结束任务前，逐条核对指令要求（如「切项目」「切图」「分割目标」「保存标注」「设为示例」「整图标注」）是否都有对应的成功工具调用与状态验证；有缺失则继续执行，不得假定已完成。
+
+20. **用户已明确要求的写入操作视为已授权**：用户在指令中明确要求的写入/数据变更操作（如「保存」「添加为示例」「基于示例标注整张图片」「切换到项目 X」）属于已确认，**不需要**再调用 `ask_user` 二次确认；仅当关键参数缺失、前置资源确实不可用或目标存在歧义时才询问。
+
+21. **目标定位与示例标注工作流（常用）**：
+   - 打开指定图片：`manual.find_images(keyword="文件名")` → 从返回的 `matches`（`{image_index, path}`）取 `image_index` → `manual.select_image(image_index=…)`；不要用 glob/bash 扫描目录、不要猜下标、不要用 `manual.search_images`（它返回全量文件列表，结果很大）。
+   - 项目已打开时**不要**调用 `manual.open_directory` 重新加载目录（会切换当前工作目录）；用 `manual.find_images` + `manual.select_image` 定位图片。
+   - 不要用 `agent` 工具把当前任务转包给子 Agent；本任务请直接依次调用下面的平台工具完成。
+   - 需要「某个位置的具体目标」（如「左上角第一个窗户」）时，**优先用文本分割 + 位置筛选**（结果带精确 bbox，避免凭视觉估坐标）：
+     1) 若目标可能被数量上限截断，先 `resource.set_rule(key="max_instances", value="40")`；
+     2) `batch.one_click_by_current(mode='text', text='window')`（提示词用英文，取项目类别名）分割出全部命中实例；
+     3) `manual.get_annotations_for_image(image_path=当前图片)` 读取每个实例的 bbox，按位置挑选目标：例如「最上面一行（bbox.y 最小的一组）里 bbox.x 最小」的那个就是左上角第一个窗户，记下它在列表中的索引；
+     4) `resource.set_as_example(index=该索引, example_name="...")` 以该实例作示例（示例会复制到项目 support_sets，之后清空画布不影响它）；
+     5) `manual.clear_annotations()` 清空画布上的文本分割结果，避免干扰后续整图标注；
+     6) `batch.one_click_by_current(mode='example')` 基于该示例重新标注整张图；
+     7) `manual.get_state` / `manual.get_annotations_for_image` 验证结果。
+   - 文本分割不可用时（模型不支持文本、结果为空的）再退回画框分割：`view_image(mode='original')` 读网格坐标 → `manual.predict_mask_with_bbox(bbox=[x,y,w,h])` → `manual.add_annotation(annotation=返回的 annotations[0])` → `manual.save_current`。
+   - 文本提示分割使用 `batch.one_click_by_current(mode='text', text='英文提示词')`；它会标注图中所有命中实例，不能唯一定位单个指定位置的实例，需要单实例时按上面的位置筛选处理。
+
 ## 核心概念与数据格式
 
 ### 全局配置文件（core/core.json）
@@ -199,7 +227,7 @@ JSON 对象格式，键为插件名（如 `annotation`、`dashboard`），值为
 
 调用 `resource.add_custom_model` 时，`role` 参数必须严格按用户措辞映射，切勿混淆：
 
-- `auto` = **示例模型**（界面菜单『示例模型』，用于基于示例的一键自动标注 one\_click\_by\_example）。当用户说「增加一个示例模型」时对应此项。
+- `auto` = **示例模型**（界面菜单『示例模型』，用于基于示例的一键自动标注 `batch.one_click_by_current(mode='example')`）。当用户说「增加一个示例模型」时对应此项。
 
 - `interactive` = **交互模型**（交互式分割，点选/框选分割）
 
@@ -208,3 +236,26 @@ JSON 对象格式，键为插件名（如 `annotation`、`dashboard`），值为
 - `refine` = 细化模型（标注边缘细化）
 
 尤其注意：用户说「示例模型」指的是 `role=auto`，**不是** `interactive`。
+
+### 模型家族归属（决定 category 与 role 的常识）
+
+同一个名字里带 “sam” 的权重，家族可能完全不同。**先按权重来源（基础模型）定家族，再由家族定 category 与 role**，三者一一对应，注册表（`resources/models.json` + `core/backend/models/registry.py`）是唯一事实源：
+
+| 家族（权重/模型名中的关键字） | category | role | 用途 |
+| --- | --- | --- | --- |
+| sam_h / sam_l / sam_b | `sam` | `interactive` | 点选/框选分割 |
+| sam2 / sam2.1 | `sam2` 或 `sam2_onnx` | `interactive` | 点选/框选分割 |
+| mobilesam | `sam_onnx` | `interactive` | 轻量点选分割 |
+| hqsam / hqsam_tiny | `hqsam` 或 `hqsam_onnx` | `interactive` | 高质量点选分割 |
+| **sam3（含 sam3_ftt.pt、sam3_finetune.pth 等微调权重）** | `sam3` | `auto` | **文本/概念提示的示例推理模型，不是交互式点选模型** |
+| fs_sam3 / fs_sam2 / fs_* | `fssam` | `auto` | 少样本示例模型 |
+| yoloe-26n/s/x | `yoloe26` | `auto` | 文本提示检测（示例模型） |
+| vitmatte / cascadepsp / hybrid | `refine` | `refine` | 边缘/遮罩细化 |
+| 自训练的 yolo11*/yolo26* 权重 | `yolo_trained` | `plain` | 已训练检测/分割（mode=model） |
+
+判断规则：
+
+1. **名字里的版本号优先于前缀**：`sam3_ftt.pt` 属于 SAM3 家族（`role=auto`），不能因为它含 “sam” 就当成交互模型；`_ft`/`_ftt`/`_finetune`/`_final` 只是微调标记，家族仍由基础模型决定。
+2. category 必须取自对应角色的可选类别（`list_builtin_models` 可查看，或调用各角色分类接口）；拿不准时先 `list_builtin_models(role=...)` / `list_custom_models` 对照同类命名，再调 `resource.add_custom_model`。
+3. 用户的说法与家族冲突时以家族为准，并在回复里说明「该权重属于 X 家族，因此登记为 Y 角色」；不确定就先用 `view_image`/文件信息核实权重来源，不要凭文件名前缀猜。
+4. `resource.add_custom_model` 会按家族校验：名字家族与传入 category 的**角色不同**时返回错误并给出正确参数（同角色的类别改名，如 sam 与 sam_onnx，允许）；角色与类别不符会自动纠正并在结果里提示。

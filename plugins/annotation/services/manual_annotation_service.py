@@ -859,26 +859,63 @@ class ManualAnnotationService:
         if not os.path.isfile(image_path):
             return {"status": "error", "annotations": [], "message": f"图片文件不存在: {image_path}"}
         try:
-            anns = self.get_cached_annotations(
-                image_path,
-                self.context.output_dir,
-                self.context._is_non_project_mode,
-                getattr(self.context, '_non_project_format', None),
-            )
+            # 单一事实源：**当前图片**以内存 session.annotations（画布真值）为准。
+            # 磁盘缓存只对"非当前图片"有意义——add/remove 后尚未保存时，磁盘仍是旧数据，
+            # 若这里继续读盘，就会和 get_state 的 annotation_count 给出不同答案，
+            # 外部 AI 会据此重复写入。非当前图片没有内存真值，才回退到缓存。
+            if self._is_current_image(image_path):
+                self.ensure_current_annotations_loaded()
+                anns = list(self.current_annotations or [])
+            else:
+                anns = self.get_cached_annotations(
+                    image_path,
+                    self.context.output_dir,
+                    self.context._is_non_project_mode,
+                    getattr(self.context, '_non_project_format', None),
+                )
             out = [{"label": a.get("label", ""), "bbox": a.get("bbox"), "polygons": a.get("polygons")}
                    for a in (anns or []) if isinstance(a, dict)]
             return {"status": "success", "annotations": out}
         except Exception as e:
             return {"status": "error", "annotations": [], "message": str(e)}
 
-    @action("manual.search_images", read_only=True,
-            description="按关键词搜索图片，返回每张图片的可见性（同时应用已设置的类别/尺寸/宽高筛选）。\n"
-                        "- keyword: 图片名称关键词，支持 * 通配符（如 '*.png'）和子串匹配（如 '101' 匹配 'img_101.jpg'）；空字符串表示不按名称过滤\n"
-                        "- 返回 dict：{\"summary\": {\"total\": 总数, \"visible\": 可见数, \"hidden\": 隐藏数}, \"files\": [[file_path, hidden], ...]}\n"
-                        "- 注意：hidden=False 表示该图片可见（保留显示），hidden=True 表示应被隐藏；判断筛选结果请以 summary.visible 为准\n"
-                        "- 刷新类操作已自动应用筛选结果到文件列表，无需手动调用本方法验证筛选生效\n"
-                        "- 仅做名称过滤时，可先调用 manual.clear_filters 清除标注筛选",
-            category="标注", params={"keyword": "str"}, scope="agent")
+    def _is_current_image(self, image_path: str) -> bool:
+        """判断路径是否就是当前图片（Windows 大小写/分隔符不敏感）。"""
+        current = self.current_image_path or ""
+        if not current:
+            return False
+        try:
+            return os.path.normcase(os.path.abspath(image_path)) == os.path.normcase(os.path.abspath(current))
+        except (OSError, ValueError):
+            return False
+
+    def ensure_current_annotations_loaded(self):
+        """当前图片的标注尚未装载时，从磁盘补装一次。
+
+        背景：project_select 只切项目，页面不可见时界面不会触发首图标注装载，
+        session 的"当前标注"会一直是空列表。此时 state_get 与 annotation_list
+        虽然都读同一份内存（一致），但对外给出的结论是"这张图没有标注"，
+        与磁盘真值不符，外部 AI 会据此重复写入。
+
+        这里只做一次补装，之后仍然只有 session.annotations 一个事实源；
+        装载失败（文件损坏等）时不置 loaded，保持"禁止保存"的保护。
+        """
+        path = self.current_image_path
+        if not path or self.session.is_annotations_loaded:
+            return
+        try:
+            res = self.find_and_load_annotations(
+                path, 'all', 'all',
+                output_dir=self.context.output_dir,
+                is_non_project_mode=self.context._is_non_project_mode,
+                non_project_format=getattr(self.context, '_non_project_format', None),
+            )
+        except Exception:
+            return
+        if not isinstance(res, dict) or res.get('status') != 'success':
+            return
+        self.session.set_annotations(res.get('annotations') or [], for_path=path)
+
     def search_snapshot(self):
         """取一份搜索所需状态的**快照**（在 GUI 线程调用），供后台扫描使用。
 
@@ -899,10 +936,19 @@ class ManualAnnotationService:
             },
         }
 
-    def search_images(self, keyword, output_dir="", is_non_project_mode=False,
+    @action("manual.search_images", read_only=True,
+            description="按关键词搜索图片，返回每张图片的可见性（同时应用已设置的类别/尺寸/宽高筛选）。\n"
+                        "- keyword: 图片名称关键词，支持 * 通配符（如 '*.png'）和子串匹配（如 '101' 匹配 'img_101.jpg'）；空字符串表示不按名称过滤\n"
+                        "- 返回 dict：{\"summary\": {\"total\": 总数, \"visible\": 可见数, \"hidden\": 隐藏数}, \"files\": [[file_path, hidden], ...], \"matches\": [[image_index, file_path, hidden], ...]}\n"
+                        "- matches 里的 image_index 可直接传给 manual.select_image 打开对应图片（按文件名搜索后用它定位下标）\n"
+                        "- 注意：hidden=False 表示该图片可见（保留显示），hidden=True 表示应被隐藏；判断筛选结果请以 summary.visible 为准\n"
+                        "- 刷新类操作已自动应用筛选结果到文件列表，无需手动调用本方法验证筛选生效\n"
+                        "- 仅做名称过滤时，可先调用 manual.clear_filters 清除标注筛选\n"
+                        "- 本工具返回**全量文件列表**（结果很大）；只想查找/打开单张图片时请改用 manual.find_images（返回精简 matches + index）",
+            category="标注", params={"keyword": "str"}, scope="agent")
+    def search_images(self, keyword="", output_dir="", is_non_project_mode=False,
                       non_project_format=None, snapshot=None, apply_state=True):
         """计算文件列表中每个文件的可见性（搜索 + 标注筛选）。
-
         返回 dict：{"summary": {"total", "visible", "hidden"}, "files": [[file_path, hidden], ...]}。
 
         `snapshot` 非空时一律使用快照里的状态（供**后台**扫描）；`apply_state=False`
@@ -996,6 +1042,30 @@ class ManualAnnotationService:
         return {
             "summary": {"total": total, "visible": visible, "hidden": total - visible},
             "files": results,
+            # 供 Agent 直接定位图片：image_index 即 manual.select_image 需要的索引
+            # （此前 files 只有路径，Agent 需要自己找索引，容易绕道 glob/bash 或猜下标）
+            "matches": [[i, path, hidden] for i, (path, hidden) in enumerate(results)],
+        }
+
+    @action("manual.find_images", read_only=True,
+            description="按文件名关键词查找图片，返回精简匹配结果（含可直接传给 manual.select_image 的 image_index）。\n"
+                        "- keyword：图片文件名关键词，支持 * 通配符与子串匹配\n"
+                        "- 返回 {status, total, visible, matched, matches: [{image_index, path}, ...]}；matches 最多 20 条\n"
+                        "- 查找并打开单张图片请优先用本工具；不要用 manual.search_images（它返回全量文件列表，结果很大）",
+            category="标注", params={"keyword": "str"}, scope="agent")
+    def find_images(self, keyword=""):
+        """Agent 专用：按文件名查找图片并返回精简匹配（含索引），避免把全量文件列表塞进上下文。"""
+        res = self.search_images(keyword, apply_state=False)
+        raw_matches = res.get("matches") or []
+        visible = [m for m in raw_matches if len(m) >= 3 and not m[2]]
+        matches = [{"image_index": int(i), "path": p} for i, p, _h in visible[:20]]
+        return {
+            "status": "success" if visible else "empty",
+            "total": res.get("summary", {}).get("total", 0),
+            "visible": res.get("summary", {}).get("visible", 0),
+            "matched": len(visible),
+            "matches": matches,
+            "message": "" if visible else "未找到匹配图片",
         }
 
     def visible_image_indices(self):
@@ -2017,6 +2087,11 @@ class ManualAnnotationService:
             category="标注", params={"index": "int", "annotations": "list"}, scope="agent")
     def delete_annotation(self, index=-1, annotations=None, hidden_indices=None, image_path=""):
         """删除指定索引的标注。返回 (annotations, hidden_indices, error)。"""
+        # 类型宽容：LLM 常把整型参数序列化成字符串（"0"）
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return None, None, f"错误: index 必须是整数（从0开始）: {index!r}"
         # 优先基于 service 当前标注（与画布共享引用），避免 agent 传入快照副本导致修改不生效
         annotations = self.current_annotations if self.current_annotations else (annotations or [])
         hidden_indices = hidden_indices if hidden_indices is not None else self.hidden_indices
@@ -2058,8 +2133,42 @@ class ManualAnnotationService:
                         "- annotation：标注 dict（含 label/bbox/points/type 等字段）\n"
                         "- 返回 {status, message, index, annotation_count}",
             category="标注", params={"annotation": "dict"}, scope="agent")
-    def add_annotation(self, annotation):
+    def add_annotation(self, annotation=None, **kwargs):
         """添加标注到 current_annotations，返回结果 dict。"""
+        # 参数形态宽容：LLM 既可能传 {"annotation": {...}}，也可能把 label/polygons/bbox
+        # 直接平铺在参数里；两种都接受，避免一次调用失败白白多跑一轮。
+        if annotation is None:
+            flat = {k: kwargs.get(k) for k in ("label", "bbox", "polygons", "points", "type", "shape_type")
+                    if kwargs.get(k) is not None}
+            annotation = flat or None
+        # 类型宽容：LLM 可能把 dict / list 序列化成 JSON 字符串
+        if isinstance(annotation, str):
+            try:
+                annotation = json.loads(annotation)
+            except (ValueError, TypeError):
+                pass
+        if isinstance(annotation, dict):
+            for key in ("polygons", "points"):
+                if isinstance(annotation.get(key), str):
+                    try:
+                        annotation[key] = json.loads(annotation[key])
+                    except (ValueError, TypeError):
+                        pass
+            # 只有 polygons / points 没有 bbox 时自动补 bbox（后续 set_as_example / 去重需要）
+            if not annotation.get("bbox"):
+                polys = annotation.get("polygons")
+                pts = None
+                if isinstance(polys, list) and polys:
+                    try:
+                        pts = np.concatenate([np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+                                              for poly in polys if len(poly) >= 3])
+                    except Exception:
+                        pts = None
+                elif isinstance(annotation.get("points"), list) and len(annotation["points"]) >= 2:
+                    pts = np.asarray(annotation["points"], dtype=np.float32).reshape(-1, 2)
+                if pts is not None and len(pts) >= 3:
+                    x, y, w, h = cv2.boundingRect(pts.astype(np.float32))
+                    annotation["bbox"] = [int(x), int(y), int(w), int(h)]
         if not isinstance(annotation, dict):
             return {"status": "error", "message": "annotation 必须是 dict"}
         self.current_annotations.append(annotation)
@@ -2075,6 +2184,10 @@ class ManualAnnotationService:
             category="标注", params={"index": "int"}, scope="agent")
     def remove_annotation(self, index=-1):
         """从 current_annotations 删除指定索引的标注，返回结果 dict。"""
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return {"status": "error", "message": f"index 必须是整数（从0开始）: {index!r}"}
         if index < 0 or index >= len(self.current_annotations):
             return {"status": "error", "message": f"标注索引 {index} 超出范围（共 {len(self.current_annotations)} 个标注）"}
         self.current_annotations.pop(index)
@@ -2473,9 +2586,44 @@ class ManualAnnotationService:
     def predict_mask_with_bbox(self, image_path="", bbox=None, model_type=None):
         """根据 bbox 预测掩码。返回 service 结果 dict。"""
         if not image_path:
-            return {"status": "error", "message": "缺少 image_path 参数"}
+            # Agent 常省略 image_path（默认就想分割“当前图”），这里按当前图片兜底
+            image_path = self.current_image_path or ""
+        if not image_path:
+            return {"status": "error", "message": "缺少 image_path 参数（当前也没有打开图片）"}
+        # 类型宽容：LLM 可能把列表序列化成 JSON 字符串
+        if isinstance(bbox, str):
+            try:
+                bbox = json.loads(bbox)
+            except (ValueError, TypeError):
+                bbox = None
+        try:
+            if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+                bbox = [float(v) for v in bbox[:4]]
+        except (TypeError, ValueError):
+            bbox = None
         if not bbox or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
             return {"status": "error", "message": "bbox 参数无效，需为 [x, y, width, height]"}
+        # 越界保护：把 bbox 裁到图片范围内；完全越界时给出可自查的明确错误。
+        # （模型偶尔把“显示尺寸”当原图尺寸，bbox 超过原图 W/H）
+        try:
+            from core.common.image_utils import imread_unicode
+            _img = imread_unicode(image_path)
+            if _img is not None:
+                ih, iw = _img.shape[:2]
+                bx, by, bw, bh = [float(v) for v in bbox[:4]]
+                if bw <= 0 or bh <= 0:
+                    return {"status": "error", "message": f"bbox 宽高必须为正数: {bbox}"}
+                if bx >= iw or by >= ih or bx + bw <= 0 or by + bh <= 0:
+                    return {"status": "error",
+                            "message": f"bbox 超出图片范围（图片尺寸 {iw}x{ih}）: {bbox}；"
+                                       f"请使用原图像素坐标（view_image 网格刻度即原图坐标，不要用显示尺寸）"}
+                x0 = max(0.0, bx)
+                y0 = max(0.0, by)
+                x1 = min(float(iw), bx + bw)
+                y1 = min(float(ih), by + bh)
+                bbox = [x0, y0, x1 - x0, y1 - y0]
+        except Exception as e:
+            print(f"[ManualAnnotationService] bbox 越界检查失败（忽略）: {e}")
         result = self._auto_invoke(
             "predict_mask_with_bbox", image_path, bbox, model_type=model_type
         )
@@ -3181,6 +3329,9 @@ class ManualAnnotationService:
             category="导航", scope="agent")
     def get_state(self):
         """返回手动标注服务的当前状态 dict。"""
+        # 单一事实源补充：项目切换后（页面不可见时）界面不会自动装载首图标注，
+        # 这里按需补装一次，保证 state_get 与 annotation_list 同源且与磁盘一致。
+        self.ensure_current_annotations_loaded()
         current_index = -1
         if self.current_image_path and self.image_files:
             try:
@@ -3266,11 +3417,22 @@ class ManualAnnotationService:
     @action("manual.select_image",
             description="跳转到指定索引的图片并设置当前图片。\n- image_index：从0开始的图片索引\n- 图片须先通过 manual.open_directory 加载\n- 返回 {status, image_path, image_index, split}",
             category="导航", params={"image_index": "int"}, scope="agent")
-    def select_image(self, image_index=0):
+    def select_image(self, image_index=None, **kwargs):
         """设置当前图片索引，返回该图片路径与推断的数据集划分。"""
+        # 参数名宽容：LLM 有时把 image_index 写成 index/idx（schema 外字段会被 registry 过滤，
+        # 若只保留默认值会静默选中第 0 张，造成“切错图却无报错”——这里显式兜底）。
+        if image_index is None:
+            image_index = kwargs.get("index", kwargs.get("idx", 0))
         if not self.image_files:
             return {"status": "error", "message": "没有已加载的图片，请先调用 manual.open_directory"}
-        if not isinstance(image_index, int) or image_index < 0 or image_index >= len(self.image_files):
+        # 类型宽容：LLM 常把整型参数序列化成字符串（"21"），此前会被误判为索引越界
+        try:
+            image_index = int(image_index)
+        except (TypeError, ValueError):
+            return {"status": "error",
+                    "message": "图片索引必须是整数（可用 manual.search_images 的 matches 获取）: %r" % (image_index,),
+                    "image_count": len(self.image_files)}
+        if image_index < 0 or image_index >= len(self.image_files):
             return {"status": "error", "message": "图片索引越界: %s，共 %d 张" % (image_index, len(self.image_files)),
                     "image_count": len(self.image_files)}
         # 切换前自动保存当前图片标注（与界面 switch_image/on_file_item_clicked 行为一致，
@@ -3348,6 +3510,10 @@ class ManualAnnotationService:
             description="按方向切换当前图片。\n- direction：1=下一张，-1=上一张\n- 已在边界时返回 noop\n- 返回 {status, image_path, image_index}。",
             category="导航", params={"direction": "int"}, scope="agent")
     def navigate(self, direction: int = 1):
+        try:
+            direction = int(direction)
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "direction 必须是 1 或 -1: %r" % (direction,)}
         return self._navigate_ai(direction)
 
     def _navigate_ai(self, direction):

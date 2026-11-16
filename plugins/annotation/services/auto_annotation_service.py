@@ -18,7 +18,8 @@ import numpy as np
 from core.backend.core import ModelFactory, example_predict, interactive_predict
 from core.backend.defaults import resolve_example_params, resolve_interactive_params
 from core.backend.executor import run_inference
-from core.backend.unified_inference import prepare_support_sets, unified_inference
+from core.backend.unified_inference import prepare_support_sets
+from core.backend.providers import unified_inference  # P6 路由：文本/示例可走云端，与本地同契约（predict_current 不变）
 from core.event_bus import StateType
 from core.backend.formats import save_annotations
 from core.backend.path_resolver import get_custom_models, save_custom_models
@@ -122,10 +123,14 @@ class AutoAnnotationService:
                 valid_keys = {'model_type', 'refine', 'smooth', 'smooth_epsilon', 'img_size', 'mode', 'verbose'}
                 filtered = {k: v for k, v in params.items() if k in valid_keys}
                 # mode 兜底与规则配置对话框一致（对话框无 rules 时默认显示 Reuse）：
-                # 规则里配了什么就用什么，未配置时兜底 reuse（trtsam3 支持，sam3 内部自动转 grid）
+                # 规则里配了什么就用什么，未配置时兜底 reuse（sam3 内部自动转 grid）
+                # rules 必须一并传入 unified_inference：fs_ 系列模型用它取 conf_threshold，
+                # grid/copy_paste 路径用它取文本提示词；此前遗漏会把 rules 变成 None
+                #（示例模式下 fs_ 模型直接 AttributeError: 'NoneType' object has no attribute 'get'）。
                 results = unified_inference(
                     support_images=support_images, support_infos=support_infos,
-                    query_images=[img], mode=(rules.get("mode") or "reuse") if rules else "reuse", **filtered
+                    query_images=[img], mode=(rules.get("mode") or "reuse") if rules else "reuse",
+                    rules=rules, **filtered
                 )
                 return process_mask_results(results[0], rules=rules, support_info=support_rules, image=img)
 
@@ -221,7 +226,7 @@ class AutoAnnotationService:
 
             def inference_fn(img):
                 extra_kwargs = {}
-                actual_model_type = params.get("model_type", model_type or settings.get("example_model", "trtsam3"))
+                actual_model_type = params.get("model_type", model_type or settings.get("example_model", "sam3"))
 
                 if actual_model_type.startswith("fs_"):
                     support_images = []
@@ -899,7 +904,7 @@ class AutoAnnotationService:
                         raise
                     print(f"[AnnotationService] Failed to delete example folder: {e}")
 
-    @action("resource.clear_example_library", description="清空当前项目的所有示例。\n- 删除所有 support_sets 目录下的示例文件夹\n- 操作不可恢复\n- 清空后用 one_click_by_example 之前需重新添加示例", category="自动标注", scope="agent")
+    @action("resource.clear_example_library", description="清空当前项目的所有示例。\n- 删除所有 support_sets 目录下的示例文件夹\n- 操作不可恢复\n- 清空后用 batch.one_click_by_current(mode='example') 之前需重新添加示例", category="自动标注", scope="agent")
     def clear_example_library(self):
         """清空所有示例"""
         try:
@@ -1058,7 +1063,7 @@ class AutoAnnotationService:
                     lines.append(f"  [{i}] {m}")
         return "\n".join(lines) if lines else "无可用内置模型。"
 
-    @action("resource.add_custom_model", description="添加自定义模型，无需打开对话框。\n- name：模型名称（不可与已有模型重名）\n- category：模型类别，如 sam、sam2、sam_onnx、yoloe、yolo_trained 等，可通过 list_builtin_models 查看可选类别\n- weight_path：权重文件绝对路径（文件必须存在）\n- role：模型角色，必填，需严格按用户语义映射：auto=示例模型（对应界面菜单『示例模型』，用于基于示例的一键自动标注 one_click_by_example）；interactive=交互模型（交互式分割）；plain=普通模型（已训练YOLO，mode=model）；refine=细化模型。注意：用户说『增加一个示例模型』对应 role=auto，切勿选成 interactive\n- 添加后自动刷新模型菜单，可通过 set_model(role=interactive/auto/plain) 切换使用", category="自动标注", params={"name": "str", "category": "str", "weight_path": "str", "role": "str"}, scope="agent")
+    @action("resource.add_custom_model", description="添加自定义模型，无需打开对话框。\n- name：模型名称（不可与已有模型重名）\n- category：模型类别，如 sam、sam2、sam_onnx、yoloe、yolo_trained 等，可通过 list_builtin_models 查看可选类别\n- weight_path：权重文件绝对路径（文件必须存在）\n- role：模型角色，必填，需严格按用户语义映射：auto=示例模型（对应界面菜单『示例模型』，用于基于示例的一键自动标注 batch.one_click_by_current(mode='example')）；interactive=交互模型（交互式分割）；plain=普通模型（已训练YOLO，mode=model）；refine=细化模型。注意：用户说『增加一个示例模型』对应 role=auto，切勿选成 interactive\n- **家族归属（先按权重来源定家族，再由家族定 category/role）**：sam_h/sam_l/sam_b→(sam, interactive)；sam2*→(sam2 或 sam2_onnx, interactive)；mobilesam→(sam_onnx, interactive)；hqsam*→(hqsam 或 hqsam_onnx, interactive)；**sam3*（含 sam3_ftt.pt、sam3_finetune.pth 等微调权重）→(sam3, auto)，SAM3 是文本/示例提示推理模型，不是交互式点选模型**；fs_*→(fssam, auto)；yoloe-26*→(yoloe26, auto)；vitmatte/cascadepsp/hybrid→(refine, refine)；自训练的 yolo 权重→(yolo_trained, plain)。名字含 sam 不等于交互模型，_ft/_ftt/finetune 只是微调标记，家族由基础模型决定；名字家族与 category 角色不同会被拒绝并返回正确参数（同角色改名类别允许）。\n- 添加后自动刷新模型菜单，可通过 set_model(role=interactive/auto/plain) 切换使用", category="自动标注", params={"name": "str", "category": "str", "weight_path": "str", "role": "str"}, scope="agent")
     def add_custom_model(self, name, category, weight_path, role="auto"):
         import os
         if not name or not name.strip():
@@ -1074,13 +1079,48 @@ class AutoAnnotationService:
                       ModelFactory.get_refine_models())
         if name in all_models:
             return f"错误: 模型名称 '{name}' 已存在"
+
+        role_labels = {"interactive": "交互模型", "auto": "示例模型",
+                       "plain": "普通模型", "refine": "细化模型"}
+
+        # ① 名字暴露的家族与传入 category 角色不同才拒绝：典型错误是把
+        #    sam3_ftt.pt（SAM3 文本/示例推理权重）当成 SAM 交互模型上传。
+        #    角色相同（如 sam 与 sam_onnx 都是交互式）则放行，避免误伤改名权重。
+        expected_role = ModelFactory.role_for_category(category)
+        hint_category = ModelFactory.category_for_model_name(name)
+        hint_role = ModelFactory.role_for_category(hint_category) if hint_category else None
+        notes = []
+        if (hint_category and hint_category != category
+                and hint_role and expected_role and hint_role != expected_role):
+            return (f"错误: 模型名 '{name}' 属于 '{hint_category}' 家族，"
+                    f"应使用 category='{hint_category}'、role='{hint_role}'"
+                    f"（{role_labels.get(hint_role, hint_role)}）；"
+                    f"当前传入 category='{category}'、role='{role}'。"
+                    f"家族由权重来源决定，名字里含 sam 不代表是交互式点选模型。")
+        if (hint_category and hint_category != category
+                and hint_role and hint_role == expected_role):
+            notes.append(f"名字看起来属于 '{hint_category}' 家族（同为"
+                         f"{role_labels.get(hint_role, hint_role)}），"
+                         f"已按你给的类别 '{category}' 注册")
+
+        # ② 家族决定角色：类别在注册表里对应哪个角色，就用哪个角色登记。
+        #    这样即使调用方把 SAM3 微调权重填成 interactive，也会被纠正为
+        #    example，而不是把一个只能做示例/文本推理的权重塞进交互式菜单。
+        if expected_role and expected_role != role:
+            notes.append(f"类别 '{category}' 属于"
+                         f"{role_labels.get(expected_role, expected_role)}"
+                         f"（role={expected_role}），已按家族归属把角色从 "
+                         f"{role} 修正为 {expected_role}")
+            role = expected_role
+        role_note = ("。" + "；".join(notes)) if notes else ""
+
         ok = ModelFactory.register_custom_model(name, category, weight_path, role=role)
         if not ok:
             return f"错误: 未知的模型类别 '{category}'"
         models = get_custom_models(role)
         models.append({"name": name, "category": category, "weight_path": weight_path})
         save_custom_models(role, models)
-        return f"已成功添加自定义模型: {name} (类别: {category}, 角色: {role})"
+        return f"已成功添加自定义模型: {name} (类别: {category}, 角色: {role}){role_note}"
 
     @action("resource.remove_custom_model", description="删除指定的自定义模型。\n- name：要删除的模型名称\n- role：模型角色，可选 interactive/auto/plain/refine，默认 auto\n- 删除后自动刷新模型菜单\n- 可通过 list_custom_models 查看所有自定义模型及其名称", category="自动标注", params={"name": "str", "role": "str"}, scope="agent")
     def remove_custom_model(self, name, role="auto"):
@@ -1439,7 +1479,7 @@ class AutoAnnotationService:
         """设置普通模型类型（不触发加载）。"""
         self.plain_model_type = model_type
 
-    @action("resource.select_trained_model", description="选择已训练模型权重文件，自动注册为普通模型并设为当前模型。\n- model_path: 模型文件路径（如 .pt 文件）\n- 注册的模型会出现在模型菜单的普通模型子菜单中\n- 可通过 set_model(role=plain) 切换，或 one_click_by_model 批量标注", category="自动标注", params={"model_path": "str"}, scope="agent")
+    @action("resource.select_trained_model", description="选择已训练模型权重文件，自动注册为普通模型并设为当前模型。\n- model_path: 模型文件路径（如 .pt 文件）\n- 注册的模型会出现在模型菜单的普通模型子菜单中\n- 可通过 set_model(role=plain) 切换，或 batch.one_click_by_current(mode='model') 批量标注", category="自动标注", params={"model_path": "str"}, scope="agent")
     def select_trained_model(self, model_path):
         """选择已训练模型权重文件，自动注册为普通模型并设为当前模型。成功返回 True，失败返回错误字符串。"""
         if not model_path or not os.path.exists(model_path):
@@ -1514,6 +1554,13 @@ class AutoAnnotationService:
         # 用 context),否则 det 项目会被硬编码 seg 渲染成掩码
         task_mode = task_mode or self.context.task_mode or "seg"
         mode = (mode or "").strip()
+        # 模式宽容：LLM 可能传中文/大小写（示例/example/基于示例），统一归一化
+        _mode_alias = {"示例": "example", "基于示例": "example", "文本": "text", "基于文本": "text",
+                       "模型": "model", "基于模型": "model", "普通模型": "model"}
+        if mode in _mode_alias:
+            mode = _mode_alias[mode]
+        else:
+            mode = mode.lower()
         if mode not in ("text", "model", "example"):
             return {"status": "error", "message": "未知的标注模式: %s（可选 text/model/example）" % mode}
         if self.model_manager is not None and self.model_manager.is_model_loading():
@@ -1554,6 +1601,20 @@ class AutoAnnotationService:
         if res.get('status') == 'success' and self.manual is not None:
             self.manual._emit("annotation.annotations_changed",
                               {"image_path": self.manual.current_image_path, "source": "one_click_by_current"})
+        # 返回给调用方（Agent 工具 / UI 提示）的 annotations 做摘要：只保留
+        # label/bbox/conf 等标量字段，省略 polygons（完整数据已写入磁盘并刷新到画布）。
+        # 否则一次整图标注（24 个实例 × 上百个多边形点）会以数万 token 的 JSON 进入
+        # LLM 上下文，造成上下文膨胀与 429 限流。需要多边形时可用
+        # manual.get_annotations_for_image / predict_mask_with_bbox 单独获取。
+        if isinstance(res, dict) and res.get('annotations'):
+            compact = []
+            for ann in res['annotations']:
+                if isinstance(ann, dict):
+                    compact.append({k: ann.get(k) for k in
+                                    ('label', 'bbox', 'conf', 'shape_type', 'type')
+                                    if ann.get(k) is not None})
+            res['annotations'] = compact
+            res['annotations_polygons_omitted'] = True
         return res
 
     @action("batch.one_click_by_all", background=True, description="按模式对全部图片进行批量自动标注。\n- mode: 标注模式（必填），text=基于文本 / example=基于示例 / model=基于普通模型\n- text: mode=text 时的描述文本（可选），留空则使用提示词库中选中的提示词\n- mode=model 时需先在模型菜单选择普通模型\n- 标注结果已通过 annotation:annotations_changed 事件自动刷新界面", category="自动标注", params={"mode": {"type": "str", "required": True}, "text": "str"}, scope="agent")
@@ -1709,7 +1770,7 @@ class AutoAnnotationService:
     # get_example_library / remove_example / clear_example_library /
     #   add_custom_model / remove_custom_model 已位于上方相应区域
 
-    @action("resource.list_examples", read_only=True, description="列出当前示例库中的所有示例。\n- 返回值：结构化示例列表（每个示例包含 index、name、category、image_path、folder_path）\n- 示例可通过 set_as_example 添加\n- 可用 set_examples 选择要使用的示例\n- 结合 one_click_by_example 使用", category="自动标注", scope="agent")
+    @action("resource.list_examples", read_only=True, description="列出当前示例库中的所有示例。\n- 返回值：结构化示例列表（每个示例包含 index、name、category、image_path、folder_path）\n- 示例可通过 set_as_example 添加\n- 可用 set_examples 选择要使用的示例\n- 结合 batch.one_click_by_current(mode='example') 使用", category="自动标注", scope="agent")
     def list_examples(self):
         return self.list_examples_data()
 
@@ -1718,8 +1779,22 @@ class AutoAnnotationService:
         self._load_support_sets_dir()
         return len(self.example_library)
 
-    @action("resource.set_examples", description="选择要用于 one_click_by_example 的示例。\n- example_names：示例名称列表，可通过 list_examples 获取可用示例名称\n- 选择后 one_click_by_example 将使用这些示例进行自动标注\n- 返回值包含选中数量和无效名称信息", category="自动标注", params={"example_names": "list"}, scope="agent")
+    @action("resource.set_examples", description="选择要用于 batch.one_click_by_current(mode='example') 的示例。\n- example_names：示例名称列表，可通过 list_examples 获取可用示例名称\n- 选择后 batch.one_click_by_current(mode='example') 将使用这些示例进行自动标注\n- 返回值包含选中数量和无效名称信息", category="自动标注", params={"example_names": "list"}, scope="agent")
     def set_examples(self, example_names=None):
+        # 容错：agent 可能把列表序列化成 JSON 字符串或传裸名称（如 '["窗-左上"]' / "窗-左上"），
+        # 统一还原成名称列表，避免因参数类型不符白跑一轮。
+        if isinstance(example_names, str):
+            raw = example_names.strip()
+            parsed = None
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                except (ValueError, TypeError):
+                    parsed = None
+            if isinstance(parsed, list):
+                example_names = parsed
+            else:
+                example_names = [n.strip() for n in raw.split(",") if n.strip()]
         if not example_names:
             self.example_selector.clear_selected_examples()
             self._persist_selected_examples()
@@ -1737,7 +1812,7 @@ class AutoAnnotationService:
     def get_selected_examples(self):
         return self.example_selector.get_selected_examples()
 
-    @action("resource.clear_examples_selection", description="清空当前示例选择。\n- 取消所有已选示例\n- 之后 one_click_by_example 将自动选择或弹出选择对话框", category="自动标注", scope="agent")
+    @action("resource.clear_examples_selection", description="清空当前示例选择。\n- 取消所有已选示例\n- 之后 batch.one_click_by_current(mode='example') 将自动选择或弹出选择对话框", category="自动标注", scope="agent")
     def clear_examples_selection(self):
         self.example_selector.clear_selected_examples()
         self._persist_selected_examples()
@@ -1770,6 +1845,16 @@ class AutoAnnotationService:
         """将标注加入示例库并设为参考示例。返回示例名称，失败返回 None。"""
         # 深拷贝后再修改，避免污染画布/缓存中的共享标注数据
         annotation = copy.deepcopy(annotation) if isinstance(annotation, dict) else annotation
+        # 容错：只有 polygons 没有 bbox 的标注（如 predict_mask_with_bbox 的返回）也要能设为示例，
+        # 否则 add_example 里直接取 annotation['bbox'] 会抛 KeyError（报错信息只有 'bbox'）。
+        if isinstance(annotation, dict) and not annotation.get("bbox") and annotation.get("polygons"):
+            try:
+                pts = np.concatenate([np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+                                      for poly in annotation["polygons"] if len(poly) >= 3])
+                x, y, w, h = cv2.boundingRect(pts.astype(np.float32))
+                annotation["bbox"] = [int(x), int(y), int(w), int(h)]
+            except Exception as e:
+                print(f"[AutoAnnotationService] 由 polygons 反推 bbox 失败: {e}")
         if self.manual is not None:
             self.manual.reference_annotation = annotation
         name = example_name or f"示例_{len(self.example_library) + 1}"
@@ -1798,19 +1883,27 @@ class AutoAnnotationService:
                 roi_bbox = persistent_roi
         return self._add_example_from_annotation(ann, example_name, image_path, roi_bbox)
 
-    @action("resource.set_as_example", description="将当前图片第 index 个已保存标注设为支持集示例（用于 few-shot 自动标注）。\n- index：标注索引（从0开始），对应当前图片已保存的标注列表\n- example_name：示例名称（必需），不可留空\n- 示例存储在项目目录下的 support_sets/ 中\n- 设置后可用 one_click_by_example() 进行相似目标标注", category="标注", params={"index": "int", "example_name": "str"}, scope="agent")
+    @action("resource.set_as_example", description="将当前图片第 index 个已保存标注设为支持集示例（用于 few-shot 自动标注）。\n- index：标注索引（从0开始），对应当前图片已保存的标注列表（画布内存标注优先，未保存时回退读缓存）\n- example_name：示例名称（必需），不可留空\n- 示例存储在项目目录下的 support_sets/ 中\n- 设置后可用 batch.one_click_by_current(mode='example') 进行整图相似目标标注", category="标注", params={"index": "int", "example_name": "str"}, scope="agent")
     def set_as_example(self, index: int = -1, example_name: str = ""):
         """将当前图片第 index 个已保存标注设为示例。成功返回 True，失败返回错误字符串。"""
         if not example_name:
             return "错误: 需要 example_name 参数"
+        # 类型宽容：LLM 常把整型序列化成字符串（"0"），否则 index<0 比较会抛 TypeError
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return "错误: index 必须是整数（从 0 开始）: %r" % (index,)
         if self.manual is None or not self.manual.current_image_path:
             return "错误: 当前没有打开图片"
-        annotations = self.manual.get_cached_annotations(
-            self.manual.current_image_path,
-            self.context.output_dir,
-            self.context._is_non_project_mode,
-            self.context._non_project_format,
-        )
+        # 单一事实源：优先用内存 session 中的画布标注，避免 save_current 异步落盘带来的竞态
+        annotations = list(self.manual.current_annotations or [])
+        if not annotations:
+            annotations = self.manual.get_cached_annotations(
+                self.manual.current_image_path,
+                self.context.output_dir,
+                self.context._is_non_project_mode,
+                self.context._non_project_format,
+            )
         if not annotations:
             return "错误: 当前图片没有已保存的标注，请先保存标注后再设为示例"
         if index < 0 or index >= len(annotations):
@@ -1822,11 +1915,11 @@ class AutoAnnotationService:
             return f"错误: {err or '标注索引无效或示例保存失败'}"
         return True
 
-    @action("resource.list_prompts", read_only=True, description="列出所有提示词及其状态。\n- 返回值：每个提示词的索引、文本和选中状态\n- 提示词用于 one_click_by_text 自动标注\n- 可通过 add_prompt / delete_prompt 管理", category="自动标注", scope="agent")
+    @action("resource.list_prompts", read_only=True, description="列出所有提示词及其状态。\n- 返回值：每个提示词的索引、文本和选中状态\n- 提示词用于 batch.one_click_by_current(mode='text') 自动标注\n- 可通过 add_prompt / delete_prompt 管理", category="自动标注", scope="agent")
     def list_prompts(self):
         return PromptManager.list_prompts_text(self.context.prompt_library)
 
-    @action("resource.add_prompt", description="添加一个或多个提示词到提示词库。\n- text：提示词文本，支持逗号分割同时添加多个\n- 添加后自动保存到项目设置\n- 提示词用于 one_click_by_text 自动标注", category="自动标注", params={"text": "str"}, scope="agent")
+    @action("resource.add_prompt", description="添加一个或多个提示词到提示词库。\n- text：提示词文本，支持逗号分割同时添加多个\n- 添加后自动保存到项目设置\n- 提示词用于 batch.one_click_by_current(mode='text') 自动标注", category="自动标注", params={"text": "str"}, scope="agent")
     def add_prompt(self, text):
         if not text:
             return "错误: 提示词不能为空"
@@ -1850,7 +1943,7 @@ class AutoAnnotationService:
             self.save_prompt_library()
         return msg
 
-    @action("resource.clear_prompts", description="清空所有提示词。\n- 删除提示词库中所有条目\n- 操作不可恢复\n- 清空后用 one_click_by_text 前需重新添加提示词", category="自动标注", scope="agent")
+    @action("resource.clear_prompts", description="清空所有提示词。\n- 删除提示词库中所有条目\n- 操作不可恢复\n- 清空后用 batch.one_click_by_current(mode='text') 前需重新添加提示词", category="自动标注", scope="agent")
     def clear_prompts(self):
         self.context.prompt_library, msg = PromptManager.clear_prompts(
             self.context.prompt_library
@@ -1893,7 +1986,7 @@ class AutoAnnotationService:
                 "- 启用某规则：传入实际值，如 set_rule(key=\"area_range\", value=\"[100, 50000]\")\n"
                 "- 禁用某规则：set_rule(key=\"area_range\", value=\"disabled\")\n"
                 "- 所有过滤规则都是绝对值规则，任何标注模式下都生效\n"
-                "- 设置后立即持久化，后续 one_click_by_text 等标注操作会使用新规则",
+                "- 设置后立即持久化，后续 batch.one_click_by_current(mode='text') 等标注操作会使用新规则",
             category="自动标注", params={"key": "str", "value": "str"}, scope="agent")
     def set_rule(self, key, value):
         # value="disabled" 表示禁用规则：从 rules 字典中删除该字段
