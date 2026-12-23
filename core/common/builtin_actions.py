@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 内置通用 Action
 
@@ -12,6 +12,40 @@ from os.path import normpath
 from typing import Any, Dict, List
 
 from core.common.action_registry import action
+
+
+# ---------------------------------------------------------------------------
+# 事件泵闸门
+#
+# 这里的 processEvents 是为自动化测试「边等边响应」准备的。但关闭期继续泵事件
+# 会把已经析构的页面/对话框事件再分发一遍 —— 在 PySide6 下就是访问冲突闪退。
+# ShutdownCoordinator 开始关闭时把它关掉，泵循环看到 False 就尽快收尾。
+# ---------------------------------------------------------------------------
+_PUMP_ENABLED = True
+
+
+def set_event_pump_enabled(enabled: bool) -> None:
+    """关闭期禁用事件泵（由 ShutdownCoordinator 调用）。"""
+    global _PUMP_ENABLED
+    _PUMP_ENABLED = bool(enabled)
+
+
+def event_pump_enabled() -> bool:
+    """关闭期返回 False。等待循环应先问这个再决定要不要继续泵事件。"""
+    return _PUMP_ENABLED
+
+
+def _pump_events() -> bool:
+    """泵一次事件。返回 False 表示已进入关闭期，调用方应立即结束等待。"""
+    if not _PUMP_ENABLED:
+        return False
+    try:
+        from PySide6.QtWidgets import QApplication
+        # crash-scan: ignore 全仓唯一的受控事件泵，关闭期在上一行已提前返回
+        QApplication.processEvents()
+    except Exception:  # noqa: BLE001
+        return False
+    return True
 
 
 class BuiltinActions:
@@ -109,8 +143,21 @@ class BuiltinActions:
 
     @action("control.print_result", description="将上一步的执行结果输出到控制台。\n- message: 附加的说明文字", category="基础控制", params={"message": "str"})
     def print_result(self, message: str = ""):
-        """打印结果"""
-        print(f"    [Result] {message}")
+        """打印上一步的执行结果（此前只打印了 message，与描述不符）"""
+        prefix = f"{message} | " if message else ""
+        engine = self._engine
+        action = getattr(engine, "_last_action", "") if engine else ""
+        if not action:
+            print(f"    [Result] {prefix}（上一步没有可回显的结果）")
+            return True
+        value = getattr(engine, "_last_result", None)
+        try:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            text = str(value)
+        if len(text) > 4000:
+            text = text[:4000] + f"…（输出已截断，共 {len(text)} 字符）"
+        print(f"    [Result] {prefix}{action} → {text}")
         return True
 
     @action("control.set_variable", description="设置一个可在后续步骤中引用的变量。\n- name: 变量名\n- value: 变量值", category="基础控制", params={"name": "str", "value": "str"})
@@ -205,6 +252,43 @@ class BuiltinActions:
                     return False
         print(f"    [Error] 计时器 '{timer_name}' 未停止或不存在")
         return False
+
+    # ==================== 文件/数据准备（流程前置） ====================
+
+    @action("fs.remove_tree", description="删除一个目录树（测试数据清理用）。\n- path: 目录路径（相对仓库根或绝对路径）\n- 目录不存在时视为成功；返回 {status, removed, path}", category="文件",
+            params={"path": "str"})
+    def fs_remove_tree(self, path: str = ""):
+        """删除目录树，让流程从干净状态开始（仅测试流程使用）。"""
+        if not path:
+            print("    [Error] fs.remove_tree 需要 path 参数")
+            return False
+        target = os.path.abspath(path)
+        if not os.path.exists(target):
+            print(f"    目录不存在，跳过删除: {target}")
+            return {"status": "success", "removed": False, "path": target}
+        try:
+            import shutil
+            shutil.rmtree(target)
+        except Exception as e:
+            print(f"    [Error] 删除目录失败: {e}")
+            return False
+        print(f"    已删除目录: {target}")
+        return {"status": "success", "removed": True, "path": target}
+
+    @action("fs.ensure_dir", description="确保目录存在（不存在则创建）。\n- path: 目录路径\n- 返回 {status, path}", category="文件",
+            params={"path": "str"})
+    def fs_ensure_dir(self, path: str = ""):
+        """创建目录（含父目录），已存在时什么也不做。"""
+        if not path:
+            print("    [Error] fs.ensure_dir 需要 path 参数")
+            return False
+        target = os.path.abspath(path)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as e:
+            print(f"    [Error] 创建目录失败: {e}")
+            return False
+        return {"status": "success", "path": target}
 
     # ==================== 通用断言（lambda 字符串） ====================
 
@@ -304,13 +388,37 @@ class BuiltinActions:
     def assert_ui_responsive(self, message: str = "验证UI保持响应"):
         """断言UI保持响应"""
         try:
-            from PySide6.QtWidgets import QApplication
-            QApplication.processEvents()
+            _pump_events()
             print(f"    [Assert OK] {message}")
             return True
         except Exception as e:
             print(f"    [Assert FAIL] UI无响应: {e}")
             return False
+
+    # ==================== 界面知识一致性断言 ====================
+
+    @action("assert.ui_consistency", description="断言界面知识在多个来源之间一致（声明 / 源码扫描 / 运行时控件树 / 动作注册表）。\n- 比较同一个 id 的标题与位置、同一个标题的类型、以及空标题条目\n- 发现漂移时打印明细并判定失败；只读检测，不修改任何登记表\n- message: 断言说明文字", category="断言", params={"message": "str"})
+    def assert_ui_consistency(self, message: str = "界面知识无漂移"):
+        """界面知识一致性断言"""
+        try:
+            from core.agent.core_consistency import detect
+            main_window = getattr(self._engine, "main_window", None) if self._engine else None
+            report = detect(main_window)
+        except Exception as e:
+            print(f"    [Assert FAIL] 一致性检测无法运行: {e}")
+            return False
+        if report.get("error"):
+            print(f"    [Assert FAIL] {report['error']}")
+            return False
+        if report.get("ok"):
+            print(f"    [Assert OK] {message}（{report.get('total', 0)} 条，无漂移）")
+            return True
+        print(f"    [Assert FAIL] {message}：{report.get('drift_count', 0)} 处漂移")
+        for item in (report.get("drifts") or [])[:50]:
+            label = item.get("id") or item.get("title") or ""
+            detail = item.get("titles") or item.get("kinds") or item.get("wheres") or ""
+            print(f"      - {item.get('type')}: {label} {detail}")
+        return False
 
     # ==================== 异步等待 ====================
 
@@ -347,7 +455,9 @@ class BuiltinActions:
         import time as _time
         start = _time.time()
         while True:
-            QApplication.processEvents()
+            if not _pump_events():
+                print("    [wait_until ABORT] 应用正在关闭，停止等待")
+                return False
             try:
                 if fn(self._engine):
                     elapsed = (_time.time() - start) * 1000
@@ -426,7 +536,8 @@ class BuiltinActions:
         from PySide6.QtWidgets import QApplication
         start = time.time()
         while (time.time() - start) * 1000 < ms:
-            QApplication.processEvents()
+            if not _pump_events():
+                return
             time.sleep(0.01)
 
     @staticmethod
@@ -452,7 +563,8 @@ class BuiltinActions:
             return None
         start = time.time()
         while not box['done']:
-            QApplication.processEvents()
+            if not _pump_events():
+                return None
             if (time.time() - start) * 1000 > timeout_ms:
                 print(f"    [Sidebar] JS 等待超时（>{timeout_ms}ms）")
                 return None
@@ -720,11 +832,12 @@ class BuiltinActions:
                 called_variants.add(n.split(".", 1)[1])
 
         def _hit(tool):
+            # 双向兼容：期望名可能写成短名（draw_rect）而实际调用是两段式
+            # （manual.draw_rect），反之亦然——统一比较去掉前缀后的短名。
             if tool in called_names:
                 return True
-            if "." in tool and tool.split(".", 1)[1] in called_variants:
-                return True
-            return False
+            short = tool.split(".", 1)[1] if "." in tool else tool
+            return short in called_variants
 
         # ① 无工具报错
         errors = [tc for tc in tool_calls if tc.get("ok") is False]
@@ -875,8 +988,7 @@ class BuiltinActions:
             try:
                 if hasattr(mw, "_ai_sidebar") and not mw._ai_sidebar.isVisible():
                     mw.toggle_ai_sidebar()
-                    from PySide6.QtWidgets import QApplication
-                    QApplication.processEvents()
+                    _pump_events()
             except Exception:
                 pass
             if hasattr(mw, "_ai_sidebar") and hasattr(mw._ai_sidebar, "_on_input_send"):
@@ -923,7 +1035,9 @@ class BuiltinActions:
             start = _time.time()
             from PySide6.QtWidgets import QApplication
             while agent.is_busy():
-                QApplication.processEvents()
+                if not _pump_events():
+                    print("    [Agent] 应用正在关闭，停止等待")
+                    return False
                 if _time.time() - start > max_wait / 1000.0:
                     print(f"    [Agent] 等待测试完成超时（>{max_wait}ms）")
                     self._save_abort_report(save_report, prompt, f"等待 Agent 完成超时（>{max_wait}ms）")
@@ -1207,10 +1321,10 @@ class BuiltinActions:
 
     @staticmethod
     def _save_action_test_report(report, save_report=""):
-        """保存工具自测报告到 outputs/ 目录"""
+        """保存工具自测报告到 outputs/sessions 目录"""
         try:
-            from core.common.config import Config
-            path = save_report or os.path.join(Config.OUTPUTS_DIR,
+            from core.common.app_paths import sessions_dir
+            path = save_report or os.path.join(sessions_dir(),
                                                f"action_test_{time.strftime('%Y%m%d_%H%M%S')}.json")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
@@ -1229,7 +1343,7 @@ class BuiltinActions:
                         "- save_report：报告输出路径；\n"
                         "- 仅测试用（scope=ui），不启动 Agent、不调用 LLM",
             category="基础控制", params={"cases": "list", "save_report": "str"}, scope="ui")
-    def eval_tool_retrieval(self, cases=None, save_report="outputs/tool_retrieval_eval.json"):
+    def eval_tool_retrieval(self, cases=None, save_report=""):
         """离线评估工具暴露覆盖率/召回/token 与容量外推（不调用 Agent/LLM）。"""
         if not self._engine or not getattr(self._engine, "main_window", None):
             return False
@@ -1376,8 +1490,8 @@ class BuiltinActions:
                   f"  tokens {r['tool_tokens']}  模式 {r['exposure_mode']}")
         print("======================================")
         try:
-            from core.common.config import Config
-            path = save_report or os.path.join(Config.OUTPUTS_DIR, "tool_retrieval_eval.json")
+            from core.common.app_paths import sessions_dir
+            path = save_report or os.path.join(sessions_dir(), "tool_retrieval_eval.json")
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(report, f, ensure_ascii=False, indent=2)
@@ -1507,10 +1621,10 @@ class BuiltinActions:
 
     @staticmethod
     def _save_review_report(report, save_report=""):
-        """保存审查报告到 outputs/ 目录"""
+        """保存审查报告到 outputs/sessions 目录"""
         try:
-            from core.common.config import Config
-            path = save_report or os.path.join(Config.OUTPUTS_DIR,
+            from core.common.app_paths import sessions_dir
+            path = save_report or os.path.join(sessions_dir(),
                                                f"agent_review_{time.strftime('%Y%m%d_%H%M%S')}.json")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:

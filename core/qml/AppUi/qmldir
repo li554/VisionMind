@@ -1,0 +1,13 @@
+module AppUi
+CtxMenu 1.0 CtxMenu.qml
+ModelManagerPage 1.0 ModelManagerPage.qml
+ConfigPage 1.0 ConfigPage.qml
+NavRail 1.0 NavRail.qml
+StatusBar 1.0 StatusBar.qml
+TitleBar 1.0 TitleBar.qml
+FormDialog 1.0 FormDialog.qml
+ConfirmDialog 1.0 ConfirmDialog.qml
+AboutDialog 1.0 AboutDialog.qml
+ExampleLibraryDialog 1.0 ExampleLibraryDialog.qml
+RefPopup 1.0 RefPopup.qml
+SelectField 1.0 SelectField.qml

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """DynamicToolManager — Agent 工具暴露与激活队列管理。
 
 职责：
@@ -31,11 +31,10 @@ INTERFACE_CATEGORIES = {
     "TestInterface": ["测试"],
 }
 
-# 所有界面都暴露的全局 category
-GLOBAL_CATEGORIES = ["导航", "基础控制", "循环控制", "流程控制", "断言", "计时器", "对话框交互", "输入模拟", "意图分析"]
-
-# 所有分类的并集（调试窗口展示用）
-ALL_CATEGORIES = sorted(set(GLOBAL_CATEGORIES + sum(INTERFACE_CATEGORIES.values(), []) + ["通用"]))
+# 说明：分类不是白名单。动作分类由 @action(category=...) 自己声明，注册进
+# ActionRegistry 后由界面/Agent/查询服务动态读取；上面的 INTERFACE_CATEGORIES
+# 只是人工给的加权提示，插件新增分类无需改任何表（见
+# DynamicToolManager.get_interface_categories 的插件包推断）。
 
 # switch_to 快捷名映射
 INTERFACE_SHORT_NAMES = {
@@ -61,12 +60,15 @@ CORE_TOOL_NAMES = {"ask_user", "bash", "write_file", "get_state", "search_tools"
 class DynamicToolManager:
     """Agent 工具暴露与激活队列管理器"""
 
-    def __init__(self, main_window=None):
+    def __init__(self, main_window=None, action_confirmer=None):
         """
         Args:
             main_window: MainWindow 实例，用于获取当前界面和插件信息
+            action_confirmer: 破坏性 action 的用户确认回调（由宿主注入；
+                为 None 时破坏性 action 会被执行确认门拒绝）
         """
         self._main_window = main_window
+        self._action_confirmer = action_confirmer if callable(action_confirmer) else None
         # LRU 工具激活队列：tool_name → token_count
         self._activated_tools: "OrderedDict[str, int]" = OrderedDict()
         # 当前工具暴露策略（唯一实现 auto：全量优先 + 超阈值分层）
@@ -113,14 +115,34 @@ class DynamicToolManager:
         """设置 MainWindow 引用"""
         self._main_window = main_window
 
-    def get_current_interface(self) -> str:
-        """获取当前界面的 objectName"""
+    @property
+    def action_confirmer(self):
+        """破坏性 action 的确认回调（None 表示没有确认通道 → 拒绝）。"""
+        return self._action_confirmer
+
+    def set_action_confirmer(self, confirmer):
+        """注入/替换破坏性 action 的用户确认回调。"""
+        self._action_confirmer = confirmer if callable(confirmer) else None
+
+    def _current_page(self):
+        """当前页实例；懒加载宿主（LazyPageHost）优先返回实体化后的真实页。"""
         if not self._main_window:
-            return ""
+            return None
         try:
             current = self._main_window.stackedWidget.currentWidget()
-            return current.objectName() if current else ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - 界面可能正在销毁
+            return None
+        if current is None:
+            return None
+        real = getattr(current, "real_widget", None)
+        return real if real is not None else current
+
+    def get_current_interface(self) -> str:
+        """获取当前界面的 objectName（懒加载页返回真实页的名字，不是宿主包装名）"""
+        page = self._current_page()
+        try:
+            return page.objectName() if page is not None else ""
+        except Exception:  # noqa: BLE001
             return ""
 
     # ------------------------------------------------------------------
@@ -297,8 +319,59 @@ class DynamicToolManager:
     # ------------------------------------------------------------------
 
     def get_interface_categories(self, current_interface: str) -> list:
-        """当前界面对应的工具分类（检索加权 + 分层模式分类入口工具用）。"""
-        return list(INTERFACE_CATEGORIES.get(current_interface or "", []))
+        """当前界面对应的工具分类（检索加权 + 分层模式分类入口工具用）。
+
+        分类**不固定**：先取人工提示，再按「当前界面所在插件包 / 界面类自身模块」
+        从 ActionRegistry 里实际注册的动作分类动态补全。插件新增一个 category，
+        切到它的界面就自动获得加权，不需要改 INTERFACE_CATEGORIES。
+        """
+        out: List[str] = []
+        for name in INTERFACE_CATEGORIES.get(current_interface or "", []):
+            if name and name not in out:
+                out.append(name)
+        for name in self._registered_categories_of_interface():
+            if name and name not in out:
+                out.append(name)
+        return out
+
+    def _current_interface_module(self) -> str:
+        """当前页面的类所在模块（用于按插件包推断分类）。
+
+        懒加载页在实体化后以真实页的模块为准，否则拿到的是 LazyPageHost
+        （core.main_window），推断不出插件包。
+        """
+        page = self._current_page()
+        try:
+            return type(page).__module__ if page is not None else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _registered_categories_of_interface(self) -> List[str]:
+        """从已注册动作推断当前界面的分类（插件包内 / 同模块内的动作）。"""
+        module = self._current_interface_module()
+        if not module:
+            return []
+        package = module.rsplit(".", 1)[0] if "." in module else module
+        prefixes = [module + "."]
+        parts = package.split(".")
+        # plugins.<plugin_id>.* ：整个插件包都算当前界面的能力
+        if len(parts) >= 2 and parts[0] == "plugins":
+            prefixes = [".".join(parts[:2]) + "."]
+        try:
+            from core.common.action_registry import ActionRegistry
+
+            registry = ActionRegistry.instance()
+        except Exception:  # noqa: BLE001
+            return []
+        out: List[str] = []
+        for meta in registry.list_actions():
+            instance = registry.get_instance(meta.name)
+            owner = type(instance).__module__ if instance is not None else ""
+            if not owner or not any(owner.startswith(p) for p in prefixes):
+                continue
+            if meta.category and meta.category not in out:
+                out.append(meta.category)
+        return out
 
     def get_tools_for_context(self, core_tools: Optional[List[Tool]] = None,
                               user_input: str = "",
@@ -354,6 +427,7 @@ class DynamicToolManager:
                 display_name=display_name,
                 description=meta.description,
                 parameters_schema=params_schema,
+                confirmer=self._action_confirmer,
             ))
         return tools
 

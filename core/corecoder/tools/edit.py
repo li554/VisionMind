@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Search-and-replace file editing (Claude Code's key innovation).
 
 The core idea: instead of sending whole-file rewrites or line-number patches,

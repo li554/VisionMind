@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """解码内存预算 — 把"大图整帧解码"串行化，避免并发解码把 RSS 顶爆。
 
 背景（0xC0000409 闪退的成因链）:

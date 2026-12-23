@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 统一推理执行器
 将"读图→构造策略→引擎执行→异常包装"合并为单次调用

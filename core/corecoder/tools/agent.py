@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Sub-agent spawning (inspired by Claude Code's AgentTool, 1397 lines).
 
 The idea: for complex sub-tasks, spawn an independent agent with its own

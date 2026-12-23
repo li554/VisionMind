@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """LLM Base URL 归一化与校验（配置界面、提供商存储、LLM 客户端共用）。
 
 为什么需要：用户粘贴地址时常带多余字符——漏写 IPv6 起始方括号的

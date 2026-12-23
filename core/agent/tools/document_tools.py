@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 文档工具 — 生成/读取/列出/打开 Markdown 文档
 

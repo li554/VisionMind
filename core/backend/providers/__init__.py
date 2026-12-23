@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """推理 provider 抽象包（packaging-plan.md P6）
 
 - base：InferenceProvider 接口 + ProviderError（带错误码）

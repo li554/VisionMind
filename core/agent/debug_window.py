@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 系统提示词调试窗口 — 实时查看当前 Agent 的系统提示词
 
@@ -16,9 +16,8 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QPlainTextEdit,
     QWidget, QTabWidget
 )
-from qfluentwidgets import (
-    PushButton, PrimaryPushButton, StrongBodyLabel,
-    CaptionLabel, InfoBar
+from core.common.widgets.compat import (
+    CaptionLabel, InfoBar, PrimaryPushButton, PushButton, StrongBodyLabel
 )
 
 
@@ -319,7 +318,6 @@ class SystemPromptDebugDialog(QDialog):
 
     def _refresh_tool_manager(self, agent):
         from core.common.action_registry import ActionRegistry
-        from core.agent.dynamic_tool_manager import ALL_CATEGORIES  # noqa: F401
 
         try:
             registry = ActionRegistry.instance()

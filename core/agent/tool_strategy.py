@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """工具暴露策略 — 「全量优先 + 超阈值自动分层」的唯一实现。
 
 设计要点
@@ -191,6 +191,33 @@ class AutoExposureStrategy(ToolStrategy):
 
     # ---- 激活队列 --------------------------------------------------------
 
+    # 界面知识入口：这些工具让 agent 能回答“某功能在哪 / 按钮叫什么 / 快捷键是什么”，
+    # 一旦被分层暴露裁掉，agent 就会凭印象编造页面名和工具名（L4 知识问答实测如此）。
+    # 它们必须随首轮工具集一起常驻，不靠 agent 自己 search → activate_tools 自救。
+    KNOWLEDGE_TOOL_PREFIXES = ("ui.",)
+    KNOWLEDGE_TOOL_NAMES = ("action.search", "action.describe", "action.categories")
+
+    def _knowledge_tool_names(self, index) -> List[str]:
+        """返回常驻的界面知识工具（full_name，已按 index 实际存在性过滤）。
+
+        这里必须返回 full_name：`ui.search` 与 `action.search` 去前缀后都叫 `search`，
+        用 display_name 取工具会拿到首见者（多半是 action.search），界面知识入口就丢了。
+        """
+        names: List[str] = []
+        try:
+            entries = index.entries()
+        except Exception:
+            return names
+        for entry in entries:
+            full_name = getattr(entry, "full_name", "") or ""
+            if not full_name:
+                continue
+            if full_name.startswith(self.KNOWLEDGE_TOOL_PREFIXES) or full_name in self.KNOWLEDGE_TOOL_NAMES:
+                if full_name not in names:
+                    names.append(full_name)
+        return names
+
+
     def _activation_names(self) -> List[str]:
         """已激活工具（最近使用优先），转为 display_name。"""
         names: List[str] = []
@@ -264,8 +291,27 @@ class AutoExposureStrategy(ToolStrategy):
             current_interface = m.get_current_interface()
         recent_categories = list(recent_categories or [])
         interface_categories = set(m.get_interface_categories(current_interface))
-        pinned_names = self._activation_names()
-        pinned_set = set(pinned_names)
+
+        # 工具名 = display_name（去插件前缀）；重名时必须用 full_name，
+        # 否则 `ui.search` 会被同名的 `action.search` 顶掉，模型拿到的是另一个工具。
+        from collections import Counter
+        all_entries = list(index.entries())
+        name_counts = Counter(entry.display_name for entry in all_entries)
+        full_by_display = {}
+        for entry in all_entries:
+            full_by_display.setdefault(entry.display_name, []).append(entry.full_name)
+
+        pinned_full: List[str] = []
+        for display in self._activation_names():
+            for full_name in full_by_display.get(display, []):
+                if full_name not in pinned_full:
+                    pinned_full.append(full_name)
+        for knowledge_name in self._knowledge_tool_names(index):
+            if knowledge_name not in pinned_full:
+                pinned_full.append(knowledge_name)
+        pinned_set = set(pinned_full)
+        pinned_displays = {entry.display_name for entry in all_entries
+                           if entry.full_name in pinned_set}
 
         query_parts = [user_input or ""]
         if current_interface:
@@ -281,8 +327,8 @@ class AutoExposureStrategy(ToolStrategy):
         max_count = catalog_size if expose_all else self._tool_max_count()
 
         ranked = index.search(query, limit=0, boost_categories=interface_categories,
-                              pinned=pinned_set)
-        pinned_entries = [e for name in pinned_names if (e := index.get(name)) is not None]
+                              pinned=pinned_displays | pinned_set)
+        pinned_entries = [entry for entry in all_entries if entry.full_name in pinned_set]
         pinned_name_set = {e.display_name for e in pinned_entries}
         ordered: List[Any] = [(e, 1000.0) for e in pinned_entries]
 
@@ -307,7 +353,7 @@ class AutoExposureStrategy(ToolStrategy):
         used_tokens = 0
         selected_non_pinned = 0
         for entry, _score in ordered:
-            is_pinned = entry.display_name in pinned_set
+            is_pinned = entry.full_name in pinned_set
             if not expose_all and not is_pinned and selected_non_pinned >= max_count:
                 dropped.append(entry.display_name)
                 continue
@@ -320,11 +366,15 @@ class AutoExposureStrategy(ToolStrategy):
             else:
                 description = self._compact_description(entry.description)
                 schema = self._compact_schema(schema)
+            # 重名时用 full_name（点换成下划线，兼容 OpenAI 工具名规范 [a-zA-Z0-9_-]）
+            tool_name = entry.display_name if name_counts.get(entry.display_name, 0) <= 1 \
+                else entry.full_name.replace(".", "_")
             tool = ActionTool(
                 action_name=entry.full_name,
-                display_name=entry.display_name,
+                display_name=tool_name,
                 description=description,
                 parameters_schema=schema,
+                confirmer=getattr(self.manager, "action_confirmer", None),
             )
             try:
                 cost = estimate_tools_tokens([tool])

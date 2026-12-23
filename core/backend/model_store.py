@@ -1,7 +1,7 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """模型清单与下载（packaging-plan.md P4 / §10 / §11 / §14）
 
-- 清单：resources/models.json（UI 唯一事实源；只列第三方直链，无哈希校验）；
+- 清单：模型插件贡献的元数据 + 可选的内置扩展位 resources/models.json（只列第三方直链，无哈希校验）；
 - 状态：已就绪 / 缺失可下载 / 下载中 / 不适用（给原因）/ 由第三方包自动下载；
 - 大小比对：保留但仅提示不阻断（§11 弱校验）；
 - 离线处理：下载失败后可“指定本地文件”，四要素 = 文件名、期望大小、目标路径、本地入口；
@@ -9,9 +9,9 @@
 
 清单条目可选字段（均由清单驱动，UI 不硬编码模型列表）：
 - ``bundled_in_setup``：安装包内置，不允许删除；
-- ``reuses``：复用另一个模型的权重（如 fs_* / hybrid），不重复下载；
+- ``reuses``：复用另一个模型的权重（如 hybrid），不重复下载；
 - ``auto_download``：权重由第三方包自动下载（cascadepsp）；
-- ``requires``：运行前置（torch_min / ultralytics_min / module），不满足 → 不适用；
+- ``requires``：运行前置（torch_min / module），不满足 → 不适用；
 - ``not_applicable_reason``：静态不适用原因（如程序未接入）；
 - 文件级 ``optional`` / ``manual_hint`` / ``size_hint``。
 
@@ -68,17 +68,17 @@ def accept_mismatch(model_id: str, filename: str) -> bool:
 
 
 def load_manifest(refresh: bool = False) -> dict:
-    path = _manifest_path()
-    try:
-        mtime = os.path.getmtime(path)
-    except OSError:
-        return {"models": [], "cloud": []}
-    if (not refresh and _manifest_cache["path"] == path
-            and _manifest_cache["mtime"] == mtime and _manifest_cache["data"] is not None):
-        return _manifest_cache["data"]
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    _manifest_cache.update(path=path, mtime=mtime, data=data)
+    """模型清单（模型插件贡献的条目 + 可选的内置扩展位 resources/models.json）。
+
+    合并逻辑在 core/backend/model_catalog.py：插件启停即时生效，插件之间同 id 先注册者赢。
+    """
+    from core.backend import model_catalog
+    key = (model_catalog.revision(), refresh)
+    cached = _manifest_cache
+    if not refresh and cached.get("key") == key and cached.get("data") is not None:
+        return cached["data"]
+    data = model_catalog.snapshot(refresh=refresh)
+    _manifest_cache.update(key=key, data=data)
     return data
 
 
@@ -120,7 +120,6 @@ def target_path(target_rel: str) -> str:
 
 # ---------------- 来源标注（每行"来源"列） ----------------
 _SOURCE_HOSTS = (
-    ("github.com/ultralytics", "Ultralytics 官方"),
     ("github.com/CVHub520", "X-AnyLabeling 发布页"),
     ("github.com/hkchengrex/CascadePSP", "CascadePSP 官方发布页"),
     ("dl.fbaipublicfiles.com", "Meta 官方（SAM）"),
@@ -169,9 +168,7 @@ def runtime_snapshot(refresh: bool = False) -> dict:
         _runtime_cache.update({
             "torch": _pkg_version("torch"),
             "torchvision": _pkg_version("torchvision"),
-            "ultralytics": _pkg_version("ultralytics"),
             "onnxruntime": _pkg_version("onnxruntime"),
-            "segment_anything_hq": _has_module("segment_anything_hq"),
         })
     return dict(_runtime_cache)
 
@@ -228,13 +225,6 @@ def applicability(model: dict):
             return False, "未安装 PyTorch（当前环境 import torch 失败）"
         if _ver_lt(cur, torch_min):
             return False, "需要 PyTorch ≥ %s（当前 %s）" % (torch_min, cur)
-    ultra_min = req.get("ultralytics_min")
-    if ultra_min:
-        cur = snap.get("ultralytics")
-        if not cur:
-            return False, "未安装 ultralytics（需要 ≥ %s）" % ultra_min
-        if _ver_lt(cur, ultra_min):
-            return False, "需要 ultralytics ≥ %s（当前 %s）" % (ultra_min, cur)
     return True, None
 
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """环境探测（packaging-plan.md P1 / 安装器流程 [3]）
 
 由安装器以独立子进程调用，stdout 只输出一个 JSON 文档（诊断与告警走 stderr）：
@@ -19,10 +19,10 @@ from datetime import datetime, timezone
 
 # 与 requirements-deps.txt 的 S1 顶层清单保持一致（探测用名，importlib.metadata 按 PEP 503 归一匹配）
 S1_NAMES = [
-    "PySide6", "PySide6-Fluent-Widgets", "Markdown", "prompt_toolkit",
+    "PySide6", "Markdown", "prompt_toolkit",
     "onnxruntime-gpu", "onnxruntime", "opencv-python",
-    "ultralytics", "transformers", "tokenizers", "timm",
-    "segment-anything", "segment-anything-hq", "Pillow",
+    "segment_anything", "sam2", "sam3", "transformers", "tokenizers", "timm",
+    "segment-anything", "Pillow",
     "pandas", "matplotlib", "scipy",
     "requests", "tqdm", "PyYAML", "rich", "python-dotenv", "openai",
 ]

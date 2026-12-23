@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """图像解码服务 — 有界并发、最新优先、生命周期自持的后台解码执行器。
 
 替代原先 `ImageLoader(QThread)` + `self.loader = None` 的写法。原先那套写法的

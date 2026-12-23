@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Session persistence - save and resume conversations.
 
 Claude Code maintains session state via QueryEngine (1295 lines).
@@ -11,7 +11,41 @@ import time
 import uuid
 from pathlib import Path
 
-SESSIONS_DIR = Path.home() / ".corecoder" / "sessions"
+def sessions_root() -> Path:
+    """会话文件目录：outputs/sessions（可用 VISIONMIND_SESSIONS_DIR 覆盖）。"""
+    try:
+        from core.common.app_paths import sessions_dir
+        return Path(sessions_dir())
+    except Exception:
+        return Path.home() / ".corecoder" / "sessions"
+
+
+#: 兼容旧导入点（模块加载时求值；app_paths 在进程最早期即确定）
+SESSIONS_DIR = sessions_root()
+
+_legacy_migrated = False
+
+
+def _migrate_legacy_sessions(root: Path) -> None:
+    """把旧版 ~/.corecoder/sessions 的会话复制到新目录（每进程一次）。"""
+    global _legacy_migrated
+    if _legacy_migrated:
+        return
+    _legacy_migrated = True
+    try:
+        legacy = Path.home() / ".corecoder" / "sessions"
+        if legacy.resolve() == root.resolve() or not legacy.is_dir():
+            return
+        root.mkdir(parents=True, exist_ok=True)
+        import shutil
+        for item in legacy.glob("*.json"):
+            target = root / item.name
+            if not target.exists():
+                shutil.copy2(item, target)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Session] 迁移旧会话目录失败（已忽略）: {exc}")
+
+
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SESSION_ID_LEN = 100  # keep filenames comfortably under the OS limit
 
@@ -32,8 +66,9 @@ def _new_session_id() -> str:
 
 
 def _session_path(session_id: str) -> Path:
-    path = (SESSIONS_DIR / f"{_normalize_session_id(session_id)}.json").resolve()
-    root = SESSIONS_DIR.resolve()
+    base = sessions_root()
+    path = (base / f"{_normalize_session_id(session_id)}.json").resolve()
+    root = base.resolve()
     if root != path.parent:
         raise ValueError("Invalid session id")
     return path
@@ -41,7 +76,9 @@ def _session_path(session_id: str) -> Path:
 
 def save_session(messages: list[dict], model: str, session_id: str | None = None) -> str:
     """Save conversation to disk. Returns the session ID."""
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    root = sessions_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_sessions(root)
 
     session_id = _normalize_session_id(session_id)
 
@@ -73,11 +110,13 @@ def load_session(session_id: str) -> tuple[list[dict], str] | None:
 
 def list_sessions() -> list[dict]:
     """List available sessions, newest first."""
-    if not SESSIONS_DIR.exists():
+    root = sessions_root()
+    if not root.exists():
         return []
+    _migrate_legacy_sessions(root)
 
     sessions = []
-    for f in sorted(SESSIONS_DIR.glob("*.json"), reverse=True):
+    for f in sorted(root.glob("*.json"), reverse=True):
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
             # grab first user message as preview

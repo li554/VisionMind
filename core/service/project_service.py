@@ -1,8 +1,9 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import os
 import json
 import shutil
 import time
+import uuid
 from datetime import datetime
 from core.common.settings import settings
 from core.common.config import Config
@@ -11,27 +12,21 @@ from core.common.image_utils import imread_unicode, imwrite_unicode
 from core.backend.formats import load_annotations as formats_load_annotations
 from core.common.action_registry import action
 
-# 任务类型：内部统一使用短名 det/seg/obb（存盘字段 task_type 与内存 task_mode 同值）。
-# 展示名用于配置界面等场景的中文显示。
-TASK_TYPE_DISPLAY = {
-    "det": "目标检测",
-    "seg": "目标分割",
-    "obb": "旋转目标检测",
-}
-
-# 每个任务类型对应的默认导出格式
-TASK_TYPE_DEFAULT_EXPORT = {
-    "det": "yolodet",
-    "seg": "yoloseg",
-    "obb": "yoloobb",
-}
+# 任务类型：内部统一使用短名（内置 det/seg/obb，插件可贡献新类型）。
+# 展示名与默认导出格式改由 core/common/task_registry.py 统一管理，
+# 这里保留同名视图以兼容既有 import（如 `from core.service.project_service import TASK_TYPE_DISPLAY`）。
+from core.common.task_registry import (  # noqa: E402
+    TASK_TYPE_DISPLAY,
+    TASK_TYPE_DEFAULT_EXPORT,
+    task_registry,
+)
+# 导出分派：格式↔任务↔目录的对应关系集中在 export_dispatcher，不再散落硬编码表
+from core.service.export_dispatcher import export_dispatcher  # noqa: E402
 
 
 def normalize_task_type(task_type):
-    """统一任务类型为内部短名 det/seg/obb（兼容旧长名 detection/segmentation）。"""
-    t = (task_type or "").strip().lower()
-    return {"detection": "det", "segmentation": "seg"}.get(
-        t, t if t in ("det", "seg", "obb") else "seg")
+    """统一任务类型为注册表内的短名（兼容旧长名 detection/segmentation）。"""
+    return task_registry.normalize(task_type)
 
 
 class ProjectService:
@@ -103,6 +98,9 @@ class ProjectService:
             return projects
             
         for name in os.listdir(self.base_dir):
+            # 隐藏目录（含回收/临时目录）与符号链接/junction 不视为项目
+            if name.startswith('.') or self._is_link_path(os.path.join(self.base_dir, name)):
+                continue
             path = os.path.join(self.base_dir, name)
             if not os.path.isdir(path):
                 continue
@@ -158,7 +156,14 @@ class ProjectService:
         """Reconstruct project_info.json without changing self.current_project"""
         project_path = os.path.join(self.base_dir, name)
         # 统一使用annotations/目录，不再区分det/seg/obb
-        task_type = "det"
+        # 从标注内容的形状反推任务：形状→任务的对应关系由注册表 shapeKinds 声明，
+        # 不再写死 rotation→obb、polygon→seg、兜底 det。注册表按 order 排序，
+        # 同一形状多任务声明时取先声明者（内置即 det→seg→obb 的历史优先级）。
+        shape_to_task = {}
+        for _task in task_registry.all():
+            for _kind in (getattr(_task, "shape_kinds", []) or []):
+                shape_to_task.setdefault(_kind, _task.id)
+        task_type = ""
         ann_dir = os.path.join(project_path, "annotations")
         if os.path.exists(ann_dir):
             # 根据标注内容判断任务类型
@@ -168,16 +173,16 @@ class ProjectService:
                     if f.endswith('.json'):
                         result = load_annotations(os.path.join(ann_dir, f))
                         for ann in result.get("annotations", []):
-                            if ann.get("polygons") and ann.get("shape_type") == "rotation":
-                                task_type = "obb"
+                            shape_kind = ann.get("shape_type") or ""
+                            if ann.get("polygons") and shape_kind in shape_to_task:
+                                task_type = shape_to_task[shape_kind]
                                 break
-                            elif ann.get("polygons") and ann.get("shape_type") == "polygon":
-                                task_type = "seg"
-                                break
-                        if task_type != "det":
+                        if task_type:
                             break
             except Exception:
                 pass
+        if not task_type:
+            task_type = task_registry.default_task_id()
         
         categories = {}
         # Try multiple possible locations for classes.txt
@@ -198,7 +203,8 @@ class ProjectService:
         # 根据 task_type 确定 task_mode 和默认导出格式（统一短名）
         task_type = normalize_task_type(task_type)
         task_mode = task_type
-        default_export_format = TASK_TYPE_DEFAULT_EXPORT.get(task_type, "yoloseg")
+        default_export_format = (TASK_TYPE_DEFAULT_EXPORT.get(task_type)
+                                 or export_dispatcher.default_format(task_type))
 
         info = {
             "task_type": task_type,
@@ -221,9 +227,9 @@ class ProjectService:
         return info
 
     @action("project.create_project_data",
-             description="创建一个新的标注项目。\n- name：项目名称\n- task_type：任务类型，可选 seg(分割)/det(检测)/obb(旋转框)\n- 创建后项目立即可用",
+             description="创建一个新的标注项目。\n- name：项目名称\n- task_type：任务类型 id，可用值由任务注册表提供（如 det/seg/obb）\n- 创建后项目立即可用",
              category="项目", params={"name": "str", "task_type": "str"}, scope="agent")
-    def create_project(self, name, task_type="det", categories=None):
+    def create_project(self, name, task_type=None, categories=None):
         """创建一个新项目"""
         project_path = os.path.join(self.base_dir, name)
         if os.path.exists(project_path):
@@ -236,10 +242,19 @@ class ProjectService:
             os.makedirs(os.path.join(project_path, "versions"), exist_ok=True)
             # support_sets 在添加示例时才创建
 
-            # 统一任务类型为内部短名 det/seg/obb
+            # 任务类型：显式传入优先；未传时用设置页「项目默认值」里的默认任务
+            if not task_type:
+                task_type = settings.get("default_export_task") or ""
+            # 统一任务类型为内部短名 det/seg/obb（未注册的值由注册表回落默认任务）
             task_type = normalize_task_type(task_type)
             task_mode = task_type
-            default_export_format = TASK_TYPE_DEFAULT_EXPORT.get(task_type, "yoloseg")
+            # 导出格式：设置页的默认格式优先，但必须与该任务兼容，否则按任务推导
+            configured_format = str(settings.get("default_export_format") or "").strip().lower()
+            if configured_format and export_dispatcher.is_compatible(configured_format, task_type):
+                default_export_format = export_dispatcher.canonical_format(configured_format)
+            else:
+                default_export_format = (TASK_TYPE_DEFAULT_EXPORT.get(task_type)
+                                         or export_dispatcher.default_format(task_type))
 
             # 创建项目信息文件 - 包含所有预定义参数
             info = {
@@ -272,6 +287,11 @@ class ProjectService:
              category="项目", params={"project_name": "str"}, scope="agent")
     def load_project(self, project_name):
         """加载项目并设为当前活跃项目，同时刷新统计信息"""
+        try:
+            from core.common import breadcrumb
+            breadcrumb.mark("project.load", name=project_name)
+        except Exception:  # noqa: BLE001
+            pass
         name = project_name
         project_path = os.path.join(self.base_dir, name)
         info_path = os.path.join(project_path, "project_info.json")
@@ -380,16 +400,6 @@ class ProjectService:
         if os.path.exists(images_dir):
             count += len([f for f in os.listdir(images_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp'))])
             
-        # Check normalized folders (det and seg)
-        for task in ['det', 'seg']:
-            for split in ['train', 'val', 'test']:
-                img_dir = os.path.join(project_path, task, split, "images")
-                if os.path.exists(img_dir):
-                    # We only count once even if image exists in both det and seg
-                    # But for simplicity, if we have det/ and seg/, we might be double counting
-                    # Let's just count unique basenames across all tasks/splits
-                    pass
-        
         # Better approach: count unique image filenames in the project
         image_files = set()
         for root, dirs, files in os.walk(project_path):
@@ -403,26 +413,79 @@ class ProjectService:
         return len(image_files)
 
     @action("project.delete_project_data",
-             description="删除指定的项目及其所有数据。\n- project_name：要删除的项目名称\n- 谨慎使用，删除不可恢复",
+             description="删除指定的项目及其所有数据（移入回收目录，可人工恢复）。\n- project_name：要删除的项目名称\n- 谨慎使用，可能无法从界面恢复",
              category="项目", params={"project_name": "str"}, scope="agent")
     def delete_project(self, project_name):
-        """删除项目及其所有文件"""
-        name = project_name
-        project_path = os.path.join(self.base_dir, name)
-        if os.path.exists(project_path):
-            try:
-                shutil.rmtree(project_path)
-                # 如果删除的是当前项目，清除全局设置
-                if settings.get("current_project_name") == name:
-                    settings.set("current_project_name", "")
-                    settings.set("output_dir", "")
-                self._publish_projects_changed("deleted", name)
-                return True
-            except:
-                if settings.DEBUG:
-                    raise
+        """把项目移入可恢复回收目录（不直接 rmtree）。
+
+        项目名必须是 PROJECTS_DIR 下一层的单一普通路径段，且真实路径位于
+        根目录下、非符号链接；否则拒绝（返回 False），防止 ``..``、绝对路径、
+        分隔符与符号链接逃逸删除任意目录。
+        """
+        try:
+            project_path = self._safe_project_dir(project_name)
+            if not project_path or not os.path.isdir(project_path):
                 return False
-        return False
+            trash_root = self._project_trash_root()
+            os.makedirs(trash_root, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            dest = os.path.join(
+                trash_root,
+                "%s-%s-%s" % (project_name, stamp, uuid.uuid4().hex[:8]),
+            )
+            shutil.move(project_path, dest)
+            # 如果删除的是当前项目，清除全局设置
+            if settings.get("current_project_name") == project_name:
+                settings.set("current_project_name", "")
+                settings.set("output_dir", "")
+            self._publish_projects_changed("deleted", project_name)
+            return True
+        except Exception:
+            if settings.DEBUG:
+                raise
+            return False
+
+    @staticmethod
+    def _is_link_path(path):
+        """符号链接或 Windows junction（重解析点）都视为链接，不能作为项目目录。"""
+        return os.path.islink(path) or bool(
+            getattr(os.path, "isjunction", lambda _p: False)(path))
+
+    @staticmethod
+    def _is_safe_child_name(name):
+        """目录名必须是单一普通路径段（拒绝 ..、绝对路径、分隔符、盘符）。"""
+        if not isinstance(name, str):
+            return False
+        if not name or name != name.strip() or name in (".", ".."):
+            return False
+        if any(ch in name for ch in ("/", "\\", ":", "\x00")):
+            return False
+        if os.path.isabs(name) or os.path.basename(name) != name:
+            return False
+        return True
+
+    def _safe_project_dir(self, project_name):
+        """校验并返回位于 PROJECTS_DIR 下的真实项目目录；非法时返回 None。"""
+        if not self._is_safe_child_name(project_name):
+            return None
+        base_real = os.path.realpath(self.base_dir)
+        target = os.path.join(base_real, project_name)
+        try:
+            target_real = os.path.realpath(target)
+        except OSError:
+            return None
+        if os.path.normcase(os.path.dirname(target_real)) != os.path.normcase(base_real):
+            return None
+        if os.path.normcase(os.path.basename(target_real)) != os.path.normcase(project_name):
+            return None
+        if self._is_link_path(target):
+            return None
+        return target_real
+
+    def _project_trash_root(self):
+        """项目回收目录（放在 PROJECTS_DIR 同级，不进入项目列表）。"""
+        base_real = os.path.realpath(self.base_dir)
+        return os.path.join(os.path.dirname(base_real), ".visionmind_trash", "projects")
 
     @action("project.rename_project",
              description="重命名项目的显示名称（不移动磁盘目录）。\n- project_name：项目目录名（项目唯一标识）\n- new_name：新的显示名\n- 仅更新 project_info.json 的 display_name 字段，项目目录、图片、标注、版本与历史记录均保持不变\n- 校验：空名、首尾空格、超长、非法字符、与现有项目重名（大小写不敏感）\n- 返回 {status, message, project_name, display_name, changed}",
@@ -595,7 +658,7 @@ class ProjectService:
             base_name = os.path.splitext(os.path.basename(image_path))[0]
             fmt_config = settings.get("annotation_formats", {})
 
-            formats_to_try = ["labelme", "coco", "yolo", "voc", "mask"] if fmt == "all" else [fmt]
+            formats_to_try = export_dispatcher.formats_to_try() if fmt == "all" else [fmt]
 
             for try_fmt in formats_to_try:
                 config = fmt_config.get(try_fmt)
@@ -615,7 +678,7 @@ class ProjectService:
                     if not os.path.exists(file_path):
                         continue
 
-                load_kwargs = {"image_path": image_path} if try_fmt in ["coco", "yolo", "yoloseg", "yoloobb"] else {}
+                load_kwargs = export_dispatcher.load_kwargs(try_fmt, image_path=image_path)
                 result = formats_load_annotations(file_path, **load_kwargs)
                 if result and result.get("annotations"):
                     return {
@@ -699,16 +762,12 @@ class ProjectService:
         # 获取项目任务类型和类别
         # 优先使用用户显式选择的导出任务类型
         export_format = config.get('export_format', '')
-        export_task_type = config.get('export_task_type', '')  # det/seg/obb
-        if export_task_type in ('det', 'seg', 'obb'):
-            task_type = export_task_type
+        export_task_type = config.get('export_task_type', '')  # det/seg/obb 或插件贡献的任务
+        if export_task_type and export_dispatcher.task_exists(export_task_type):
+            task_type = export_dispatcher.normalize(export_task_type)
         else:
-            # 兼容：如果未指定export_task_type，从导出格式推断
-            fmt_to_task = {
-                'yolo': 'det', 'yoloseg': 'seg', 'yoloobb': 'obb',
-                'coco': 'seg', 'voc': 'det', 'labelme': None
-            }
-            task_type = fmt_to_task.get(export_format)
+            # 兼容：如果未指定export_task_type，从导出格式推断（未知格式→None，稍后回落项目信息）
+            task_type = export_dispatcher.task_for_format(export_format)
 
         info_path = os.path.join(project_path, "project_info.json")
         class_names = []
@@ -718,13 +777,13 @@ class ProjectService:
                     info = json.load(f)
                     # 如果导出格式未指定task_type（如labelme/coco），从项目信息读取
                     if task_type is None:
-                        raw_task_type = info.get('task_type', 'detection')
-                        if raw_task_type in ['segmentation', 'seg']:
-                            task_type = 'seg'
-                        elif raw_task_type == 'obb':
-                            task_type = 'obb'
-                        else:
-                            task_type = 'det'
+                        # 任务 id 走注册表规范化：旧项目文件里可能存着
+                        # detection/segmentation 长名，这里不再维护第二份映射表。
+                        from core.common.task_registry import canonical_task_id
+                        raw_task_type = info.get('task_type')
+                        # 旧项目可能没写 task_type：回落注册表默认任务，不再假定 det
+                        task_type = (canonical_task_id(raw_task_type)
+                                     or task_registry.default_task_id())
 
                     categories = info.get('categories', {})
                     if isinstance(categories, list):
@@ -742,7 +801,17 @@ class ProjectService:
                     raise
                 print(f"[Export] Error reading project_info: {e}")
                 if task_type is None:
-                    task_type = 'det'
+                    task_type = task_registry.default_task_id()
+
+        # 导出形态由任务注册表声明的形状推导，不再按 det/seg/obb 三个字面量分支：
+        # 插件新增任务时只需声明 shapeKinds，导出/划分无需再改这里。
+        # 任务仍未知（缺 project_info 且格式无对应任务）时回落注册表默认任务。
+        task_type = task_type or task_registry.default_task_id()
+        _export_task_def = task_registry.get(task_type)
+        _export_kinds = set(getattr(_export_task_def, "shape_kinds", []) or [])
+        _export_seg = bool({"polygon", "mask"} & _export_kinds)
+        _export_obb = "rotation" in _export_kinds
+        _export_det = "rectangle" in _export_kinds and not (_export_seg or _export_obb)
 
         if not class_names: class_names = ["target"]
         
@@ -886,6 +955,15 @@ class ProjectService:
         total_images = sum(len(imgs) for imgs in splits.values())
         processed_count = 0
         
+        # 落盘约定全部来自格式插件：粒度（每图/每划分）、目录、扩展名、文件名
+        export_scope = export_dispatcher.scope_of(export_format)
+        export_ext = export_dispatcher.extension_of(export_format)
+        shape_kind = "obb" if _export_obb else ("seg" if _export_seg else "det")
+        save_categories = [{"id": i, "name": n} for i, n in enumerate(class_names)]
+        dataset_splits = {}   # split -> {图片名: [instances]}
+        dataset_info = {}     # split -> {图片名: image_info}
+        from core.backend.formats import save_annotations
+
         for split_name, split_images in splits.items():
             if not split_images: continue
             
@@ -894,14 +972,8 @@ class ProjectService:
             v_img_dir = os.path.join(v_split_root, "images")
             os.makedirs(v_img_dir, exist_ok=True)
             
-            # 根据导出格式创建对应的标注目录
-            format_to_ann_dir = {
-                "yolo": "labels", "yoloseg": "labels", "yoloobb": "labels",
-                "coco": "coco_annotations",
-                "voc": "voc_annotations",
-                "labelme": "annotations",
-            }
-            ann_dir_name = format_to_ann_dir.get(export_format, "labels")
+            # 根据导出格式创建对应的标注目录（目录约定由 export_dispatcher 统一提供）
+            ann_dir_name = export_dispatcher.subdir(export_format)
             v_label_dir = os.path.join(v_split_root, ann_dir_name)
             os.makedirs(v_label_dir, exist_ok=True)
             
@@ -971,7 +1043,7 @@ class ProjectService:
                         has_bbox = 'bbox' in ann and ann['bbox']
 
                         # 根据导出任务类型转换标注
-                        if task_type == 'det':
+                        if _export_det:
                             # 导出检测：所有标注转为水平矩形 (bbox)
                             if has_polygons:
                                 # polygon/rotation → 最小外接矩形
@@ -992,7 +1064,7 @@ class ProjectService:
                                     rel_w, rel_h = nx2 - nx1, ny2 - ny1
                                     det_annotations.append([cid, (rel_x + rel_w/2)/rw, (rel_y + rel_h/2)/rh, rel_w/rw, rel_h/rh])
 
-                        elif task_type == 'seg':
+                        elif _export_seg:
                             # 导出分割：所有标注转为多边形 (polygon)
                             if has_polygons:
                                 # polygon/rotation → 直接用多边形点
@@ -1021,7 +1093,7 @@ class ProjectService:
                                     row = [cid, rel_x/rw, rel_y/rh, (rel_x+rel_w)/rw, rel_y/rh, (rel_x+rel_w)/rw, (rel_y+rel_h)/rh, rel_x/rw, (rel_y+rel_h)/rh]
                                     seg_annotations.append(row)
 
-                        elif task_type == 'obb':
+                        elif _export_obb:
                             # 导出旋转：所有标注转为旋转矩形 (rotation, 4点)
                             if has_polygons:
                                 poly_pts = ann['polygons'][0]
@@ -1232,203 +1304,42 @@ class ProjectService:
                 # --- 保存结果 ---
                 imwrite_unicode(os.path.join(v_img_dir, img_name), img)
                 
-                if export_format == "labelme":
-                    # labelme格式：根据task_type转换shape_type后保存
-                    v_ann_dir = os.path.join(v_split_root, "annotations")
-                    os.makedirs(v_ann_dir, exist_ok=True)
-                    if os.path.exists(ann_file):
-                        if task_type and task_type in ('det', 'seg', 'obb'):
-                            with open(ann_file, 'r', encoding='utf-8') as f:
-                                labelme_data = json.load(f)
-                            for shape in labelme_data.get('shapes', []):
-                                orig_type = shape.get('shape_type', '')
-                                points = shape.get('points', [])
-                                if task_type == 'det' and orig_type != 'rectangle':
-                                    # 转为rectangle：从多边形计算最小外接矩形
-                                    if points:
-                                        xs = [p[0] for p in points]
-                                        ys = [p[1] for p in points]
-                                        x1, y1 = min(xs), min(ys)
-                                        x2, y2 = max(xs), max(ys)
-                                        shape['points'] = [[x1, y1], [x2, y2]]
-                                    shape['shape_type'] = 'rectangle'
-                                elif task_type == 'seg' and orig_type != 'polygon':
-                                    # 转为polygon：从矩形生成4角点
-                                    if orig_type == 'rectangle' and len(points) == 2:
-                                        x1, y1 = points[0]
-                                        x2, y2 = points[1]
-                                        shape['points'] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
-                                    shape['shape_type'] = 'polygon'
-                                elif task_type == 'obb' and orig_type != 'rotation':
-                                    # 转为rotation：从多边形计算最小外接旋转矩形
-                                    if points and len(points) >= 2:
-                                        poly_np = np.array(points, dtype=np.float32)
-                                        if orig_type == 'rectangle' and len(points) == 2:
-                                            x1, y1 = points[0]
-                                            x2, y2 = points[1]
-                                            poly_np = np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]], dtype=np.float32)
-                                        rect = cv2.minAreaRect(poly_np)
-                                        box = cv2.boxPoints(rect)
-                                        shape['points'] = [[float(p[0]), float(p[1])] for p in box]
-                                    shape['shape_type'] = 'rotation'
-                            with open(os.path.join(v_ann_dir, f"{base_name}.json"), 'w', encoding='utf-8') as f:
-                                json.dump(labelme_data, f, ensure_ascii=False, indent=2)
-                        else:
-                            shutil.copy2(ann_file, os.path.join(v_ann_dir, f"{base_name}.json"))
-                elif export_format == "coco":
-                    # COCO格式：在split结束后生成单个JSON文件，此处先缓存标注数据
-                    if not hasattr(self, '_coco_annotations_cache'):
-                        self._coco_annotations_cache = {}
-                    if split_name not in self._coco_annotations_cache:
-                        self._coco_annotations_cache[split_name] = []
-                    if task_type == 'seg':
-                        target_annotations = seg_annotations
-                    elif task_type == 'obb':
-                        target_annotations = obb_annotations
-                    else:
-                        target_annotations = det_annotations
-                    if target_annotations:
-                        img_path = os.path.join(v_img_dir, img_name)
-                        img_shape = img.shape if img is not None else None
-                        img_w = img_shape[1] if img_shape is not None else 640
-                        img_h = img_shape[0] if img_shape is not None else 480
-                        self._coco_annotations_cache[split_name].append({
-                            'file_name': img_name,
-                            'width': img_w,
-                            'height': img_h,
-                            'annotations': target_annotations,
-                            'task_type': task_type
-                        })
-                elif export_format == "voc":
-                    # VOC格式：生成XML文件（仅支持检测任务）
-                    if task_type == 'det':
-                        target_annotations = det_annotations
-                    else:
-                        # VOC不支持分割/旋转，退化为检测
-                        target_annotations = det_annotations
-
-                    if target_annotations:
-                        import xml.etree.ElementTree as ET
-                        annotation = ET.Element('annotation')
-                        ET.SubElement(annotation, 'folder').text = 'images'
-                        ET.SubElement(annotation, 'filename').text = img_name
-                        size = ET.SubElement(annotation, 'size')
-                        ET.SubElement(size, 'width').text = str(img.shape[1] if img is not None else 640)
-                        ET.SubElement(size, 'height').text = str(img.shape[0] if img is not None else 480)
-                        ET.SubElement(size, 'depth').text = '3'
-                        for raw_ann in target_annotations:
-                            cls_id = int(raw_ann[0])
-                            label_name = class_names[cls_id] if cls_id < len(class_names) else f"class_{cls_id}"
-                            cx, cy, w, h = raw_ann[1], raw_ann[2], raw_ann[3], raw_ann[4]
-                            img_w = img.shape[1] if img is not None else 640
-                            img_h = img.shape[0] if img is not None else 480
-                            x1 = int((cx - w / 2) * img_w)
-                            y1 = int((cy - h / 2) * img_h)
-                            x2 = int((cx + w / 2) * img_w)
-                            y2 = int((cy + h / 2) * img_h)
-                            obj = ET.SubElement(annotation, 'object')
-                            ET.SubElement(obj, 'name').text = label_name
-                            ET.SubElement(obj, 'pose').text = 'Unspecified'
-                            ET.SubElement(obj, 'truncated').text = '0'
-                            ET.SubElement(obj, 'difficult').text = '0'
-                            bndbox = ET.SubElement(obj, 'bndbox')
-                            ET.SubElement(bndbox, 'xmin').text = str(x1)
-                            ET.SubElement(bndbox, 'ymin').text = str(y1)
-                            ET.SubElement(bndbox, 'xmax').text = str(x2)
-                            ET.SubElement(bndbox, 'ymax').text = str(y2)
-                        tree = ET.ElementTree(annotation)
-                        tree.write(os.path.join(v_label_dir, f"{base_name}.xml"), encoding='utf-8', xml_declaration=True)
+                img_h, img_w = img.shape[0], img.shape[1]
+                export_rows = (obb_annotations if _export_obb
+                               else (seg_annotations if _export_seg else det_annotations))
+                instances = export_dispatcher.rows_to_instances(
+                    export_rows, img_w, img_h, class_names, shape_kind)
+                image_info = {"filename": img_name, "width": img_w, "height": img_h}
+                if export_scope == "dataset":
+                    # 数据集级格式（COCO）：按划分收集，整个循环结束后由格式自身一次写出
+                    dataset_splits.setdefault(split_name, {})[img_name] = instances
+                    dataset_info.setdefault(split_name, {})[img_name] = image_info
                 else:
-                    # YOLO等格式：根据task_type保存对应标注
-                    if task_type == 'seg':
-                        target_annotations = seg_annotations
-                    elif task_type == 'obb':
-                        target_annotations = obb_annotations
-                    else:
-                        target_annotations = det_annotations
-                    
-                    if target_annotations:
-                        with open(os.path.join(v_label_dir, f"{base_name}.txt"), 'w', encoding='utf-8') as f:
-                            for ann in target_annotations:
-                                f.write(f"{int(ann[0])} {' '.join([f'{x:.6f}' for x in ann[1:]])}\n")
+                    save_annotations(
+                        {"annotations": instances,
+                         "image_info": image_info,
+                         "categories": save_categories},
+                        os.path.join(v_label_dir, base_name + export_ext),
+                        format_type=export_format, mode=shape_kind)
 
-        # 3.5 生成COCO格式JSON文件
-        if export_format == "coco" and hasattr(self, '_coco_annotations_cache'):
-            coco_data_base = {
-                'info': {'description': 'COCO Dataset', 'version': '1.0', 'year': 2024},
-                'images': [], 'annotations': [], 'categories': []
-            }
-            label_to_cat_id = {}
-            next_cat_id = 1
-            next_img_id = 1
-            next_ann_id = 1
-
-            for split_name in ["train", "val", "test"]:
-                coco_split_data = json.loads(json.dumps(coco_data_base))
-                coco_split_data['images'] = []
-                coco_split_data['annotations'] = []
-                label_to_cat_id_local = {}
-                next_cat_id_local = 1
-                next_img_id_local = 1
-                next_ann_id_local = 1
-
-                cached_items = self._coco_annotations_cache.get(split_name, [])
-                for item in cached_items:
-                    img_id = next_img_id_local
-                    coco_split_data['images'].append({
-                        'id': img_id,
-                        'file_name': item['file_name'],
-                        'width': item['width'],
-                        'height': item['height']
-                    })
-                    for raw_ann in item['annotations']:
-                        cls_id = int(raw_ann[0])
-                        label_name = class_names[cls_id] if cls_id < len(class_names) else f"class_{cls_id}"
-                        if label_name not in label_to_cat_id_local:
-                            label_to_cat_id_local[label_name] = next_cat_id_local
-                            coco_split_data['categories'].append({
-                                'id': next_cat_id_local, 'name': label_name
-                            })
-                            next_cat_id_local += 1
-                        cat_id = label_to_cat_id_local[label_name]
-                        ann_id = next_ann_id_local
-                        next_ann_id_local += 1
-
-                        coco_ann = {'id': ann_id, 'image_id': img_id, 'category_id': cat_id, 'iscrowd': 0}
-                        task_t = item.get('task_type', 'det')
-                        if task_t == 'det':
-                            cx, cy, w, h = raw_ann[1], raw_ann[2], raw_ann[3], raw_ann[4]
-                            x, y = (cx - w / 2) * item['width'], (cy - h / 2) * item['height']
-                            bw, bh = w * item['width'], h * item['height']
-                            coco_ann['bbox'] = [x, y, bw, bh]
-                            coco_ann['area'] = bw * bh
-                        elif task_t in ('seg', 'obb'):
-                            pts = raw_ann[1:]
-                            seg = []
-                            for i in range(0, len(pts), 2):
-                                seg.extend([pts[i] * item['width'], pts[i + 1] * item['height']])
-                            coco_ann['segmentation'] = [seg]
-                            all_x = [pts[i] * item['width'] for i in range(0, len(pts), 2)]
-                            all_y = [pts[i + 1] * item['height'] for i in range(1, len(pts), 2)]
-                            x_min, y_min = min(all_x), min(all_y)
-                            w_box, h_box = max(all_x) - x_min, max(all_y) - y_min
-                            coco_ann['bbox'] = [x_min, y_min, w_box, h_box]
-                            coco_ann['area'] = w_box * h_box
-
-                        coco_split_data['annotations'].append(coco_ann)
-
-                # 保存COCO JSON到对应的split目录
-                # 注意：主循环会跳过空划分（如小数据集随机划分后 train/val 可能为 0 张），
-                # 因此这里必须确保 coco_annotations 目录存在，否则空划分会触发 FileNotFoundError
-                v_split_root = os.path.join(version_path, split_name)
-                coco_ann_dir = os.path.join(v_split_root, "coco_annotations")
-                os.makedirs(coco_ann_dir, exist_ok=True)
-                coco_path = os.path.join(coco_ann_dir, "_annotations.coco.json")
-                with open(coco_path, 'w', encoding='utf-8') as f:
-                    json.dump(coco_split_data, f, indent=2, ensure_ascii=False)
-
-            # 清理缓存
-            del self._coco_annotations_cache
+        # 3.5 数据集级格式（COCO 等）：每个划分一个标注文件，由格式自身写出
+        if export_scope == "dataset":
+            handler = export_dispatcher.handler_of(export_format)
+            saver = getattr(handler, "save_dataset", None)
+            if saver is None:
+                raise RuntimeError("格式 %s 声明 SCOPE=dataset 但未实现 save_dataset"
+                                   % export_format)
+            # COCO 惯例 category_id 从 1 开始；image 级格式仍用 0-based（YOLO 依赖）
+            dataset_categories = [{"id": i + 1, "name": n}
+                                  for i, n in enumerate(class_names)]
+            for split_name in ("train", "val", "test"):
+                split_root = os.path.join(version_path, split_name)
+                target_path = export_dispatcher.dataset_path(export_format, split_root)
+                # 空划分也要建目录：小数据集随机划分后 train/val 可能为 0 张，
+                # 缺目录会让下游按划分读取时直接 FileNotFoundError
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                saver(dataset_splits.get(split_name, {}), target_path,
+                      dataset_categories, dataset_info.get(split_name, {}))
 
         # 4. 保存 classes.txt 和 dataset.yaml
         for split_name in ["train", "val", "test"]:

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 
@@ -15,12 +15,16 @@ class QualityPlugin(IPlugin):
     @staticmethod
     def dependencies(): return ["dashboard"]
 
+    @staticmethod
+    def _create_interface(project_service):
+        """界面实现：图像质检只有 QML 一版（旧 QWidget 页已移除）。"""
+        from .interfaces.quality_qml_page import QualityQmlPage
+        return QualityQmlPage(project_service)
+
     def on_load(self, ctx: PluginContext):
         from core.event_bus import StateType
-        from .interfaces.quality_interface import QualityInterface
-        from .interfaces.settings_card import QualitySettingsCard
 
-        self.interface = QualityInterface(ctx.project_service)
+        self.interface = self._create_interface(ctx.project_service)
         # service 发布 quality.scan_completed 需要事件总线
         self.interface.quality_service.set_event_bus(ctx.event_bus)
 
@@ -75,8 +79,8 @@ class QualityPlugin(IPlugin):
         # 3. 注册界面：自动注册 scope="ui" 的 action，并挂到导航栏
         ctx.register_interface(self.interface, "SEARCH", "图像质检", order=4)
 
-        # 4. 配置卡片（同时存在 config.json schema 驱动的系统配置页）
-        ctx.register_config_card("图像质检设置", QualitySettingsCard, order=30)
+        # 4. 插件设置由 config.json 的 schema 自动生成配置页（设置 → 插件管理 → 图像质检 配置）。
+        #    阈值这类表单不需要自定义界面，因此不再有单独的配置卡片。
 
         # 5. 统一状态事件订阅（事件驱动刷新）
         self._handlers = {

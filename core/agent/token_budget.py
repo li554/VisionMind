@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 Token 预算管理 — 估算上下文 token 占用并按阈值分级告警
 
@@ -127,7 +127,7 @@ class TokenBudgetManager:
         self._system_prompt_tokens = 0
         self._tools_tokens = 0
         self._messages_tokens = 0
-        self._base_prompt_tokens = 0   # Prompt.md 基础提示词
+        self._base_prompt_tokens = 0   # PLUGIN.md 基础提示词
         self._sections_tokens = 0      # 已注入知识段
 
     def update(self, system_prompt: str, tools: list, messages: list) -> None:

@@ -1,0 +1,11 @@
+# 远端推理服务端（core/server）可选依赖
+# 安装：pip install -r core/server/requirements-server.txt
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.0
+numpy>=1.24
+opencv-python>=4.8
+# 需要真实推理后端时按模型插件说明另行安装官方可选依赖：
+#   官方 SAM / SAM2 / SAM3 源码包（见 weights/README.md）
+#   torch / onnxruntime（按所选模型）
+#   wevisone-vl             # pip install -e <WeVisOne 仓库>

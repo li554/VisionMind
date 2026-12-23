@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import os
 import json
 from typing import List, Dict, Any, Optional, Tuple
@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from core.common.image_utils import imread_unicode
-from .core import example_predict
+from .core import default_model_for, example_predict
 from .utils import (
     grid_concatenate_mode, copy_paste_mode, imwrite_unicode
 )
@@ -21,23 +21,42 @@ def debug_dump_enabled() -> bool:
     return os.environ.get(DEBUG_DUMP_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _debug_print_enabled() -> bool:
+    """面向开发者的 DEBUG 控制台打印默认关闭（VISIONMIND_DEBUG=1 打开）。"""
+    return os.environ.get("VISIONMIND_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _supports_reuse(model_type: str) -> bool:
+    """模型是否支持 reuse 模式：注册表声明 supportsReuse=false 的改走 grid。"""
+    if not model_type:
+        return True
+    try:
+        from core.backend.models import get_registry
+        info = get_registry().get(str(model_type)) or {}
+    except Exception:  # noqa: BLE001
+        return True
+    return info.get("supportsReuse") is not False
+
+
 def unified_inference(support_images=None, support_infos=None, query_images=None,
                       texts=None, bboxes=None, points=None, labels=None,
-                      conf=0.5, model_type="sam3", rules=None, mode="reuse",
+                      conf=0.5, model_type=None, rules=None, mode="reuse",
                       verbose=True, refine=True, smooth=False,
                       smooth_epsilon=0.001, img_size=640, geom_label=None,
                       predictor=None, **kwargs):
     """统一推理编排：文本 / 示例 / 普通模型三类输入走同一入口。
 
-    - 示例模式: 传 support_images + support_infos（支持集），内部按 mode 分派 fs_/reuse/grid/copy_paste
+    - 示例模式: 传 support_images + support_infos（支持集），内部按 mode 分派 reuse/grid/copy_paste
     - 文本模式: 不传支持集，仅传 texts
     - 普通模型模式: 不传支持集，仅传 model_type（普通模型名，权重由 ModelFactory 解析）
     - predictor: 可选，传入 BaseSegmentor 实例（如 ExamplePredictor）时用该实例推理，
       便于服务端按模型隔离（默认 None 时沿用桌面端全局单例）
     返回列表的列表: all_results[i] 为第 i 张查询图像的推理结果列表。
     """
+    model_type = model_type or default_model_for("example")
     predict_fn = predictor.predict if predictor is not None else example_predict
-    print(f"DEBUG: unified_inference called. model_type={model_type}, mode={mode}")
+    if _debug_print_enabled():
+        print(f"DEBUG: unified_inference called. model_type={model_type}, mode={mode}")
     query_images = query_images or []
 
     # 无支持集直通分支：文本 / 普通模型模式，逐图转发 example_predict
@@ -61,99 +80,62 @@ def unified_inference(support_images=None, support_infos=None, query_images=None
     if verbose:
         print(f"开始自动标注, 模式: {mode}")
 
-    # For sam3, force grid mode if reuse is requested as sam3 doesn't support reuse yet
-    if model_type == "sam3" and mode == "reuse":
+    # 模型是否支持 reuse 由注册表声明（supportsReuse），不再按型号名写死
+    if mode == "reuse" and not _supports_reuse(model_type):
         if verbose:
-            print("[auto_annotate] SAM3 目前不支持 reuse 模式，将自动切换为 grid 模式处理")
+            print("[auto_annotate] 模型 %s 不支持 reuse 模式，将自动切换为 grid 模式处理" % model_type)
         mode = "grid"
-        
-    # Pre-process for FS models (Move out of reuse mode block)
-    support_masks = []
-    if model_type.startswith("fs_"):
-        # Ensure we have polygons list of correct length
-
-        for img, polygons_list in zip(support_images, support_infos["polygons"]):
-            if not polygons_list: continue
-        
-            for poly in polygons_list:
-                # Create mask
-                mask = np.zeros(img.shape[:2], dtype=np.uint8)
-
-                # Draw polygons
-                for p in poly:
-                    # Ensure points are integer and correct shape
-                    pts = np.array(p, dtype=np.int32).reshape((-1, 1, 2))
-                    cv2.fillPoly(mask, [pts], 1)
-                
-                support_masks.append(mask)
-        
-        if verbose:
-             print(f"[auto_annotate] FS模式: 准备了 {len(support_masks)} 个支持样本")
 
     all_results = []
     for i, query_image in enumerate(query_images):
         if verbose:
-            print(f"处理查询图像 {i+1}/{len(query_images)}")
-        
-        if query_image is None: 
-            print(f"[auto_annotate] 错误: 图像 为空")
+            print(f"[auto_annotate] 处理查询图像 {i + 1}/{len(query_images)}")
+        if query_image is None:
+            print(f"[auto_annotate] 错误: 图像 {i} 为空")
             continue
-        
+
         img_h, img_w = query_image.shape[:2]
         if verbose:
             print(f"[auto_annotate] 查询图像尺寸: {img_w}x{img_h}, 模式: {mode}, 模型: {model_type}")
 
-        # 3. 准备推理结果
-        results = []
+        if mode == "grid":
+            concat_img, adjusted_bboxes, img_regions = grid_concatenate_mode(
+                query_image, support_images, support_infos["boxes"]
+            )
+        else:  # copy_paste：reuse 在模型层无独立复用接口时与 copy_paste 等价
+            concat_img, adjusted_bboxes, img_regions = copy_paste_mode(
+                query_image, support_images, support_infos["boxes"]
+            )
+
+        # 拼接调试图仅用于排查坐标问题，默认不生成；需要时设置 VISIONMIND_DEBUG_DUMP=1
+        if verbose and debug_dump_enabled():
+            debug_dir = os.path.join(os.getcwd(), "debug_output")
+            os.makedirs(debug_dir, exist_ok=True)
+            debug_path = os.path.join(debug_dir, f"debug_concat_{mode}_{i}.jpg")
+            # 在拼接图上画出提示框，确认坐标是否正确
+            debug_vis = concat_img.copy()
+            for bbox in adjusted_bboxes:
+                x, y, w, h = bbox
+                cv2.rectangle(debug_vis, (int(x), int(y)), (int(x+w), int(y+h)), (0, 255, 0), 2)
+            imwrite_unicode(debug_path, debug_vis)
+            print(f"[auto_annotate] 已保存拼接调试图: {debug_path}")
+
         if verbose:
-            print(f"[DEBUG] auto_annotate: Checking model_type={model_type}")
-        if model_type.startswith("fs_"):
-             if verbose:
-                 print(f"[DEBUG] auto_annotate: Calling example_predict for FS mode")
-                 import sys
-                 sys.stderr.write(f"[DEBUG] example_predict is {example_predict}\n")
-             results = predict_fn(query_image, model_type=model_type, refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
-                                              support_images=support_images,
-                                              support_masks=support_masks,    
-                                              conf=(rules or {}).get("conf_threshold", 0.5),
-                                              img_size=img_size)
-             if verbose:
-                 print(f"[DEBUG] auto_annotate: example_predict returned {results}")
-        else:
-            if mode == "grid":
-                concat_img, adjusted_bboxes, img_regions = grid_concatenate_mode(
-                    query_image, support_images, support_infos["boxes"]
-                )
-            else: # copy_paste
-                concat_img, adjusted_bboxes, img_regions = copy_paste_mode(
-                    query_image, support_images, support_infos["boxes"]
-                )
+            print(f"[auto_annotate] 正在进行拼接模式({mode})推理，拼接图尺寸: {concat_img.shape[1]}x{concat_img.shape[0]}, 提示框数: {len(adjusted_bboxes)}")
 
-            # 拼接调试图仅用于排查坐标问题，默认不生成；需要时设置 VISIONMIND_DEBUG_DUMP=1
-            if verbose and debug_dump_enabled():
-                debug_dir = os.path.join(os.getcwd(), "debug_output")
-                os.makedirs(debug_dir, exist_ok=True)
-                debug_path = os.path.join(debug_dir, f"debug_concat_{mode}_{i}.jpg")
-                # 在拼接图上画出提示框，确认坐标是否正确
-                debug_vis = concat_img.copy()
-                for bbox in adjusted_bboxes:
-                    x, y, w, h = bbox
-                    cv2.rectangle(debug_vis, (int(x), int(y)), (int(x+w), int(y+h)), (0, 255, 0), 2)
-                imwrite_unicode(debug_path, debug_vis)
-                print(f"[auto_annotate] 已保存拼接调试图: {debug_path}")
-
-            texts = rules.get('text', None) if rules else None
-            if verbose:
-                print(f"[auto_annotate] 正在进行拼接模式({mode})推理，拼接图尺寸: {concat_img.shape[1]}x{concat_img.shape[0]}, 提示框数: {len(adjusted_bboxes)}")
-
-            results = predict_fn(concat_img, bboxes=adjusted_bboxes, texts=texts, model_type=model_type, 
-                                             refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon, img_size=img_size, 
-                                             region=[0, 0, query_image.shape[1], query_image.shape[0]])
+        # 示例模式只使用示例图与示例框作为视觉证据；类别名和规则文本不能
+        # 偷换成 SAM3 的开放词表 prompt（那是 text 模式，不是示例推理）。
+        results = predict_fn(
+            concat_img, bboxes=adjusted_bboxes, texts=None, model_type=model_type,
+            refine=refine, smooth=smooth, smooth_epsilon=smooth_epsilon,
+            img_size=img_size, region=[0, 0, query_image.shape[1], query_image.shape[0]],
+        )
         all_results.append(results)
 
         if verbose:
             if results and len(results) > 0:
-                num_polygons = len(results[0].polygons) if hasattr(results[0], 'polygons') and results[0].polygons is not None else 0
+                polygons = results[0].payload.get("polygons")
+                num_polygons = len(polygons) if polygons is not None else 0
                 print(f"[auto_annotate] 模型原始推理完成，检测到目标数：{num_polygons}")
             else:
                 print(f"[auto_annotate] 模型原始推理完成，未返回任何结果")

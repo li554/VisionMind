@@ -1,15 +1,21 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 全局异常处理模块 - 捕获所有未处理的异常，包括 Qt 信号槽中的异常
 """
 import sys
 import os
+import time
 import traceback
 import logging
 import threading
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QTimer
-from PySide6.QtWidgets import QMessageBox, QApplication
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QMessageBox, QApplication, QToolTip
+
+from core.common.widgets.themed import install_theme_style
+from core.common import diagnostics
 
 # 配置日志
 log_file = None
@@ -45,15 +51,34 @@ def _install_faulthandler(log_path):
         print(f"[ExceptionHandler] faulthandler 安装失败: {e}")
 
 def setup_exception_logging(log_path=None):
-    """设置异常日志记录"""
+    """设置异常日志记录（日志分流版）。
+
+    背景：旧实现把 root logger 的 DEBUG 级 FileHandler 直接指向
+    ``crash_log_*.txt``，于是 httpx 每条请求体（含完整 prompt 与接口参数）
+    都写进「崩溃日志」——实测 109 份 4.3MB 里只有 2 份含真崩溃栈，最大一份
+    1.62MB 全是 ``Request options: {...}``。
+
+    现在分两路：
+    - 普通运行日志 -> ``<logs>/app.log``（8MB x 5 轮转，INFO）
+    - 崩溃栈 -> ``<logs>/crash/crash_*.txt``（只由 faulthandler 写，
+      正常退出不产生任何内容）
+    """
     global log_file
+    from .app_paths import logs_dir
+    base_dir = logs_dir()
+    crash_dir = os.path.join(base_dir, "crash")
+    os.makedirs(crash_dir, exist_ok=True)
     if log_path is None:
-        from .app_paths import logs_dir
-        log_dir = logs_dir()
-        log_path = f"{log_dir}/crash_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        crash_path = os.path.join(
+            crash_dir, f"crash_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+        app_log_path = os.path.join(base_dir, "app.log")
+    else:
+        # 显式传入路径时（测试/脚本）：崩溃栈写到该路径，普通日志放同目录
+        crash_path = log_path
+        app_log_path = os.path.join(os.path.dirname(log_path) or ".", "app.log")
     
     # 确保日志目录存在
-    os.makedirs(os.path.dirname(log_path) if os.path.dirname(log_path) else '.', exist_ok=True)
+    os.makedirs(os.path.dirname(crash_path) or '.', exist_ok=True)
     
     # 使用更详细的格式
     formatter = logging.Formatter(
@@ -62,25 +87,35 @@ def setup_exception_logging(log_path=None):
     )
     
     # 文件处理器 - 使用延迟写入
-    file_handler = logging.FileHandler(log_path, encoding='utf-8', delay=True)
+    file_handler = RotatingFileHandler(
+        app_log_path, maxBytes=8 * 1024 * 1024, backupCount=5,
+        encoding='utf-8', delay=True)
+    # 诊断日志统一脱敏：密钥/令牌/Bearer/URL 凭据与路径中的用户名不落盘。
+    file_handler.addFilter(diagnostics.RedactFilter())
     file_handler.setFormatter(formatter)
-    file_handler.setLevel(logging.DEBUG)
+    file_handler.setLevel(logging.INFO)
     
     # 控制台处理器
     console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.addFilter(diagnostics.RedactFilter())
     console_handler.setFormatter(formatter)
     console_handler.setLevel(logging.INFO)
     
     # 根日志记录器
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)
+    root_logger.setLevel(logging.INFO)
     root_logger.handlers.clear()
     root_logger.addHandler(file_handler)
     root_logger.addHandler(console_handler)
+
+    # 第三方库降噪：它们的 DEBUG 级日志正是「崩溃日志被淹没」的主因
+    # （httpx 每条请求体都带完整 prompt，实测把 109 份 crash_log 里 107 份填满）
+    for _noisy in ("httpx", "httpcore", "urllib3", "openai", "requests", "PIL"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
     
-    log_file = log_path
-    _install_faulthandler(log_path)
-    return log_path
+    log_file = crash_dir
+    _install_faulthandler(crash_path)
+    return app_log_path
 
 def log_exception(exc_type, exc_value, exc_traceback, context=""):
     """记录异常到日志文件
@@ -116,47 +151,203 @@ def log_exception(exc_type, exc_value, exc_traceback, context=""):
     
     return error_msg
 
-def show_error_dialog(exc_type, exc_value, exc_traceback):
-    """显示错误对话框"""
+# 弹窗节流状态：同一异常反复触发时不能无限弹框。
+# 现场症状是「关掉提示马上又弹一个，永远关不完」—— 起因是每次异常都无条件
+# singleShot 一个模态框，而异常往往来自绘制/信号这类每帧都会重跑的地方。
+_dialog_state = {
+    "showing": False,      # 当前是否已有弹窗在显示
+    "pending": 0,          # 显示期间又发生的错误条数
+    "shown_total": 0,      # 本次运行已弹次数
+    "recent": {},          # 签名 -> 上次弹窗时间戳
+    "cooldown": 60.0,      # 同一签名多少秒内不再弹
+    "max_total": 20,       # 单次运行最多弹多少次，超出只记日志
+}
+
+_ERROR_BOX_TEMPLATE = """
+    QMessageBox {
+        background-color: $card;
+    }
+    QMessageBox QLabel {
+        color: $text;
+    }
+    QPushButton {
+        background-color: $brand;
+        color: $selectionText;
+        border: none;
+        padding: 6px 20px;
+        border-radius: 4px;
+        min-width: 80px;
+    }
+    QPushButton:hover {
+        background-color: $brandHover;
+    }
+"""
+
+
+def _error_signature(exc_type, exc_value, exc_traceback):
+    """异常去重签名：类型 + 消息前缀 + traceback 最后一帧位置。"""
+    location = ""
+    try:
+        frames = traceback.extract_tb(exc_traceback)
+        if frames:
+            last = frames[-1]
+            location = f"{os.path.basename(last.filename)}:{last.lineno}"
+    except Exception:  # noqa: BLE001
+        pass
+    return (
+        getattr(exc_type, "__name__", str(exc_type)),
+        str(exc_value)[:160],
+        location,
+    )
+
+
+def _add_diagnostic_buttons(box):
+    """给原生错误框追加「复制诊断信息」「打开日志目录」按钮。
+
+    只调用 addButton，不新增 QMessageBox 实例：异常可能就出在 QML 引擎，
+    原生框是最后一条可靠的提示通道；复制的诊断文本由 diagnostics 脱敏。
+    """
+    buttons = {}
+    try:
+        buttons["copy"] = box.addButton(
+            "复制诊断信息", QMessageBox.ButtonRole.ActionRole
+        )
+        buttons["logs"] = box.addButton(
+            "打开日志目录", QMessageBox.ButtonRole.ActionRole
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[ExceptionHandler] Failed to add diagnostic buttons: {e}", file=sys.stderr)
+    return buttons
+
+
+def _show_diagnostic_tooltip(text):
+    try:
+        QToolTip.showText(QCursor.pos(), text)
+    except Exception:  # noqa: BLE001 - 提示失败不影响主流程
+        pass
+
+
+def _handle_diagnostic_buttons(box, buttons, extra=""):
+    """exec() 返回后处理诊断按钮（ActionRole 按钮同样会关闭消息框）。"""
+    clicked = box.clickedButton()
+    for action, button in buttons.items():
+        if clicked is not button:
+            continue
+        if action == "copy":
+            diag = diagnostics.copy_diagnostics(extra=extra)
+            try:
+                clipboard = QApplication.clipboard()
+                copied = clipboard is not None and clipboard.text() == diag
+            except Exception:  # noqa: BLE001
+                copied = False
+            _show_diagnostic_tooltip(
+                "诊断信息已复制到剪贴板（密钥、凭据等已隐藏）"
+                if copied
+                else "复制失败，请手动打开日志目录"
+            )
+        elif action == "logs":
+            if not diagnostics.open_logs_directory():
+                _show_diagnostic_tooltip(
+                    "无法打开日志目录：" + (diagnostics.logs_dir() or "未知路径")
+                )
+        return action
+    return ""
+
+
+def _show_pending_summary(count):
+    """弹窗关闭后，把期间积压的错误一次性告知（只弹这一个）。"""
+    state = _dialog_state
+    state["showing"] = True
+    try:
+        box = QMessageBox()
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("程序错误")
+        box.setText(f"本次运行期间另有 {count} 个错误")
+        box.setInformativeText(
+            "为免反复弹窗打断操作，这些错误只写入日志：\n"
+            + (log_file or "logs 目录")
+            + "\n可点击「复制诊断信息」（密钥、凭据等已隐藏）反馈问题，"
+            "或「打开日志目录」查看日志。"
+        )
+        box.setStandardButtons(QMessageBox.Ok)
+        diag_buttons = _add_diagnostic_buttons(box)
+        install_theme_style(box, _ERROR_BOX_TEMPLATE)
+        box.exec()
+        _handle_diagnostic_buttons(
+            box, diag_buttons,
+            extra=f"本次运行期间另有 {count} 个错误未逐条弹出，"
+                  "详情见上述日志文件。",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[ExceptionHandler] Failed to show summary: {e}", file=sys.stderr)
+    finally:
+        state["showing"] = False
+
+
+def _present_error_box(exc_type, exc_value, exc_traceback):
+    """真正弹一个原生错误框；关闭后处理排队中的错误。"""
+    state = _dialog_state
+    state["showing"] = True
     try:
         error_msg = ''.join(traceback.format_exception(exc_type, exc_value, exc_traceback))
-        
-        # 使用 QTimer 确保在主线程中显示对话框
-        def show_dialog():
-            try:
-                msg_box = QMessageBox()
-                msg_box.setIcon(QMessageBox.Critical)
-                msg_box.setWindowTitle("程序错误")
-                msg_box.setText(f"发生未处理的异常: {exc_type.__name__}")
-                msg_box.setInformativeText(str(exc_value))
-                msg_box.setDetailedText(error_msg)
-                msg_box.setStandardButtons(QMessageBox.Ok)
-                msg_box.setStyleSheet("""
-                    QMessageBox {
-                        background-color: #ffffff;
-                    }
-                    QMessageBox QLabel {
-                        color: #000000;
-                    }
-                    QPushButton {
-                        background-color: #0078d4;
-                        color: white;
-                        border: none;
-                        padding: 6px 20px;
-                        border-radius: 4px;
-                        min-width: 80px;
-                    }
-                    QPushButton:hover {
-                        background-color: #106ebe;
-                    }
-                """)
-                msg_box.exec()
-            except Exception as e:
-                print(f"[ExceptionHandler] Failed to show error dialog: {e}", file=sys.stderr)
-        
-        # 延迟执行以确保在 Qt 事件循环中
-        QTimer.singleShot(0, show_dialog)
-    except Exception as e:
+
+        # 用原生 QMessageBox 而不是 QML 确认框：异常可能就出在 QML 引擎
+        # 或 QML 依赖的资源上，那时候弹 QML 对话框只会再崩一次。
+        msg_box = QMessageBox()
+        msg_box.setIcon(QMessageBox.Critical)
+        msg_box.setWindowTitle("程序错误")
+        msg_box.setText(f"发生未处理的异常: {exc_type.__name__}")
+        msg_box.setInformativeText(
+            str(exc_value)
+            + "\n\n错误详情已写入日志："
+            + (diagnostics.logs_dir() or (log_file or "logs 目录"))
+            + "\n可点击「复制诊断信息」（密钥、凭据等已隐藏）反馈问题，"
+            "或「打开日志目录」查看日志。"
+        )
+        msg_box.setDetailedText(error_msg)
+        msg_box.setStandardButtons(QMessageBox.Ok)
+        diag_buttons = _add_diagnostic_buttons(msg_box)
+        install_theme_style(msg_box, _ERROR_BOX_TEMPLATE)
+        msg_box.exec()
+        _handle_diagnostic_buttons(msg_box, diag_buttons, extra=error_msg)
+    except Exception as e:  # noqa: BLE001
+        print(f"[ExceptionHandler] Failed to show error dialog: {e}", file=sys.stderr)
+    finally:
+        state["showing"] = False
+        pending = state["pending"]
+        state["pending"] = 0
+        if pending > 0 and state["shown_total"] < state["max_total"]:
+            state["shown_total"] += 1
+            _show_pending_summary(pending)
+
+
+def show_error_dialog(exc_type, exc_value, exc_traceback):
+    """显示错误对话框（带去重与单实例约束）。
+
+    规则：
+    1. 本次运行弹窗已达上限 -> 只记日志；
+    2. 同一签名在冷却期内 -> 只记日志（这是「关掉又弹」的根因）；
+    3. 已有弹窗在显示 -> 计入 pending，等当前弹窗关闭后合并成一条汇总；
+    4. 否则同步弹出，弹窗自身会跑局部事件循环，主循环已退出时也能显示。
+    """
+    state = _dialog_state
+    try:
+        if QApplication.instance() is None:
+            return
+        if state["shown_total"] >= state["max_total"]:
+            return
+        sig = _error_signature(exc_type, exc_value, exc_traceback)
+        now = time.time()
+        last = state["recent"].get(sig)
+        if last is not None and (now - last) < state["cooldown"]:
+            return
+        state["recent"][sig] = now
+        if state["showing"]:
+            state["pending"] += 1
+            return
+        state["shown_total"] += 1
+        _present_error_box(exc_type, exc_value, exc_traceback)
+    except Exception as e:  # noqa: BLE001
         print(f"[ExceptionHandler] Error in show_error_dialog: {e}", file=sys.stderr)
 
 class ExceptionHandler(QObject):
@@ -259,9 +450,11 @@ class ExceptionHandler(QObject):
             if is_error:
                 logging.debug(f"[Qt Debug] {message}")
         elif mode == 1:  # QtWarningMsg
+            # 只放行含错误关键词的告警：QML 绑定告警每帧都可能刷屏，
+            # 全量 print 会把真正的错误冲掉。
             if is_error:
                 logging.warning(f"[Qt Warning] {message}")
-            print(f"[Qt Warning] {message}")
+                print(f"[Qt Warning] {message}")
         elif mode == 2:  # QtCriticalMsg
             print(f"[Qt Critical] {message}", file=sys.stderr)
             logging.error(f"[Qt Critical] {message}")

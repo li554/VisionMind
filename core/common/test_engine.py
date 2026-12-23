@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 自动化测试执行引擎
 支持通过配置文件定义测试流程，自动执行界面操作测试
@@ -6,9 +6,59 @@
 
 import json
 import os
-from typing import Dict, List, Any, Optional
+import time
+from typing import Dict, List, Any, Optional, Tuple
 from PySide6.QtCore import QObject, Signal, QTimer, Qt, QCoreApplication
 from PySide6.QtGui import QColor
+
+
+_TEST_PLUGIN_ID = 'testing'
+
+
+def _test_plugin_config():
+    """自动化测试插件自己的 config.json —— 与配置页读写的是同一个文件。
+
+    插件配置存在 plugins/<id>/config.json 的 value 字段（不是 core/core.json），
+    所以这里走 PluginConfig，打包态它会自动改读 userdata/config/plugins/<id>/。
+    """
+    try:
+        from core.common.app_paths import resource_root
+        from core.common.plugin_config import PluginConfig
+        plugin_dir = os.path.join(resource_root(), 'plugins', _TEST_PLUGIN_ID)
+        if not os.path.isdir(plugin_dir):
+            return None
+        return PluginConfig(plugin_dir)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def default_settings() -> Dict[str, Any]:
+    """测试运行参数默认值，读配置页里的步骤后等待与失败即停，越界一律夹回范围内。"""
+    wait, fail = 200, False
+    config = _test_plugin_config()
+    if config is not None:
+        try:
+            wait = int(config.get('test_wait_after_action', 200))
+        except (TypeError, ValueError):
+            wait = 200
+        fail = bool(config.get('test_fail_on_error', False))
+    return {
+        'default_wait_after_action': max(0, min(5000, wait)),
+        'fail_on_error': fail,
+        'log_level': 'info',
+    }
+
+
+def log_row_limit() -> int:
+    """运行日志面板保留的最大行数（配置项 test_log_rows）。"""
+    value = 400
+    config = _test_plugin_config()
+    if config is not None:
+        try:
+            value = int(config.get('test_log_rows', 400))
+        except (TypeError, ValueError):
+            value = 400
+    return max(50, min(5000, value))
 
 
 class TestEngine(QObject):
@@ -19,6 +69,13 @@ class TestEngine(QObject):
     test_step_completed = Signal(str, str, bool)  # action, description, success
     test_completed = Signal(str, bool, str)  # scenario_name, success, message
     all_tests_completed = Signal(int, int)  # success_count, total_count
+    # 单步输出：action 名, 序列化后的返回值（None 表示无返回值）
+    test_step_output = Signal(str, object)
+    # 单步（只运行这一步）结束：是否成功
+    test_single_finished = Signal(bool)
+
+    # 单步输出文本的截断上限（字符）
+    MAX_OUTPUT_TEXT = 4000
     
     def __init__(self, main_window):
         super().__init__()
@@ -62,13 +119,13 @@ class TestEngine(QObject):
                 break
         if not found:
             builtin = BuiltinActions(engine=self)
-            registry.register_instance(builtin)
+            registry.register_instance(builtin, plugin="core")
 
         # 注册 InputSimulator（如果尚未注册）
         if not registry.has_action('input.mouse'):
             from core.common.input_simulator import InputSimulator
             simulator = InputSimulator(self.main_window)
-            registry.register_instance(simulator, prefix="input")
+            registry.register_instance(simulator, prefix="input", plugin="core")
 
         # 注册旧名称到新注册表的别名（兼容现有测试配置）
         self._register_aliases(registry)
@@ -108,6 +165,14 @@ class TestEngine(QObject):
         self.step_total = 0
         self.step_failed = 0
         self.step_results = []  # 每步执行结果明细
+
+        # 最近一次步骤执行的结果（供界面展示返回值）
+        self.last_step_output = None  # _serialize_output 产物
+        self.last_step_message = ""  # 失败原因（成功为空）
+        self.last_step_elapsed_ms = 0
+        # 上一步动作与其原始返回值（供 control.print_result 回显）
+        self._last_action = ""
+        self._last_result = None
 
         self._projects = []
         self._variables = {}  # 存储用户定义的变量
@@ -184,7 +249,7 @@ class TestEngine(QObject):
         if settings:
             self.settings = settings
         else:
-            self.settings = {"default_wait_after_action": 200, "fail_on_error": False}
+            self.settings = default_settings()
 
         if scenario.get('enabled', True):
             self.scenarios = [scenario]
@@ -324,32 +389,14 @@ class TestEngine(QObject):
                     break
             self._dialog_interceptor.set_pending_ops(pending_ops)
 
-        success = False
-        error_msg = ""
-
-        from core.common.action_registry import ActionRegistry
-        registry = ActionRegistry.instance()
-        if registry.has_action(action):
-            try:
-                # 新格式优先从 params 字段取参，兼容旧格式
-                params = step.get('params', {})
-                if not params:
-                    params = {k: v for k, v in step.items() if k not in ('action', 'description', 'wait_after', 'params', 'expected_result')}
-                result = registry.call(action, params=params)
-                success = result if isinstance(result, bool) else True
-                if not success:
-                    error_msg = f"动作返回失败: {action}"
-            except Exception as e:
-                print(f"    [Error] ActionRegistry 调用异常: {e}")
-                import traceback
-                traceback.print_exc()
-                success = False
-                error_msg = f"动作执行异常: {action} - {e}"
-        else:
-            print(f"    [Error] 未知动作: {action}")
-            success = False
-            error_msg = f"未知动作: {action}"
-
+        _t0 = time.perf_counter()
+        success, error_msg, raw_result = self._run_one_step(step, action)
+        self.last_step_elapsed_ms = int((time.perf_counter() - _t0) * 1000)
+        self.last_step_message = error_msg
+        self.last_step_output = self._serialize_output(raw_result)
+        self._last_action = action
+        self._last_result = raw_result
+        self.test_step_output.emit(action, self.last_step_output)
         self.test_step_completed.emit(action, description, success)
 
         # 更新步骤面板：标记完成
@@ -362,17 +409,20 @@ class TestEngine(QObject):
 
         # 步骤级失败检测：未知动作、执行异常、返回 False 都计入失败
         self.step_total += 1
+        scenario_name = self.current_scenario.get('name', 'Unknown') if self.current_scenario else 'Unknown'
+        # 成功与失败都留明细：界面要靠它展示返回值与耗时
+        self.step_results.append({
+            'scenario': scenario_name,
+            'step_index': self.current_step_index,
+            'action': action,
+            'description': description,
+            'success': success,
+            'message': error_msg,
+            'elapsed_ms': self.last_step_elapsed_ms,
+            'output': self._public_output(self.last_step_output),
+        })
         if not success:
             self.step_failed += 1
-            scenario_name = self.current_scenario.get('name', 'Unknown') if self.current_scenario else 'Unknown'
-            self.step_results.append({
-                'scenario': scenario_name,
-                'step_index': self.current_step_index,
-                'action': action,
-                'description': description,
-                'success': False,
-                'message': error_msg
-            })
             print(f"    [Step FAIL] {error_msg}")
             # fail_on_error 为 True 时立即终止当前场景
             if self.settings.get('fail_on_error', False):
@@ -387,6 +437,122 @@ class TestEngine(QObject):
         self.current_step_index += 1
         QTimer.singleShot(wait_time, lambda: self._execute_steps(steps))
     
+    def _run_one_step(self, step: Dict, action: str = "") -> Tuple[bool, str, Any]:
+        """执行单个动作，返回 (success, error_msg, raw_result)
+
+        raw_result 是 action 的原始返回值，供界面展示（此前被直接丢弃）。
+        """
+        action = action or step.get('action', '')
+        from core.common.action_registry import ActionRegistry
+        registry = ActionRegistry.instance()
+
+        if not registry.has_action(action):
+            print(f"    [Error] 未知动作: {action}")
+            return False, f"未知动作: {action}", None
+
+        try:
+            # 新格式优先从 params 字段取参，兼容旧格式
+            params = step.get('params', {})
+            if not params:
+                params = {k: v for k, v in step.items()
+                          if k not in ('action', 'description', 'wait_after', 'params', 'expected_result')}
+            result = registry.call(action, params=params)
+            success = result if isinstance(result, bool) else True
+            error_msg = "" if success else f"动作返回失败: {action}"
+            return success, error_msg, result
+        except Exception as e:
+            print(f"    [Error] ActionRegistry 调用异常: {e}")
+            import traceback
+            traceback.print_exc()
+            return False, f"动作执行异常: {action} - {e}", None
+
+    @classmethod
+    def _serialize_output(cls, value: Any) -> Optional[Dict[str, Any]]:
+        """把 action 返回值转成界面可渲染的结构
+
+        返回 {kind, size, text, truncated, raw}；None 表示没有返回值。
+        """
+        if value is None:
+            return None
+
+        if isinstance(value, bool):
+            kind, size = 'bool', None
+        elif isinstance(value, dict):
+            kind, size = 'dict', len(value)
+        elif isinstance(value, (list, tuple)):
+            kind, size = 'list', len(value)
+        elif isinstance(value, str):
+            kind, size = 'str', len(value)
+        elif isinstance(value, (int, float)):
+            kind, size = type(value).__name__, None
+        else:
+            kind, size = type(value).__name__, None
+
+        try:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        except Exception:
+            text = str(value)
+
+        total = len(text)
+        truncated = total > cls.MAX_OUTPUT_TEXT
+        if truncated:
+            text = text[:cls.MAX_OUTPUT_TEXT] + f"\n…（输出已截断，共 {total} 字符）"
+
+        return {'kind': kind, 'size': size, 'text': text, 'truncated': truncated, 'raw': value}
+
+    @staticmethod
+    def _public_output(output: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """去掉 raw（可能含不可序列化对象），只留可落盘的字段"""
+        if not isinstance(output, dict):
+            return None
+        return {k: v for k, v in output.items() if k != 'raw'}
+
+    def run_single_step(self, step: Dict) -> bool:
+        """只运行一个步骤（界面上的「运行此步」）
+
+        不影响场景进度，不改动 step_total / step_results，也不触发
+        test_completed / all_tests_completed；结果通过
+        test_step_started / test_step_output / test_step_completed /
+        test_single_finished 依次发出。
+        """
+        if not isinstance(step, dict) or not step.get('action'):
+            self.last_step_output = None
+            self.last_step_message = "步骤缺少 action"
+            self.last_step_elapsed_ms = 0
+            print("  [SingleStep] 步骤缺少 action，已跳过")
+            self.test_single_finished.emit(False)
+            return False
+
+        resolved = self._resolve_variables(dict(step))
+        action = resolved.get('action', '')
+        description = resolved.get('description', '')
+
+        self.test_step_started.emit(action, description)
+        print(f"  [SingleStep] {action}: {description}")
+
+        if self._dialog_interceptor and self._dialog_interceptor.is_active:
+            params = resolved.get('params', {})
+            if not params:
+                params = {k: v for k, v in resolved.items()
+                          if k not in ('action', 'description', 'wait_after', 'params', 'expected_result')}
+            self._dialog_interceptor.set_current_action(action, params)
+            self._dialog_interceptor.set_pending_ops([])
+
+        _t0 = time.perf_counter()
+        success, error_msg, raw_result = self._run_one_step(resolved, action)
+        self.last_step_elapsed_ms = int((time.perf_counter() - _t0) * 1000)
+        self.last_step_message = error_msg
+        self.last_step_output = self._serialize_output(raw_result)
+
+        if self._dialog_interceptor and self._dialog_interceptor.is_active:
+            self._dialog_interceptor.clear_current_action()
+
+        self.test_step_output.emit(action, self.last_step_output)
+        self.test_step_completed.emit(action, description, success)
+        print(f"  [SingleStep] 完成: {'通过' if success else error_msg} ({self.last_step_elapsed_ms}ms)")
+        self.test_single_finished.emit(success)
+        return success
+
     def _resolve_variables(self, step: Dict) -> Dict:
         """解析步骤中的变量"""
         step_str = json.dumps(step)
@@ -522,10 +688,11 @@ class TestEngine(QObject):
         if self.step_total > 0:
             print(f"步骤成功率: {(self.step_total - self.step_failed) / self.step_total * 100:.1f}%")
         # 打印失败步骤明细
-        if self.step_results:
+        failed_steps = [r for r in self.step_results if not r.get('success', True)]
+        if failed_steps:
             print("-" * 60)
             print("失败步骤明细:")
-            for r in self.step_results:
+            for r in failed_steps:
                 print(f"  [{r['scenario']}] 步骤#{r['step_index']} {r['action']}: {r['message']}")
         print("=" * 60)
 

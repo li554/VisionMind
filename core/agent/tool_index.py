@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """工具能力索引 — 全量 agent action 的确定性混合检索（BM25 + 字段加权）。
 
 解决的核心问题
@@ -135,6 +135,7 @@ class CapabilityIndex:
     def __init__(self) -> None:
         self._entries: List[ToolCapability] = []
         self._by_name: Dict[str, ToolCapability] = {}
+        self._by_full: Dict[str, ToolCapability] = {}
         self._idf: Dict[str, float] = {}
         self._avg_doc_len: float = 1.0
         self._fingerprint: Tuple = ()
@@ -174,9 +175,11 @@ class CapabilityIndex:
                 continue
             full_name = self._resolve_full_name(registry, name)
             display_name = full_name.split(".", 1)[1] if "." in full_name else full_name
-            if display_name in seen:
+            # 去重必须按 full_name：`ui.search` 与 `action.search` 都是 scope=agent，
+            # 去前缀后同名；按短名去重会让后注册的界面知识工具整个消失。
+            if full_name in seen:
                 continue
-            seen.add(display_name)
+            seen.add(full_name)
             params = getattr(meta, "params", None) or {}
             entry = ToolCapability(
                 full_name=full_name,
@@ -190,7 +193,7 @@ class CapabilityIndex:
             entry.est_tokens = 120 + 40 * len(params)
             entries.append(entry)
 
-        entries.sort(key=lambda e: e.display_name)
+        entries.sort(key=lambda e: (e.display_name, e.full_name))
         n = max(1, len(entries))
         df: Counter = Counter()
         for entry in entries:
@@ -200,7 +203,11 @@ class CapabilityIndex:
         total_len = sum(e.doc_len for e in entries) or 1.0
 
         self._entries = entries
-        self._by_name = {e.display_name: e for e in entries}
+        self._by_name = {}
+        self._by_full = {}
+        for entry in entries:
+            self._by_name.setdefault(entry.display_name, entry)
+            self._by_full[entry.full_name] = entry
         self._idf = idf
         self._avg_doc_len = total_len / n
         self._fingerprint = self._fingerprint_of(registry)
@@ -246,6 +253,10 @@ class CapabilityIndex:
 
     def get(self, display_name: str) -> Optional[ToolCapability]:
         return self._by_name.get(display_name)
+
+    def get_full(self, full_name: str) -> Optional[ToolCapability]:
+        """按完整 action 名取条目（`ui.search` 与 `action.search` 短名相同，必须能区分）。"""
+        return self._by_full.get(full_name)
 
     def search(self, query: str, limit: int = 20, boost_categories: Optional[Iterable[str]] = None,
                pinned: Optional[Iterable[str]] = None,
@@ -296,7 +307,7 @@ class CapabilityIndex:
             if entry.category in boost:
                 score += 0.8
             # 已激活/指定：置顶（给一个远高于 BM25 的常数，保持激活顺序由调用方处理）
-            if entry.display_name in pinned_set:
+            if entry.display_name in pinned_set or entry.full_name in pinned_set:
                 score += 1000.0
             if score > 0:
                 scored.append((entry, score))

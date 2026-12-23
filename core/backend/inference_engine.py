@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 推理策略模块
 提供ROI推理和切片推理的策略接口及实现

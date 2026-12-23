@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 ActionTool — 将单个 action 包装为 CoreCoder Tool
 
@@ -14,18 +14,24 @@ from core.corecoder.tools import Tool
 class ActionTool(Tool):
     """将 VisionMind 的单个 action 包装为 CoreCoder Tool"""
 
-    def __init__(self, action_name, display_name, description, parameters_schema):
+    def __init__(self, action_name, display_name, description, parameters_schema,
+                 confirmer=None):
         """
         Args:
             action_name: ActionRegistry 中的完整 action 名称（如 "annotation.next_image"）
             display_name: 暴露给 LLM 的 tool 名称（如 "next_image"）
             description: action 描述
             parameters_schema: JSON Schema 格式的参数定义
+            confirmer: 破坏性动作的用户确认回调（接收请求 dict，返回 bool）。
+                必须由宿主注入；None 时破坏性动作一律拒绝（无头默认拒绝）。
+                它不在工具参数 schema 中，模型无法通过参数自行确认。
         """
         self.name = display_name
         self.description = description
         self.parameters = parameters_schema
         self._action_name = action_name
+        self._description = description or ""
+        self._confirmer = confirmer if callable(confirmer) else None
         # 只读/执行分级(计划模式过滤 + 只读工具并行分组用),取自注册表 meta
         # background=True 的重计算动作(推理/批量/导出)直接在调用线程执行,
         # 不经主线程调度器——否则推理期间整个界面冻结
@@ -54,6 +60,22 @@ class ActionTool(Tool):
         """
         try:
             from core.common.action_registry import ActionRegistry
+            from core.agent.tools.action_confirmation import (
+                bypass_params_present,
+                is_destructive_action,
+            )
+
+            # 通用执行确认门：破坏性动作必须先获得用户明确批准，才允许调用
+            # ActionRegistry.call。拒绝发生在调度/执行之前，模型看不到绕过分支。
+            if is_destructive_action(self._action_name):
+                blocked = bypass_params_present(kwargs)
+                if blocked:
+                    return (f"❌ 已拒绝执行 {self.name}：破坏性动作不允许通过模型参数"
+                            f"自行确认（发现参数 {', '.join(blocked)}），须由用户在界面确认")
+                approval, deny_reason = self._confirm_destructive(kwargs)
+                if not approval:
+                    return (f"❌ 已拒绝执行 {self.name}：破坏性动作必须由用户明确确认"
+                            f"（{deny_reason}）")
 
             def _do_call():
                 registry = ActionRegistry.instance()
@@ -95,6 +117,21 @@ class ActionTool(Tool):
             return f"❌ 错误: action '{self._action_name}' 未注册"
         except Exception as e:
             return f"❌ 错误: {self.name} 执行失败: {type(e).__name__}: {e}"
+
+    def _confirm_destructive(self, params):
+        """向注入的 confirmer 请求用户确认；无通道/拒绝/异常一律视为拒绝。"""
+        if self._confirmer is None:
+            return False, "当前没有可用的用户确认通道（无 UI/无头环境默认拒绝）"
+        from core.agent.tools.action_confirmation import build_confirmation_request
+        request = build_confirmation_request(
+            self._action_name, self._description, params or {})
+        try:
+            decision = self._confirmer(request)
+        except Exception as exc:  # noqa: BLE001 - 确认通道异常必须按拒绝处理
+            return False, "确认通道异常: %s: %s" % (type(exc).__name__, exc)
+        if decision is True or (isinstance(decision, dict) and decision.get("approved") is True):
+            return True, ""
+        return False, "用户未确认或已取消"
 
     @staticmethod
     def _extract_tuple_error(result):

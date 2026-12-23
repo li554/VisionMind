@@ -1,6 +1,8 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import copy
+import functools
 import json
+import logging
 import os
 import re
 import threading
@@ -9,14 +11,16 @@ import traceback
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, Slot, Signal, QSize, QPoint, QEvent, QThread, QTimer
-from PySide6.QtGui import QPixmap, QIcon, QColor, QCursor
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QListWidgetItem,
-                               QSplitter, QApplication, QSizePolicy, QDialog, QProgressDialog, QLabel,
-                               QListWidget)
-from qfluentwidgets import (PrimaryPushButton, PushButton, TransparentToolButton, StrongBodyLabel, CaptionLabel,
-                            LineEdit, SearchLineEdit, FluentIcon as FIF, InfoBar, ListWidget,
-                            SwitchButton, ComboBox, CheckBox, MessageBox, RoundMenu, Action)
+from PySide6.QtCore import (Qt, QPointF, Slot, Signal, QSize, QPoint, QEvent, QThread, QTimer,
+                            QObject, Property)
+from PySide6.QtGui import QPixmap, QIcon, QCursor
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFileDialog,
+                               QSplitter, QApplication, QDialog, QProgressDialog,
+                               QListWidget, QPushButton)
+# 界面控件全部 QML 化：列表行/下拉/复选/按钮/菜单这些「控件」由 ui_state 的无界面状态
+# 对象承载，业务代码仍按旧控件接口读写它们，这里不再导入任何 qfluentwidgets 控件。
+from .ui_state import (Action, ButtonState, CheckState, ComboState, FIF, InfoBar, ItemState,
+                       LabelState, ListState, RoundMenu, SwitchState, TextState)
 
 from core.common.background_task import BackgroundTaskRunner
 from core.common.main_thread_dispatcher import run_on_main
@@ -26,20 +30,31 @@ from plugins.annotation.widgets.thumbnail_manager import ThumbnailManager
 from core.common.widgets.rule_config_dialog import RuleConfigDialog
 from core.common.widgets.example_selection_dialog import ExampleLibraryDialog
 from core.common.widgets.prompt_library_dialog import PromptLibraryDialog
+from core.common.widgets.qml_confirm_dialog import ask, inform
+from core.qml_support.host import QmlHost, qml_dir
+from core.qml_support.theme import ThemeBridge
 from core.common.icons import AppIcon
+from core.common.dependency_hints import format_missing, is_dependency_error, missing_module
 from core.common.settings import settings
 from core.common.project_settings import project_settings
 from core.service.dataset_service import DatasetService
 from core.service.project_service import ProjectService
 from core.service.common_service import PromptManager
 from core.common.action_registry import action
-from .annotation_dialogs import (CategorySelectionDialog, ConversionDialog,
-                                 AddCustomModelDialog, ModelSelectionDialog,
+from .annotation_dialogs import (CategorySelectionDialog, ModelSelectionDialog,
                                  FitCheckDialog, CustomSizeFilterDialog)
-from . import get_category_color
 
 # Project root calculation
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _drawing_mode_ids():
+    """agent 参数的 enum：当前工具目录里的工具 id（插件追加的工具在加载后才能看到）。"""
+    try:
+        from plugins.annotation import tools as _tools
+        return _tools.tool_ids(None)
+    except Exception:  # noqa: BLE001
+        return ["sam", "ai_rect", "rect", "poly", "obb", "point", "edit", "roi"]
 
 
 def _projects_dir_default():
@@ -47,15 +62,100 @@ def _projects_dir_default():
     from core.common.app_paths import projects_dir
     return projects_dir()
 
+
+# ---------------------------------------------------------------------------
+# 右键菜单兜底
+#
+# 菜单构建过程会调大量业务代码（类别查询、副标注映射、示例库、lambda 捕获…），
+# 任何一处抛异常都会直接冒到 Qt 的事件分发里 —— PySide6 下这就是进程级崩溃，
+# 用户看到的就是「点右键，窗口没了」。所有菜单入口统一在这里兜住：记日志 +
+# 节流提示，绝不让异常穿出去。
+# ---------------------------------------------------------------------------
+_MENU_ERROR_AT: dict = {}
+_MENU_ERROR_QUIET = 5.0  # 同一入口 5 秒内只提示一次，避免连点刷屏
+
+
+def _menu_guard(func):
+    """右键菜单入口装饰器：吞掉异常 + 复位画布左键屏蔽。"""
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        try:
+            from core.common import breadcrumb
+            breadcrumb.mark("menu.open", name=func.__name__)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return func(self, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                logging.exception("[Annotation] 右键菜单 %s 失败", func.__name__)
+            except Exception:
+                pass
+            now = time.time()
+            if now - _MENU_ERROR_AT.get(func.__name__, 0.0) >= _MENU_ERROR_QUIET:
+                _MENU_ERROR_AT[func.__name__] = now
+                try:
+                    InfoBar.error("菜单打开失败", f"{func.__name__}: {exc}", parent=self)
+                except Exception:
+                    pass
+            return None
+        finally:
+            # 菜单期间画布会屏蔽下一次左键；异常路径也必须复位，否则左键彻底失灵。
+            try:
+                if hasattr(self, "draw_area"):
+                    self.draw_area.ignore_next_left_press = False
+            except Exception:
+                pass
+
+    return wrapper
+
+
+class _RefPopupBridge(QObject):
+    """@ 候选弹层的 QML 桥：只暴露候选文本与当前高亮行。"""
+
+    changed = Signal()
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        self._popup = popup
+
+    @Property('QVariantList', notify=changed)
+    def items(self):
+        return list(self._popup._items)
+
+    @Property(int, notify=changed)
+    def currentRow(self):
+        return int(self._popup._current)
+
+    @Slot(int)
+    def activate(self, row):
+        self._popup._activate(int(row))
+
+    @Slot()
+    def apply(self):
+        self._popup.applyRequested.emit()
+
+
+class _RefItem:
+    """候选行对象（保持 popup.item(i).text() 的旧调用写法）。"""
+
+    def __init__(self, text):
+        self._text = str(text)
+
+    def text(self):
+        return self._text
+
+
 class _ReferencePopup(QWidget):
-    """搜索框 @ 引用候选弹层（Tool 无焦点窗口，键盘事件仍留在搜索框）
+    """搜索框 @ 引用候选弹层（QML 版）
 
-    不使用 QLineEdit/QCompleter：QCompleter 的 complete() 在本项目环境
-    （PySide6 6.10 + qfw SearchLineEdit）下会触发原生崩溃，且其补全只认
-    行首前缀，无法支持行中 token。此处自管弹层，焦点保持输入框。
+    仍是 Tool 无焦点窗口：键盘事件留在搜索框，这里只画候选与「完成筛选」按钮。
+    对外接口（clear/addItems/setCurrentRow/currentRow/currentItem/item/count）
+    与旧 QListWidget 版一致，调用点无需改。多选追加、键盘上下移动、Enter 选中
+    都由搜索框的事件过滤器驱动。
 
-    多选：点击候选即把 @token 追加进搜索框并实时搜索，弹层保持打开；
-    底部「完成筛选」按钮统一收起弹层收尾（避免逐条 setText 触发弹层重建闪烁）。
+    QML 装载失败时回退旧的 QListWidget 实现，保证 @ 补全不至于完全不可用。
     """
 
     activated = Signal(str)  # 点击一个候选（追加/替换 @token）
@@ -73,51 +173,102 @@ class _ReferencePopup(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setObjectName("SearchRefPopup")
-        self.setStyleSheet(
-            "QWidget#SearchRefPopup { background: #2b2b2b;"
-            " border: 1px solid #444; border-radius: 6px; }"
+        self._items = []
+        self._current = 0
+        self._fallback = None
+        self._host = None
+        self._bridge = _RefPopupBridge(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        try:
+            host = QmlHost(os.path.join(qml_dir(), 'AppUi', 'RefPopup.qml'),
+                           self._bridge, parent=self, object_name='SearchRefPopupQml',
+                           tokens=ThemeBridge(self), transparent=True)
+        except Exception as exc:  # noqa: BLE001
+            host = None
+            print('[AnnotationInterface] @ 弹层 QML 装载异常: %s' % exc)
+        if host is not None and host.load_ok:
+            self._host = host
+            layout.addWidget(host)
+        else:
+            if host is not None:
+                print('[AnnotationInterface] @ 弹层回退旧样式: %s' % host.load_error)
+            self._fallback = self._build_fallback()
+            layout.addWidget(self._fallback)
+
+    # ---- 旧样式（QML 不可用时的兜底） ----
+    def _build_fallback(self):
+        box = QWidget(self)
+        box.setStyleSheet(
+            "QWidget { background: #2b2b2b; border: 1px solid #444; border-radius: 6px; }"
             "QListWidget { background: transparent; color: #e5e7eb; border: none;"
             " outline: none; font-size: 13px; }"
             "QListWidget::item { padding: 5px 12px; border-radius: 4px; }"
             "QListWidget::item:hover { background: #3d3d3d; }"
             "QListWidget::item:selected { background: rgba(0, 122, 255, 0.35); color: #ffffff; }"
         )
-        self._list = QListWidget(self)
+        inner = QVBoxLayout(box)
+        inner.setContentsMargins(5, 6, 5, 7)
+        inner.setSpacing(6)
+        self._list = QListWidget(box)
         self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.itemClicked.connect(lambda item: self.activated.emit(item.text()))
+        inner.addWidget(self._list, 1)
+        btn = QPushButton('完成筛选', box)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.clicked.connect(self.applyRequested.emit)
+        inner.addWidget(btn)
+        return box
 
-        self._apply_btn = PrimaryPushButton("完成筛选", self)
-        self._apply_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._apply_btn.clicked.connect(self.applyRequested.emit)
+    # ---- 内部 ----
+    def _activate(self, row):
+        if 0 <= row < len(self._items):
+            self._current = row
+            self._bridge.changed.emit()
+            self.activated.emit(self._items[row])
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(5, 6, 5, 7)
-        layout.setSpacing(6)
-        layout.addWidget(self._list, 1)
-        layout.addWidget(self._apply_btn)
+    def _notify(self):
+        if self._bridge is not None:
+            self._bridge.changed.emit()
 
     # ---- 代理到内部列表，保持对外接口不变 ----
     def clear(self):
-        self._list.clear()
+        self._items = []
+        self._current = 0
+        if self._fallback is not None:
+            self._list.clear()
+        self._notify()
 
     def addItems(self, entries):
-        self._list.addItems(entries)
+        self._items.extend(str(x) for x in entries)
+        if self._fallback is not None:
+            self._list.addItems([str(x) for x in entries])
+        self._notify()
 
     def setCurrentRow(self, row):
-        self._list.setCurrentRow(row)
+        self._current = int(row)
+        if self._fallback is not None:
+            self._list.setCurrentRow(self._current)
+        self._notify()
 
     def currentRow(self):
-        return self._list.currentRow()
+        return self._current
 
     def currentItem(self):
-        return self._list.currentItem()
+        if 0 <= self._current < len(self._items):
+            return _RefItem(self._items[self._current])
+        return None
 
     def item(self, row):
-        return self._list.item(row)
+        if 0 <= row < len(self._items):
+            return _RefItem(self._items[row])
+        return None
 
     def count(self):
-        return self._list.count()
+        return len(self._items)
 
 
 def _route(path):
@@ -142,8 +293,12 @@ def _route(path):
     return property(getter, setter)
 
 
-class CategoryItemWidget(QWidget):
-    """类别列表项：颜色方块 + 名称 + 重命名/删除图标"""
+class CategoryItemWidget(QObject):
+    """类别行数据对象（行本身由 AnnotationPanel.qml 渲染，这里只存名字与颜色）。
+
+    bridge 与业务代码仍按旧接口读 itemWidget()._name / 调 set_color，因此保留类名与
+    这两个入口；重命名/删除改由 QML 行内按钮直接调 bridge。
+    """
 
     rename_requested = Signal(str)
     delete_requested = Signal(str)
@@ -151,60 +306,27 @@ class CategoryItemWidget(QWidget):
     def __init__(self, name: str, color, parent=None):
         super().__init__(parent)
         self._name = name
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-
-        # 颜色方块
-        self._color_label = QLabel()
-        self._color_label.setFixedSize(14, 14)
-        self.set_color(color)
-        layout.addWidget(self._color_label)
-
-        # 类别名称
-        self._name_label = QLabel(name)
-        self._name_label.setObjectName("CategoryItemName")
-        layout.addWidget(self._name_label, 1)
-
-        # 重命名图标
-        self._rename_btn = TransparentToolButton(FIF.EDIT)
-        self._rename_btn.setFixedSize(22, 22)
-        self._rename_btn.setToolTip("重命名")
-        self._rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._rename_btn.clicked.connect(lambda: self.rename_requested.emit(self._name))
-        layout.addWidget(self._rename_btn)
-
-        # 删除图标
-        self._delete_btn = TransparentToolButton(FIF.DELETE)
-        self._delete_btn.setFixedSize(22, 22)
-        self._delete_btn.setToolTip("删除")
-        self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._delete_btn.clicked.connect(lambda: self.delete_requested.emit(self._name))
-        layout.addWidget(self._delete_btn)
+        self._color = color
 
     def set_color(self, color):
-        """就地更新颜色方块（不重建整行，保留行内控件的点击状态）。"""
-        pixmap = QPixmap(14, 14)
-        if isinstance(color, QColor):
-            c = color
-        elif isinstance(color, str):
-            c = QColor(color)
-            if not c.isValid():
-                c = QColor(0, 255, 255)
-        elif hasattr(color, '__len__') and len(color) >= 3:
-            try:
-                c = QColor(*[int(v) for v in color[:3]])
-            except (TypeError, ValueError):
-                c = QColor(0, 255, 255)
-        else:
-            c = QColor(0, 255, 255)
-        pixmap.fill(c)
-        self._color_label.setPixmap(pixmap)
+        """就地更新颜色（不重建整行，保留行的选中状态）。"""
+        self._color = color
+
+    def color(self):
+        return self._color
 
 
 class AnnotationInterface(Interface):
     # 信号定义：用于延迟执行项目设置，避免 showEvent 竞争条件
     project_setup_requested = Signal(dict)  # project_info
+
+    # 外观标记：本页只剩 QML 一版（左右栏 / 模式栏 / 底栏由 QML 渲染，画布是 QWidget）。
+    # 业务代码据此决定是否需要把状态推给 AnnotationBridge。
+    _qml_page = True
+
+    # 状态变化的兜底同步周期（毫秒）：多数改动会显式调 _qml_sync()，
+    # 这个定时器只兜住那些改了状态却没通知桥的路径。
+    _sync_interval = 400
 
     # ---------- 状态属性路由（读写转发到领域服务） ----------
     categories = _route("context.categories")  # 类别字典
@@ -294,6 +416,9 @@ class AnnotationInterface(Interface):
                                                        name="annotation.load")
         self._pending_annotation_request = None
 
+        # 统一提示条节流：同一标题 2 秒内只弹一次，避免切图/拖动连续触发刷屏。
+        self._notice_last: dict = {}
+
         # 搜索扫描的后台执行器（审计 D15）：带筛选的搜索要逐图读盘解析标注，
         # 原先在每次击键的 GUI 线程上同步执行。现在击键只置脏 + 去抖，扫描在后台。
         self.SEARCH_DEBOUNCE_MS = 150
@@ -310,14 +435,16 @@ class AnnotationInterface(Interface):
         self._list_rebuilding = False
         
         # Save settings
-        self.auto_save_enabled = True  # 自动保存开关
+        # 自动保存开关：读全局设置（设置 → 插件管理 → 手动标注 配置 → 自动保存）
+        self.auto_save_enabled = bool(settings.get("auto_save_enabled", True))
         self.outputs_root = settings.get("outputs_root", _projects_dir_default())
         # 如果 outputs_root 为空，使用默认值
         if not self.outputs_root:
             self.outputs_root = _projects_dir_default()
         self.output_dir = settings.get("output_dir", os.path.join(self.outputs_root, "default_project"))  # 输出目录
         self.model_type = settings.get("example_model", "sam3")  # 自动标注模型类型
-        self.interactive_model_type = settings.get("default_interactive_model", "sam_b")
+        # 默认值与 core/backend/defaults.py 的 resolve_interactive_params 保持一致
+        self.interactive_model_type = settings.get("default_interactive_model", "mobilesam_onnx")
         
         # Ensure outputs_root exists
         os.makedirs(self.outputs_root, exist_ok=True)
@@ -394,6 +521,20 @@ class AnnotationInterface(Interface):
                 self.load_image(index, force_reload=True)
         except (TypeError, ValueError):
             pass
+        self._emit_annotation_hook("image_opened", {
+            "image_path": getattr(self.manual, "current_image_path", "") or "",
+            "project": getattr(self, "current_project_name", "") or "",
+        })
+
+    @staticmethod
+    def _emit_annotation_hook(event: str, payload: dict = None):
+        """安全触发标注生命周期事件（扩展未加载/回调异常都不影响主流程）。"""
+        try:
+            from core.extension_points import extension_points as _points
+            from plugins.annotation.extension_points import POINT_HOOKS
+            _points.emit(POINT_HOOKS, event, payload or {})
+        except Exception as exc:  # noqa: BLE001
+            print(f"[AnnotationInterface] 触发标注扩展事件 {event} 失败: {exc}")
 
     def _annotations_state_signature(self):
         """计算当前标注/可见性/副标注的轻量签名，用于 annotations_changed 事件的防重入去重。
@@ -435,7 +576,11 @@ class AnnotationInterface(Interface):
                               str(a.get("shape_type", ""))))
         hidden = frozenset(getattr(self.manual, "hidden_indices", None) or ())
         sec = len(getattr(self.manual, "secondary_annotations", None) or [])
-        return (len(brief), tuple(brief), hidden, sec)
+        meta = getattr(self.manual, "current_image_meta", None) or {}
+        flags = meta.get("flags") if isinstance(meta.get("flags"), dict) else {}
+        meta_sig = (tuple(sorted((str(k), str(v)) for k, v in flags.items())),
+                    str(meta.get("description") or ""))
+        return (len(brief), tuple(brief), hidden, sec, meta_sig)
 
     def reset_annotations_refresh_state(self):
         """清掉"上次已刷新过的标注签名"缓存（审计 D33）。
@@ -469,9 +614,74 @@ class AnnotationInterface(Interface):
             self.status_label.setText(
                 f"已加载现有标注: {len(self.manual.current_annotations or [])} 个")
             self.draw_area.update()
+            self._refresh_image_meta_ui()
         except Exception:
             if settings.DEBUG:
                 raise
+
+    def _refresh_image_meta_ui(self):
+        """推一次整图标注状态（分类标签/描述）到 QML 面板。"""
+        try:
+            self._qml_sync()
+        except Exception:
+            if settings.DEBUG:
+                raise
+
+    def _commit_image_meta(self, flags, description):
+        """写整图级标注到 session 并按自动保存设置落盘。"""
+        if not self.current_image_path:
+            return False
+        meta = {"flags": dict(flags or {}), "description": str(description or "")}
+        ok = self.manual.set_current_image_meta(
+            image_meta=meta, for_path=self.current_image_path,
+            expected_generation=self.manual.session.generation)
+        if not ok:
+            return False
+        if self.auto_save_enabled:
+            res = self.save_current(silent=True)
+            if isinstance(res, str) and res.startswith("错误"):
+                self._notify_status(res)
+        else:
+            self._notify_status("整图标注已修改，按 Ctrl+S 保存")
+        self._refresh_image_meta_ui()
+        return True
+
+    def set_image_class(self, label):
+        """分类任务：把整图类别写入 ``flags["class"]``（空字符串清除）。"""
+        if str(self._current_task_id() or "").strip().lower() != "cls":
+            return False
+        if not self.current_image_path:
+            return False
+        name = str(label or "").strip()
+        meta = self.manual.current_image_meta
+        flags = dict(meta.get("flags") or {})
+        if name:
+            flags["class"] = name
+        else:
+            flags.pop("class", None)
+        return self._commit_image_meta(flags, meta.get("description") or "")
+
+    def set_image_description(self, text):
+        """图像描述任务：把整图描述写入 LabelMe 的 imageAnnotations。"""
+        if str(self._current_task_id() or "").strip().lower() != "caption":
+            return False
+        if not self.current_image_path:
+            return False
+        meta = self.manual.current_image_meta
+        return self._commit_image_meta(dict(meta.get("flags") or {}), str(text or ""))
+
+    def current_image_class(self):
+        if str(self._current_task_id() or "").strip().lower() != "cls":
+            return ""
+        meta = self.manual.current_image_meta or {}
+        flags = meta.get("flags") if isinstance(meta.get("flags"), dict) else {}
+        return str(flags.get("class") or "")
+
+    def current_image_description_text(self):
+        if str(self._current_task_id() or "").strip().lower() != "caption":
+            return ""
+        meta = self.manual.current_image_meta or {}
+        return str(meta.get("description") or "")
 
     def on_categories_changed(self, data):
         """订阅 annotation:categories_changed：类别集合/当前类别变更后刷新类别列表与颜色。"""
@@ -544,6 +754,7 @@ class AnnotationInterface(Interface):
             task_mode = (data or {}).get("task_mode")
             if task_mode:
                 self.draw_area.task_mode = task_mode
+                self._apply_task_tool_visibility()
         except Exception:
             if settings.DEBUG:
                 raise
@@ -655,7 +866,14 @@ class AnnotationInterface(Interface):
             InfoBar.success("加载成功", message, duration=2000, parent=self)
         else:
             self.status_label.setText(f"模型加载失败: {message}")
-            InfoBar.error("加载失败", message, duration=3000, parent=self)
+            # 依赖缺失（缺 torch / onnxruntime / 插件包…）单独给「缺少依赖：X + 安装命令」，
+            # 其余失败原样提示，避免用户被一句「加载失败」卡住。
+            module = missing_module(message)
+            if module:
+                title, body = format_missing(module)
+                self._notify_error(title, body, duration=8000)
+            else:
+                self._notify_error("模型加载失败", message)
 
     def init_project(self):
         """初始化当前项目上下文"""
@@ -774,6 +992,15 @@ class AnnotationInterface(Interface):
             if task_mode:
                 self.draw_area.task_mode = task_mode
 
+            # 载入项目（含启动恢复）时同样要按任务收敛工具条并选中默认工具：
+            # cls/caption 必须全部隐藏且不选中，kpt 默认选中关键点。
+            try:
+                self._apply_task_tool_visibility()
+                self._sync_default_tool_mode(task_mode or self._current_task_id())
+            except Exception as e:
+                print(f"[AnnotationInterface] Error applying project task tools: {e}")
+                traceback.print_exc()
+
             try:
                 self._refresh_category_state(save=False)
             except Exception as e:
@@ -850,6 +1077,11 @@ class AnnotationInterface(Interface):
             self._load_hard_samples_config()
 
             self.refresh_project_list()
+
+            self._emit_annotation_hook("project_loaded", {
+                "project": new_project_name,
+                "image_count": len(self.image_files or []),
+            })
 
         except Exception as e:
             print(f"[AnnotationInterface] Critical error in _do_set_project: {e}")
@@ -1065,24 +1297,23 @@ class AnnotationInterface(Interface):
 
 
     def update_mode_buttons(self, mode):
-        # Update checked state
-        self.btn_mode_sam.setChecked(mode == DrawingMode.SAM)
-        self.btn_mode_ai_rect.setChecked(mode == DrawingMode.AI_RECT)
-        self.btn_mode_rect.setChecked(mode == DrawingMode.RECT)
-        self.btn_mode_poly.setChecked(mode == DrawingMode.POLYGON)
-        self.btn_mode_obb.setChecked(mode == DrawingMode.OBB)
-        self.btn_mode_edit.setChecked(mode == DrawingMode.EDIT)
-        self.btn_mode_roi.setChecked(mode == DrawingMode.ROI)
+        """刷新模式栏按钮的选中态。
 
-        # 图标按钮默认纯透明（无边框无背景），仅选中时给蓝色底；
-        # 未选中的按钮清空内联样式，交由全局 QSS 的 hover/pressed 处理
-        for btn in self.mode_group:
-            if btn.isChecked():
-                btn.setStyleSheet(
-                    "TransparentToolButton { background-color: rgba(0, 122, 255, 0.18); }")
-            else:
-                btn.setStyleSheet("")
-            btn.update()
+        按钮外观由 AnnotationModeBar.qml 按 checked 自绘，这里只改状态并让桥
+        重新取一遍；选中判定以当前激活工具 id 为准，避免两个工具复用同一
+        绘制模式时互相抢选中态。
+        """
+        try:
+            from plugins.annotation.common.annotation_profile import profile_for
+            can_draw = bool(profile_for(self._current_task_id()).get("drawEnabled", True))
+        except Exception:
+            can_draw = True
+        active = (getattr(self, "_active_tool_id", "") or "") if can_draw else ""
+        if can_draw and not active:
+            active = next((row["id"] for row in self._tool_rows if row["mode"] == mode), "")
+        for row in self._tool_rows:
+            row["button"].setChecked(row["id"] == active)
+        self._qml_sync()
 
 
     # ====== 状态所有权：只读投影（真值在 manual.session）======
@@ -1098,10 +1329,13 @@ class AnnotationInterface(Interface):
 
         实现 `core.lifecycle.Drainable` 契约，由 ShutdownCoordinator 调用。
         顺序：先排空图像解码（画布，作废在途代次），再排空缩略图线程池
-        （纯装饰性，放后面）。总预算由调用方给出，内部不叠加超时。
+        （纯装饰性，放后面）。总预算由调用方给出，内部不叠加超时；预算
+        耗尽后不再无限等（关闭流程不能被界面卡死），但每一项都会被记入
+        "未排空"清单并以日志汇报，不会静默跳过。
         """
         deadline = time.perf_counter() + max(0, int(timeout_ms)) / 1000.0
         ok = True
+        unfinished = []
 
         # 先请求取消批量标注：批量可能长达数分钟，直接等必然超时。
         # cancel_batch() 只置一个标志，服务在每张图之间检查，因此很快返回。
@@ -1126,240 +1360,323 @@ class AnnotationInterface(Interface):
             if remaining <= 0:
                 print(f"[AnnotationInterface] 排空 {name} 时总预算已耗尽")
                 ok = False
+                unfinished.append(name)
                 continue
             try:
                 if not target.drain(remaining):
                     print(f"[AnnotationInterface] {name} 未在 {remaining}ms 内排空")
                     ok = False
+                    unfinished.append(name)
             except Exception as e:
                 print(f"[AnnotationInterface] 排空 {name} 失败: {e}")
                 ok = False
+                unfinished.append(name)
+        if unfinished:
+            print("[AnnotationInterface] 以下后台任务未排空：%s" % "、".join(unfinished))
         return ok
 
+    def _qml_sync(self):
+        """外观刷新钩子：QWidget 版什么都不做，QML 版把状态推给桥。"""
+
+        if not self._qml_page:
+            return
+        bridge = getattr(self, "_bridge", None)
+        if bridge is None:
+            return
+        try:
+            bridge.refresh_all()
+        except Exception as exc:  # noqa: BLE001 - 刷新失败不能影响标注主流程
+            print(f"[AnnotationInterface] 同步 QML 侧栏失败: {exc}")
+
+    def _notify_status(self, text: str) -> None:
+        """在底栏状态文本上给一条可见反馈，并推给 QML。
+
+        为什么需要它：工具切换失败（未知工具、被当前任务隐藏）时旧实现直接
+        `return error`，界面上没有任何变化，用户只会觉得「快捷键坏了」。
+        """
+        label = getattr(self, "status_label", None)
+        if label is None:
+            return
+        try:
+            label.setText(str(text))
+            self._qml_sync()
+        except Exception:  # noqa: BLE001 - 提示失败不能影响标注主流程
+            pass
+
     def init_ui(self):
+        """搭建标注页：画布与分栏容器留在 QWidget，左右栏/模式栏/底栏全部由 QML 渲染。
+
+        为什么画布不换 QML：DrawingWidget 是几十个鼠标/键盘分支 + QGraphicsScene
+        命中测试，QML 重写没有收益，还会把绘制逻辑拆成两处。其余控件由
+        _build_state_objects 用 ui_state 里的轻量状态对象承载，接口形状与旧控件
+        一致，因此业务代码不必改写；真正的显示由 QML 完成。
+        """
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
-        
-        # Initialize draw_area first as other components depend on it
+
+        # 画布必须是真实 QWidget（QPainter 绘制 + 鼠标交互）
         self.draw_area = DrawingWidget(self.manual, self)
         self.draw_area.setObjectName("DrawingWidget")
+        # 缺可选依赖时画布只负责报告，提示条由界面统一弹（含安装建议）。
+        self.draw_area.enhance_dependency_missing.connect(
+            self._on_enhance_dependency_missing)
 
-        # 1. Top Toolbar
+        # 1. 顶部工具栏：菜单已交给主窗口标题栏，这里只留空容器兼容旧引用
         self.setup_toolbar()
         self.main_layout.addWidget(self.toolbar)
 
-        # 2. Middle Content
+        # 2. 三栏容器（左右栏内容由 QML 渲染，画布留在中间）
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setObjectName("AnnotationSplitter")
-        # 接缝宽度：QSS ::handle 的 width 无法改变 QSplitter 手柄宽度属性，
-        # 需在代码级设为 1px 才是真正的细线
         self.splitter.setHandleWidth(1)
-        
-        # Left sidebar for image list
+
         self.sidebar = QWidget()
         self.sidebar.setMinimumWidth(200)
         self.sidebar.setObjectName("AnnotationSidebar")
-        self.sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.sidebar_layout = QVBoxLayout(self.sidebar)
+        sidebar_layout = QVBoxLayout(self.sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.setSpacing(0)
 
-        header_row = QWidget()
-        header_layout = QHBoxLayout(header_row)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(8)
-        header_title = StrongBodyLabel('图片列表')
-        header_layout.addWidget(header_title)
-        header_layout.addStretch(1)
-        self.index_label = CaptionLabel('0 / 0')
-        self.index_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.index_label.setObjectName("AnnotationIndexLabel")
-        
-        # Manual refresh button
-        self.btn_refresh = TransparentToolButton(FIF.SYNC, self)
-        self.btn_refresh.setToolTip("刷新图片列表 (检测新文件)")
-        self.btn_refresh.setFixedSize(28, 28)
-        self.btn_refresh.clicked.connect(self.on_manual_refresh)
-        self.btn_refresh.setObjectName("AnnotationRefreshButton")
-
-        # Close button (hides left panel)
-        self.btn_close_left_panel = TransparentToolButton(FIF.CLOSE, self)
-        self.btn_close_left_panel.setToolTip("隐藏左面板 (Ctrl+B)")
-        self.btn_close_left_panel.setFixedSize(28, 28)
-        self.btn_close_left_panel.clicked.connect(lambda: self._toggle_panel("left", False))
-
-        header_layout.addWidget(self.index_label)
-        header_layout.addWidget(self.btn_refresh)
-        header_layout.addWidget(self.btn_close_left_panel)
-        self.sidebar_layout.addWidget(header_row)
-        
-        self.dir_label = CaptionLabel('未选择目录')
-        self.dir_label.setObjectName("AnnotationDirLabel")
-        self.sidebar_layout.addWidget(self.dir_label)
-        
-        self.search_box = SearchLineEdit()
-        self.search_box.setPlaceholderText("搜索图片(*模糊)/序号跳转… 输入 @ 按类别/大小/状态筛选")
-        self.search_box.searchButton.setIcon(AppIcon.SEARCH.icon())
-        self.search_box.textChanged.connect(self._on_search_text_changed)
-        self.sidebar_layout.addWidget(self.search_box)
-
-        # @ 引用补全（在搜索框输入 @ 引用类别 / 大小进行筛选）
-        self._setup_search_reference()
-
-        # 旧筛选控件（类别/大小 combo 与自定义范围输入）已移除，
-        # 类别/大小筛选统一由搜索框 @类别:/@大小: token 引用实现
-
-        self.file_list = ListWidget()
-        self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.file_list.customContextMenuRequested.connect(self.show_file_context_menu)
-        self.file_list.setIconSize(QSize(44, 44))
-        self._thumb_manager = ThumbnailManager(parent=self)
-        self._thumb_manager.loaded.connect(self._on_thumbnail_loaded)
-        self._thumb_item_index = {}  # path -> QListWidgetItem，缩略图完成时 O(1) 定位
-
-        # 批量自动标注的后台运行器。批量**绝不**再在 GUI 线程同步执行 —— 原先必须靠
-        # QApplication.processEvents() 才能让进度条重绘、让取消按钮可点，而那正是
-        # "在状态变更处理器内部重入事件循环"的根源：批量运行期间用户还能触发切图/
-        # 保存/删除，导致界面状态与磁盘状态错乱。任务移出 GUI 线程后事件循环本就空闲，
-        # 既不需要 processEvents，取消按钮也自然可用。
-        self._batch_runner = BackgroundTaskRunner(parent=self, max_threads=1,
-                                                  name="annotation.batch")
-        self._batch_result = None
-
-        # 登记到进程级关闭协调器。为什么必须登记：本项目的关闭链路只有
-        # MainWindow.closeEvent -> sys.exit(app.exec())，全仓没有 aboutToQuit、
-        # 没有线程排空；若不登记，两个 QThreadPool 只能靠 C++ 析构期的隐式无超时
-        # 等待，那发生在解释器收尾阶段 —— 正是退出期
-        # "QThread: Destroyed while thread '' is still running"（56/68 份 crash log）
-        # 的温床。登记后由 ShutdownCoordinator 在对象树析构前显式排空。
-        try:
-            from core.lifecycle import register_drainable
-            register_drainable("annotation.interface", self)
-        except Exception as e:
-            print(f"[AnnotationInterface] 登记关闭排空失败: {e}")
-        self.file_list.verticalScrollBar().valueChanged.connect(self._on_file_list_scrolled)
-        self.sidebar_layout.addWidget(self.file_list)
-        
-        self.splitter.addWidget(self.sidebar)
-
-        # 3. Canvas + Horizontal Mode Toolbar
         self.canvas_container = QWidget()
         self.canvas_container.setObjectName("AnnotationCanvasContainer")
-        self.canvas_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         canvas_vlayout = QVBoxLayout(self.canvas_container)
         canvas_vlayout.setContentsMargins(0, 0, 0, 0)
         canvas_vlayout.setSpacing(0)
 
-        # 横向模式工具栏（画布顶部居中，透明底色）
-        self.setup_mode_toolbar()
-        toolbar_wrapper = QHBoxLayout()
-        toolbar_wrapper.setContentsMargins(0, 8, 0, 2)
-        toolbar_wrapper.addStretch(1)
-        toolbar_wrapper.addWidget(self.mode_toolbar)
-        toolbar_wrapper.addStretch(1)
-        canvas_vlayout.addLayout(toolbar_wrapper)
+        self.right_sidebar = QWidget()
+        self.right_sidebar.setMinimumWidth(280)
+        self.right_sidebar.setObjectName("AnnotationRightSidebar")
+        right_outer = QVBoxLayout(self.right_sidebar)
+        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setSpacing(0)
 
-        # 画布
+        # 3. 状态对象（业务代码读写的就是它们）
+        self._build_state_objects()
+
+        # 4. QML 面板
+        self._install_qml_panels(sidebar_layout, canvas_vlayout, right_outer)
+
+        self.splitter.addWidget(self.sidebar)
+        self.splitter.addWidget(self.canvas_container)
+        self.splitter.addWidget(self.right_sidebar)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(2, False)
+        self.splitter.setSizes([250, 800, 300])
+        self.main_layout.addWidget(self.splitter)
+
+        # 两栏的“期望宽度”。面板隐藏时用它恢复，不依赖 QSplitter 自己记住旧比例
+        # （hide 之后再 show，Qt 会按 sizeHint 重排，250/300 会丢）。
+        self._panel_saved_width = {"left": 250, "right": 300}
+        # 显式记录两栏是否“应该显示”。用 QWidget.isVisible() 判断不可靠：窗口自身还没
+        # show 时子控件同样是不可见的，会把布局误算成“两栏都隐藏”。
+        self._panel_visible = {"left": True, "right": True}
+
+        self._connect_ui_signals()
+        self.setup_global_shortcuts()
+
+        self._host_ready = True
+        if self._sync_interval > 0:
+            self._sync_timer = QTimer(self)
+            self._sync_timer.setInterval(int(self._sync_interval))
+            self._sync_timer.timeout.connect(self._qml_sync)
+            self._sync_timer.start()
+        self._qml_sync()
+
+    def _on_enhance_dependency_missing(self, message):
+        """画布报告缺少可选依赖 libllie：用项目统一提示条给出安装建议。
+
+        画布只负责探测与降级，提示在这里弹，避免业务层直接依赖界面组件。
+        """
+        InfoBar.warning("缺少可选依赖 libllie", message, duration=6000, parent=self)
+
+    def _notify_error(self, title, message, level="error", duration=6000):
+        """统一失败提示：InfoBar + 同标题 2 秒节流。
+
+        后台任务/业务失败的异常信息此前只进控制台，用户看不到。这里统一转成
+        提示条；节流避免切图、连续拖动这类高频路径刷屏。
+        """
+        now = time.time()
+        if now - self._notice_last.get(title, 0.0) < 2.0:
+            return
+        self._notice_last[title] = now
+        show = InfoBar.error if level == "error" else InfoBar.warning
+        show(title, str(message or ""), duration=duration, parent=self)
+
+    def _build_state_objects(self):
+        """建左右栏、模式栏、底栏的状态对象。
+
+        这些对象不创建控件，只保存值并发信号；QML 通过 AnnotationBridge 读同一批
+        状态，所以 bridge 与业务代码看到的永远是同一份数据。
+        """
+        # ── 左栏：图片列表 ──
+        self.index_label = LabelState("0 / 0")
+        self.index_label.setObjectName("AnnotationIndexLabel")
+        self.index_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_refresh = ButtonState()
+        self.btn_refresh.setToolTip("刷新图片列表 (检测新文件)")
+        self.btn_refresh.setFixedSize(28, 28)
+        self.btn_refresh.setObjectName("AnnotationRefreshButton")
+        self.btn_refresh.clicked.connect(lambda *_: self.on_manual_refresh())
+
+        self.btn_close_left_panel = ButtonState()
+        self.btn_close_left_panel.setToolTip("隐藏左面板 (Ctrl+B)")
+        self.btn_close_left_panel.setFixedSize(28, 28)
+        self.btn_close_left_panel.clicked.connect(lambda *_: self._toggle_panel("left", False))
+
+        self.dir_label = LabelState("未选择目录")
+        self.dir_label.setObjectName("AnnotationDirLabel")
+
+        self.search_box = TextState()
+        self.search_box.setPlaceholderText("搜索图片(*模糊)/序号跳转… 输入 @ 按类别/大小/状态筛选")
+        self.search_box.textChanged.connect(self._on_search_text_changed)
+
+        self.file_list = ListState()
+        self.file_list.setIconSize(QSize(44, 44))
+
+        self._thumb_manager = ThumbnailManager(parent=self)
+        self._thumb_manager.loaded.connect(self._on_thumbnail_loaded)
+        self._thumb_item_index = {}
+        self._batch_runner = BackgroundTaskRunner(parent=self, max_threads=1, name="annotation.batch")
+        self._batch_result = None
+        try:
+            from core.lifecycle import register_drainable
+            register_drainable("annotation.interface", self)
+        except Exception as exc:  # noqa: BLE001 - 登记失败不影响标注
+            print(f"[AnnotationInterface] 登记关闭排空失败: {exc}")
+        self.file_list.verticalScrollBar().valueChanged.connect(self._on_file_list_scrolled)
+        self._setup_search_reference()
+
+        # ── 右栏：标注管理 ──
+        self.btn_close_right_panel = ButtonState()
+        self.btn_close_right_panel.setToolTip("隐藏右面板")
+        self.btn_close_right_panel.setFixedSize(28, 28)
+        self.btn_close_right_panel.clicked.connect(lambda *_: self._toggle_panel("right", False))
+
+        self.cb_show_bbox = CheckState(True)
+        self.cb_show_bbox.setText("显示标注")
+        self.cb_show_bbox.stateChanged.connect(lambda *_: self.on_display_changed())
+        self.cb_show_label = CheckState(True)
+        self.cb_show_label.setText("显示标签")
+        self.cb_show_label.stateChanged.connect(lambda *_: self.on_display_changed())
+
+        self.split_combo = ComboState()
+        self.split_combo.addItems(["训练集 (Train)", "验证集 (Val)", "测试集 (Test)"])
+        self.split_combo.setCurrentIndex(0)
+        self.split_combo.currentIndexChanged.connect(self.on_split_changed)
+
+        self.btn_add_category = ButtonState()
+        self.btn_add_category.setToolTip("添加类别")
+        self.btn_add_category.setFixedSize(26, 26)
+        self.btn_add_category.clicked.connect(lambda *_: self.add_category())
+
+        self.category_search = TextState()
+        self.category_search.setPlaceholderText("搜索类别")
+        self.category_search.setClearButtonEnabled(True)
+        self.category_search.setFixedHeight(30)
+        self.category_search.textChanged.connect(self._apply_category_filter)
+
+        self.category_list = ListState()
+        self.category_list.setMinimumHeight(120)
+        self.category_list.itemClicked.connect(self.on_category_clicked)
+        self.category_list.itemDoubleClicked.connect(self.on_category_double_clicked)
+
+        self.category_empty_label = LabelState("暂无类别，点击右上角 + 添加")
+        self.category_empty_label.setWordWrap(True)
+        self.category_empty_label.setVisible(False)
+
+        self.label_count_label = LabelState("0 个")
+        self.label_list = ListState()
+        self.label_list.setMinimumHeight(120)
+        self.label_list.itemClicked.connect(self.on_label_item_clicked)
+        self.label_list.itemDoubleClicked.connect(self.on_label_item_double_clicked)
+        self.label_list.customContextMenuRequested.connect(self.show_label_context_menu)
+        self.label_empty_label = LabelState("暂无对象，先在画布上框选")
+
+        self.cb_hard_sample = CheckState(False)
+        self.cb_hard_sample.setText("标记为难样本")
+        self.cb_hard_sample.stateChanged.connect(lambda *_: self._on_hard_sample_toggled())
+        self.hard_sample_count_label = LabelState("0")
+        self.hard_sample_count_label.setToolTip("已标记的难样本数量")
+        self.hard_sample_desc_edit = TextState()
+        self.hard_sample_desc_edit.setPlaceholderText("难样本描述（可选）")
+        self.hard_sample_desc_edit.setFixedHeight(28)
+        self.hard_sample_hint_label = LabelState("勾选「标记为难样本」后可填写描述")
+        self.hard_sample_hint_label.setWordWrap(True)
+
+        # ── 画布顶部模式栏 ──
+        # 工具按钮来自 annotation.tools 扩展点（内置 8 个 + 第三方贡献），
+        # 按钮本身由 AnnotationModeBar.qml 绘制，这里只留状态；图标必须显式
+        # 设置，否则 bridge.modeButtons 给出的 icon 为空，QML 的 Image 什么都
+        # 不画，整条模式栏看起来就"消失"了。
+        self.mode_group = []
+        self._tool_rows = []
+        self._active_tool_id = ""
+        self._build_tool_buttons()
+
+        self.btn_reset_view_toolbar = ButtonState()
+        self.btn_reset_view_toolbar.setIcon(AppIcon.FIT_VIEW)
+        self.btn_reset_view_toolbar.setToolTip("重置画布 (Ctrl+0)")
+        self.btn_reset_view_toolbar.setFixedSize(30, 30)
+        self.btn_reset_view_toolbar.clicked.connect(lambda *_: self.reset_canvas_view())
+
+        # ── 底栏状态文本 ──
+        self.status_label = LabelState("就绪")
+        self.resolution_label = LabelState("分辨率: -")
+        self.resolution_label.setObjectName("AnnotationResolutionLabel")
+        self.mouse_pos_label = LabelState("坐标: -, -")
+        self.mouse_pos_label.setObjectName("AnnotationMousePosLabel")
+        self.mouse_pos_label.setMinimumWidth(280)
+
+        # 任务决定可用绘制工具（det 无多边形、seg 无旋转框、插件任务自带 shape_kinds）
+        self._apply_task_tool_visibility()
+        self.refresh_category_list()
+        self._sync_hard_sample_hint()
+
+    def _install_qml_panels(self, sidebar_layout, canvas_vlayout, right_outer):
+        """把左栏、模式栏、底栏、右栏换成 QML 视图（画布留在中间）。"""
+        from core.qml_support import QmlHost, ThemeBridge
+        from .annotation_qml_bridge import AnnotationBridge
+
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self._bridge = AnnotationBridge(self)
+        self._theme = ThemeBridge(self)
+
+        def _host(filename, parent, object_name):
+            host = QmlHost(os.path.join(base_dir, "qml", filename), self._bridge,
+                           parent=parent, object_name=object_name, tokens=self._theme)
+            if not host.load_ok:
+                raise RuntimeError("%s 加载失败：%s" % (filename, host.load_error or "未知错误"))
+            return host
+
+        self._qml_left_panel = _host("AnnotationSidebar.qml", self.sidebar, "AnnotationLeftQml")
+        self._qml_left_panel.setMinimumWidth(200)
+        self._qml_left_panel.setMaximumWidth(420)
+        sidebar_layout.addWidget(self._qml_left_panel)
+
+        self._qml_mode_bar = _host("AnnotationModeBar.qml", self.canvas_container, "AnnotationModeBarQml")
+        canvas_vlayout.addWidget(self._qml_mode_bar)
+
         self.canvas_layout = QHBoxLayout()
         self.canvas_layout.setContentsMargins(0, 0, 0, 0)
         self.canvas_layout.setSpacing(0)
         self.canvas_layout.addWidget(self.draw_area, 1)
         canvas_vlayout.addLayout(self.canvas_layout, 1)
 
-        self.splitter.addWidget(self.canvas_container)
-        
-        # Right sidebar for labels and categories
-        self.right_sidebar = QWidget()
-        self.right_sidebar.setMinimumWidth(250)
-        self.right_sidebar.setObjectName("AnnotationRightSidebar")
-        self.right_sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.right_layout = QVBoxLayout(self.right_sidebar)
+        self._qml_status_bar = _host("AnnotationStatusBar.qml", self.canvas_container, "AnnotationStatusBarQml")
+        canvas_vlayout.addWidget(self._qml_status_bar)
 
-        # 右面板标题栏 + 关闭按钮
-        right_header = QWidget()
-        right_header_layout = QHBoxLayout(right_header)
-        right_header_layout.setContentsMargins(0, 0, 0, 0)
-        right_header_layout.setSpacing(8)
-        right_header_layout.addWidget(StrongBodyLabel('标注管理'))
-        right_header_layout.addStretch(1)
-        self.btn_close_right_panel = TransparentToolButton(FIF.CLOSE, self)
-        self.btn_close_right_panel.setToolTip("隐藏右面板 (Ctrl+\\)")
-        self.btn_close_right_panel.setFixedSize(28, 28)
-        self.btn_close_right_panel.clicked.connect(lambda: self._toggle_panel("right", False))
-        right_header_layout.addWidget(self.btn_close_right_panel)
-        self.right_layout.addWidget(right_header)
+        self._qml_right_panel = _host("AnnotationPanel.qml", self.right_sidebar, "AnnotationRightQml")
+        self._qml_right_panel.setMinimumWidth(280)
+        self._qml_right_panel.setMaximumWidth(480)
+        right_outer.addWidget(self._qml_right_panel)
 
-        # 2.1 Display Controls
-        self.right_layout.addWidget(StrongBodyLabel('显示控制'))
-        self.display_group = QWidget()
-        self.display_layout = QHBoxLayout(self.display_group)
-        self.cb_show_bbox = CheckBox('显示标注')
-        self.cb_show_label = CheckBox('显示标签')
-        self.cb_show_bbox.setChecked(True)
-        self.cb_show_label.setChecked(True)
-        self.cb_show_bbox.stateChanged.connect(lambda: self.on_display_changed())
-        self.cb_show_label.stateChanged.connect(lambda: self.on_display_changed())
-        self.display_layout.addWidget(self.cb_show_bbox)
-        self.display_layout.addWidget(self.cb_show_label)
-        self.right_layout.addWidget(self.display_group)
-
-        # 2.2 Dataset Splitting
-        self.right_layout.addWidget(StrongBodyLabel('数据集划分'))
-        self.split_combo = ComboBox()
-        self.split_combo.addItems(["训练集 (Train)", "验证集 (Val)", "测试集 (Test)"])
-        self.split_combo.setCurrentIndex(0) # Default to Train
-        self.split_combo.currentIndexChanged.connect(self.on_split_changed)
-        self.right_layout.addWidget(self.split_combo)
-        
-        # 2.3 Category Management (内联操作按钮)
-        self.right_layout.addWidget(StrongBodyLabel('类别管理'))
-        self.category_list = ListWidget()
-        self.category_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.category_list.customContextMenuRequested.connect(self.show_category_context_menu)
-        self.refresh_category_list()
-        self.right_layout.addWidget(self.category_list, 2)
-        
-        # 2.3 Object List
-        self.right_layout.addWidget(StrongBodyLabel('对象列表'))
-        self.label_list = ListWidget()
-        self.right_layout.addWidget(self.label_list, 3)
-
-        # 2.4 Hard Sample Marking
-        self.right_layout.addWidget(StrongBodyLabel('难样本标记'))
-        hard_sample_group = QWidget()
-        hard_sample_layout = QVBoxLayout(hard_sample_group)
-        hard_sample_layout.setContentsMargins(0, 2, 0, 2)
-        hard_sample_layout.setSpacing(4)
-        hard_sample_row = QHBoxLayout()
-        self.cb_hard_sample = CheckBox('标记为难样本')
-        self.cb_hard_sample.stateChanged.connect(self._on_hard_sample_toggled)
-        hard_sample_row.addWidget(self.cb_hard_sample)
-        hard_sample_row.addStretch(1)
-        self.hard_sample_count_label = CaptionLabel('0')
-        hard_sample_row.addWidget(self.hard_sample_count_label)
-        hard_sample_layout.addLayout(hard_sample_row)
-        self.hard_sample_desc_edit = LineEdit()
-        self.hard_sample_desc_edit.setPlaceholderText('难样本描述（可选）')
-        self.hard_sample_desc_edit.setFixedHeight(28)
-        hard_sample_layout.addWidget(self.hard_sample_desc_edit)
-        self.right_layout.addWidget(hard_sample_group)
-
-        self.splitter.addWidget(self.right_sidebar)
-
-        # 禁止拖动折叠面板：拖动到最小宽度即停住，而非突然隐藏
-        self.splitter.setCollapsible(0, False)
-        self.splitter.setCollapsible(2, False)
-
-        # Set initial sizes for splitter: left=250, middle=expand, right=300
-        self.splitter.setSizes([250, 800, 300])
-        self.main_layout.addWidget(self.splitter)
-
-        # 3. Bottom Bar（放入画布容器内，仅占画布宽度，右侧面板可竖向占满）
-        self.setup_bottom_bar()
-        canvas_vlayout.addWidget(self.bottom_bar)
-
-        # Connect signals
-        self.btn_set_save_path.clicked.connect(self.update_save_path)
-        
+    def _connect_ui_signals(self):
+        """把画布与状态对象的信号接到业务方法上（与原 QWidget 版一一对应）。"""
+        self.btn_set_save_path.clicked.connect(lambda *_: self.update_save_path())
+        # 交互信号必须接到业务方法：接到 refresh_label_list 只会刷新列表，
+        # 画布上的点/框虽然画出来了，推理与落盘都不会发生。
         self.draw_area.annotation_finished.connect(self.on_annotation_finished)
         self.draw_area.roi_selected.connect(self.on_roi_selected)
         self.draw_area.roi_menu_requested.connect(self.show_roi_context_menu)
@@ -1371,25 +1688,58 @@ class AnnotationInterface(Interface):
         self.draw_area.annotation_double_clicked.connect(self.on_update_annotation_category)
         self.draw_area.mouse_pos_changed.connect(self.update_mouse_pos_label)
         self.draw_area.image_loaded.connect(self.update_resolution_label)
-        self.file_list.itemClicked.connect(lambda item: self.on_file_item_clicked(image_index=self.file_list.row(item)))
-        self.label_list.itemDoubleClicked.connect(self.on_label_item_double_clicked)
-        self.category_list.itemClicked.connect(self.on_category_clicked)
-        self.category_list.itemDoubleClicked.connect(self.on_category_double_clicked)
-        self.label_list.itemClicked.connect(self.on_label_item_clicked)
-        self.label_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.label_list.customContextMenuRequested.connect(self.show_label_context_menu)
-        self.label_list.installEventFilter(self)  # 安装事件过滤器用于键盘事件
-        self.search_box.installEventFilter(self)  # 搜索框 @ 引用弹层键盘导航
-        
         self.draw_area.mode_changed.connect(self.update_mode_buttons)
         self.draw_area.annotation_selected.connect(self.on_annotation_selected)
         self.draw_area.annotation_modified.connect(self._on_annotation_modified)
         self.draw_area.annotation_modify_started.connect(self._save_undo_state)
         self.draw_area.enhance_toggled.connect(self._on_enhance_state_changed)
+        self.file_list.itemClicked.connect(
+            lambda item: self.on_file_item_clicked(image_index=self.file_list.row(item)))
 
-        # 设置全局快捷键
-        self.setup_global_shortcuts()
+    def _apply_category_filter(self, text: str = ""):
+        """按搜索框文本隐藏不匹配的类别行（只 setHidden，不重排、不重建数据）。
 
+        refresh_category_list 重建行时会清掉隐藏状态，所以刷新末尾也会调到这里。
+        """
+        keyword = (text if text is not None else '').strip().lower()
+        visible = 0
+        for i in range(self.category_list.count()):
+            item = self.category_list.item(i)
+            widget = self.category_list.itemWidget(item)
+            name = (widget._name if widget is not None else item.text()) or ''
+            hidden = bool(keyword) and keyword not in name.lower()
+            item.setHidden(hidden)
+            if not hidden:
+                visible += 1
+        hint = getattr(self, 'category_empty_label', None)
+        if hint is not None:
+            hint.setText('没有匹配的类别' if keyword else '暂无类别，点击右上角 + 添加')
+            hint.setVisible(visible == 0)
+
+    def _sync_object_list_hint(self):
+        """刷新对象列表的计数与空态占位（纯展示，不触碰列表数据）。"""
+        list_widget = getattr(self, 'label_list', None)
+        if list_widget is None:
+            return
+        count = list_widget.count()
+        label = getattr(self, 'label_count_label', None)
+        if label is not None:
+            label.setText(f'{count} 个')
+        hint = getattr(self, 'label_empty_label', None)
+        if hint is not None:
+            hint.setVisible(count == 0)
+
+    def _sync_hard_sample_hint(self):
+        """说明文字跟随描述输入框的可用状态；启用/禁用本身仍由既有逻辑决定。"""
+        hint = getattr(self, 'hard_sample_hint_label', None)
+        edit = getattr(self, 'hard_sample_desc_edit', None)
+        if hint is None or edit is None:
+            return
+        if edit.isEnabled():
+            hint.setText('描述会随难样本标记一起保存')
+        else:
+            hint.setText('勾选「标记为难样本」后可填写描述')
+        hint.setVisible(True)
 
     def setup_global_shortcuts(self):
         """设置全局快捷键，确保在界面任何位置都能触发"""
@@ -1483,7 +1833,7 @@ class AnnotationInterface(Interface):
         self.draw_area.update()
 
 
-    @action("annotation.refresh_files", description="手动重新扫描当前目录的图片文件（可检测外部新增/删除的图片）并重建文件列表、重载当前图片。\n- 无参数\n- 用于目录内容在原界面打开期间发生了变化（外部新增/删除图片）时，重建文件列表并重载当前图片", category="标注", scope="ui")
+    @action("annotation.nav.refresh_files", aliases=("annotation.refresh_files",), description="手动重新扫描当前目录的图片文件（可检测外部新增/删除的图片）并重建文件列表、重载当前图片。\n- 无参数\n- 用于目录内容在原界面打开期间发生了变化（外部新增/删除图片）时，重建文件列表并重载当前图片", category="标注", scope="ui")
     @Slot()
     def on_manual_refresh(self):
         """手动刷新图片列表，并检查未保存的标注。"""
@@ -1496,11 +1846,14 @@ class AnnotationInterface(Interface):
             self.file_list.takeItem(0)
         self.file_list.blockSignals(False)
         for f in self.image_files:
-            item = QListWidgetItem(os.path.basename(f))
+            # 行是 ListState 的数据对象（ItemState），不是 QListWidgetItem：
+            # 后者会被 addItem 当成普通对象 str() 成 repr，列表里就只剩一句内存地址。
+            item = ItemState(os.path.basename(f))
             item.setData(Qt.UserRole, f)
             item.setSizeHint(QSize(0, 52))
             self.file_list.addItem(item)
         self._populate_file_thumbnails()
+        self._qml_sync()
 
         if preserved_idx is not None:
             self.load_image(preserved_idx, force_reload=False)
@@ -1572,10 +1925,13 @@ class AnnotationInterface(Interface):
 
 
     def apply_persistent_settings(self):
-        # Task mode - use project_settings first, fallback to settings
-        task_mode = project_settings.get("task_mode") or settings.get("task_mode", "seg")
+        # Task mode - use project_settings first, fallback to 注册表默认任务
+        from plugins.annotation.common.annotation_profile import default_task_id
+        task_mode = (project_settings.get("task_mode")
+                     or settings.get("task_mode") or default_task_id())
         self.draw_area.task_mode = task_mode
         self.manual.set_task_mode(task_mode)
+        self._apply_task_tool_visibility()
         
         # Export format - use project_settings first, fallback to settings
         fmt = project_settings.get("export_format") or settings.get("export_format", "labelme")
@@ -1595,6 +1951,7 @@ class AnnotationInterface(Interface):
         self.update_mode_buttons(self.draw_area.mode)
 
 
+    @_menu_guard
     def show_file_context_menu(self, pos):
         item = self.file_list.itemAt(pos)
         if not item:
@@ -1621,6 +1978,7 @@ class AnnotationInterface(Interface):
         menu.addSeparator()
 
         send_menu = RoundMenu("添加到对话", parent=self)
+        send_menu.setIcon(FIF.PHOTO.icon())
         filename = os.path.basename(path)
         act_orig = Action(FIF.PHOTO, "原图")
         act_orig.triggered.connect(lambda: self._send_reference(f"@原图:{filename}"))
@@ -1687,10 +2045,9 @@ class AnnotationInterface(Interface):
         # skip_confirm 参数此前是死参数：action 描述写着"物理删除不可恢复"，但代码
         # 从不询问，于是 agent 可以在无确认的情况下删掉用户图片。现在默认必须确认。
         if not skip_confirm:
-            box = MessageBox("确认删除",
-                             f"将物理删除该图片及其专属标注，删除后不可恢复：\n{path}",
-                             self)
-            if not box.exec():
+            if not ask(self, '确认删除',
+                       f'将物理删除该图片及其专属标注，删除后不可恢复：\n{path}',
+                       ok_text='确定删除', danger=True):
                 return "已取消删除"
 
         # 删除前必须等在途解码结束：Windows 上解码进行中 os.remove 会
@@ -1797,22 +2154,12 @@ class AnnotationInterface(Interface):
 
 
     def setup_toolbar(self):
-        """设置顶部菜单栏"""
-        self.menu_bar = None  # will be created in _setup_menu_bar
-
+        """顶部只留一个空容器：菜单已交给主窗口标题栏（build_menus）。"""
+        self.menu_bar = None
         self.toolbar = QWidget()
         self.toolbar.setObjectName("AnnotationToolbar")
-        self.toolbar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-
-        toolbar_vlayout = QVBoxLayout(self.toolbar)
-        toolbar_vlayout.setContentsMargins(0, 0, 0, 0)
-        toolbar_vlayout.setSpacing(0)
-
-        # ========== 菜单栏 ==========
-        self._setup_menu_bar(toolbar_vlayout)
-        toolbar_vlayout.addStretch(0)  # 防止菜单栏被多余撑开
-
-        # ========== 创建隐藏的必要 widget（其他代码引用） ==========
+        self.toolbar.setFixedHeight(0)
+        self.toolbar.setVisible(False)
         self._setup_hidden_widgets()
 
 
@@ -1895,46 +2242,7 @@ class AnnotationInterface(Interface):
             self.btn_toggle_right_panel.setVisible(False)
 
 
-    def _setup_menu_bar(self, parent_layout):
-        """创建 VSCode 风格的水平菜单栏（内部使用）"""
-        from PySide6.QtWidgets import QMenuBar
 
-        self.menu_bar = QMenuBar()
-        self.menu_bar.setObjectName("AnnotationMenuBar")
-        self.menu_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-
-        # --- 左面板切换按钮（菜单栏最左端） ---
-        self.btn_toggle_left_panel = TransparentToolButton(FIF.MENU, self)
-        self.btn_toggle_left_panel.setToolTip("切换左栏显示 (Ctrl+B)")
-        self.btn_toggle_left_panel.setCheckable(True)
-        self.btn_toggle_left_panel.setChecked(True)
-        self.btn_toggle_left_panel.setFixedSize(28, 28)
-        self.btn_toggle_left_panel.clicked.connect(lambda: self._toggle_panel("left"))
-
-        # 从配置文件恢复自定义模型
-        self._restore_custom_models_from_config()
-
-        # 构建菜单到内部菜单栏
-        self._build_menus(self.menu_bar)
-
-        # --- 右面板切换按钮（菜单栏最右端） ---
-        self.btn_toggle_right_panel = TransparentToolButton(FIF.LAYOUT, self)
-        self.btn_toggle_right_panel.setToolTip("切换右栏显示 (Ctrl+\\)")
-        self.btn_toggle_right_panel.setCheckable(True)
-        self.btn_toggle_right_panel.setChecked(True)
-        self.btn_toggle_right_panel.setFixedSize(28, 28)
-        self.btn_toggle_right_panel.clicked.connect(lambda: self._toggle_panel("right"))
-
-        # 用 QHBoxLayout 包裹按钮 + QMenuBar + 按钮
-        menu_bar_layout = QHBoxLayout()
-        menu_bar_layout.setContentsMargins(4, 2, 4, 2)
-        menu_bar_layout.setSpacing(0)
-        menu_bar_layout.addWidget(self.btn_toggle_left_panel)
-        menu_bar_layout.addWidget(self.menu_bar)
-        menu_bar_layout.addStretch(0)
-        menu_bar_layout.addWidget(self.btn_toggle_right_panel)
-
-        parent_layout.addLayout(menu_bar_layout)
 
 
     def build_menus(self, target_menu_bar):
@@ -1963,7 +2271,6 @@ class AnnotationInterface(Interface):
 
     def _build_menus(self, target_menu_bar):
         """创建标注界面的完整菜单"""
-        from PySide6.QtWidgets import QMenu
         from PySide6.QtGui import QAction
 
         # 持有全部菜单引用：QMenuBar.addMenu 返回的对象在部分 PySide6 环境
@@ -2068,6 +2375,11 @@ class AnnotationInterface(Interface):
         self._rebuild_refine_model_menu()
         self._refine_model_menu.aboutToShow.connect(self._rebuild_refine_model_menu)
 
+        # 插件通过 modelRoles 贡献点注册的额外角色（如 vlm=通用大模型）：
+        # 每个角色一个子菜单，菜单项来自该角色的模型清单，不需要改这里。
+        self._role_model_menus = {}
+        self._append_role_model_menus(model_menu)
+
         # --- 模式菜单 ---
         mode_menu = target_menu_bar.addMenu("模式(&O)")
         self._menus["模式"] = mode_menu
@@ -2147,6 +2459,12 @@ class AnnotationInterface(Interface):
         act_rule_config.triggered.connect(self.open_rule_config)
         settings_menu.addAction(act_rule_config)
 
+        # --- 插件扩展动作：不单占顶级菜单，展开「标注」时追加到末尾 ---
+        # 回归背景：这个顶级「扩展」菜单从来没有插件往里注册动作，永远只显示一条
+        # 「（暂无可用的扩展动作）」，看起来像功能坏了。改为按需追加，空则不加。
+        self._extension_action_items = []
+        anno_menu.aboutToShow.connect(self._refresh_extension_actions)
+
 
     def _rebuild_project_menu(self, projects=None):
         """重建项目库子菜单"""
@@ -2170,26 +2488,73 @@ class AnnotationInterface(Interface):
             logging.getLogger(__name__).warning(f"重建项目菜单失败: {e}")
 
 
-    @action("interact.toggle_panel", description="切换左栏/右栏（sidebar/right_sidebar）的显示/隐藏。\n- side：left=左栏，right=右栏\n- visible：True=显示，False=隐藏，None=切换当前状态\n- 切换后自动同步对应切换按钮的选中状态\n- 适用于需要控制界面布局的场景", category="视图", params={"side": "str", "visible": "bool"})
+    @action("interact.toggle_panel", description="切换左栏/右栏（sidebar/right_sidebar）整列的显示/隐藏。\n- side：left=左栏，right=右栏\n- visible：True=显示，False=隐藏，None=切换当前状态\n- 隐藏时该栏容器从布局中移除，画布占满释放出的空间；显示时按隐藏前的栏宽恢复\n- 切换后自动同步对应切换按钮的选中状态\n- 适用于需要控制界面布局的场景", category="视图", params={"side": "str", "visible": "bool"})
     def _toggle_panel(self, side: str = "left", visible: bool = None):
-        """切换左栏/右栏显示/隐藏"""
-        targets = {
-            "left": (self.sidebar, 'btn_toggle_left_panel'),
-            "right": (self.right_sidebar, 'btn_toggle_right_panel'),
-        }
-        panel, btn_name = targets.get(side, targets["left"])
+        """切换左栏/右栏整列的显示/隐藏。
+
+        必须隐藏 QSplitter 的直接子项（sidebar / right_sidebar），而不是只藏里面的
+        QML 面板：容器带 minimumWidth 与 QSS 背景，只藏内容会留下一整列空白，画布
+        也拿不到释放出来的空间（用户反馈：点 × 隐藏面板后画布不自适应扩展）。
+        """
+        container = self.right_sidebar if side == "right" else self.sidebar
+        qml_panel = getattr(self, f"_qml_{side}_panel", None)
+        btn_name = 'btn_toggle_right_panel' if side == "right" else 'btn_toggle_left_panel'
         if visible is None:
-            visible = not panel.isVisible()
-        panel.setVisible(visible)
+            visible = not self._panel_visible.get(side, True)
+        visible = bool(visible)
+        if not visible:
+            width = self._panel_current_width(side)
+            if width > 0:
+                self._panel_saved_width[side] = width
+        self._panel_visible[side] = visible
+        if qml_panel is not None:
+            qml_panel.setVisible(visible)
+        container.setVisible(visible)
+        self._apply_panel_sizes()
         if hasattr(self, btn_name):
             getattr(self, btn_name).setChecked(visible)
         # 广播统一 ui_state 状态（供录制/回放/其他插件观测面板显隐）
         if self._event_bus:
             self._event_bus.publish_state("annotation.ui_state",
-                {"widget": "panel", "side": side, "visible": bool(visible)})
+                {"widget": "panel", "side": side, "visible": visible})
+
+    def _panel_current_width(self, side: str) -> int:
+        """当前 splitter 中该栏的宽度（隐藏时为 0）。"""
+        if not hasattr(self, "splitter"):
+            return 0
+        sizes = self.splitter.sizes()
+        idx = 2 if side == "right" else 0
+        return int(sizes[idx]) if 0 <= idx < len(sizes) else 0
+
+    def _apply_panel_sizes(self):
+        """按两栏可见性重排 splitter：隐藏栏 0 宽，画布吃掉剩余空间。
+
+        画布保底 240px；窗口很窄时先按比例压窄可见栏，避免把画布挤成 0。
+        """
+        if not hasattr(self, "splitter"):
+            return
+        total = self.splitter.width() - 2 * self.splitter.handleWidth()
+        if total <= 0:
+            return
+        left_visible = self._panel_visible.get("left", True)
+        right_visible = self._panel_visible.get("right", True)
+        left_w = int(self._panel_saved_width.get("left", 250)) if left_visible else 0
+        right_w = int(self._panel_saved_width.get("right", 300)) if right_visible else 0
+        min_canvas = 240
+        side_sum = left_w + right_w
+        if side_sum + min_canvas > total:
+            avail = max(0, total - min_canvas)
+            if side_sum > 0 and avail < side_sum:
+                scale = avail / float(side_sum)
+                left_w = int(left_w * scale)
+                right_w = int(right_w * scale)
+        canvas_w = max(1, total - left_w - right_w)
+        if total > min_canvas:
+            canvas_w = max(canvas_w, min_canvas)
+        self.splitter.setSizes([left_w, canvas_w, right_w])
 
 
-    @action("interact.toggle_recording", description="切换 Action Recorder 的录制状态。\n- checked：True=开始录制，False=停止录制，None=切换当前状态\n- 开始录制时自动插入 switch_to 步骤确保回放时先切到当前界面\n- 停止录制时弹出保存对话框，可将录制结果保存为 JSON 测试流程文件\n- 保存的文件可用于测试流程回放", category="录制")
+    @action("interact.toggle_recording", description="切换 Action Recorder 的录制状态。\n- checked：True=开始录制，False=停止录制，None=切换当前状态\n- 开始录制时自动插入 switch_to 步骤确保回放时先切到当前界面\n- 停止录制时弹出保存对话框，可将录制结果保存为 JSON 测试流程文件\n- 保存的文件可用于测试流程回放", category="视图")
     def _toggle_recording(self, checked: bool = None):
         """切换录制状态"""
         from core.common.action_recorder import ActionRecorder
@@ -2235,14 +2600,11 @@ class AnnotationInterface(Interface):
 
 
     def _setup_hidden_widgets(self):
-        """创建隐藏的必要 widget（被其他代码引用，但不在菜单栏中显示）"""
-        # 项目库 ComboBox
-        self.project_combo = ComboBox()
+        """旧代码引用的隐藏控件改成状态对象（不创建任何界面）。"""
+        self.project_combo = ComboState()
         self.project_combo.currentIndexChanged.connect(self.on_project_combo_changed)
-        self.project_combo.setVisible(False)
 
-        # 模型 ComboBox（用于模型切换的内部状态跟踪）
-        self.interactive_model_combo = ComboBox()
+        self.interactive_model_combo = ComboState()
         interactive_models = self.model_manager.get_interactive_models()
         self.interactive_model_combo.addItems(interactive_models)
         if self.interactive_model_type in interactive_models:
@@ -2251,9 +2613,8 @@ class AnnotationInterface(Interface):
             self.interactive_model_combo.setCurrentIndex(0)
             self.interactive_model_type = interactive_models[0]
         self.interactive_model_combo.currentIndexChanged.connect(self.on_interactive_model_changed)
-        self.interactive_model_combo.setVisible(False)
 
-        self.auto_model_combo = ComboBox()
+        self.auto_model_combo = ComboState()
         auto_models = self.model_manager.get_auto_models()
         self.auto_model_combo.addItems(auto_models)
         if self.model_type in auto_models:
@@ -2262,56 +2623,43 @@ class AnnotationInterface(Interface):
             self.auto_model_combo.setCurrentIndex(0)
             self.model_type = auto_models[0]
         self.auto_model_combo.currentIndexChanged.connect(self.on_auto_model_changed)
-        self.auto_model_combo.setVisible(False)
 
-        # 文件操作按钮
-        self.btn_open_dir = PushButton(FIF.FOLDER, "打开", self)
-        self.btn_open_dir.clicked.connect(self._open_directory_ui)
-        self.btn_open_dir.setVisible(False)
-        self.btn_save = PushButton(FIF.SAVE, "保存", self)
-        self.btn_save.clicked.connect(self.save_current)
-        self.btn_save.setVisible(False)
-        self.btn_explore = PushButton(FIF.FOLDER_ADD, "目录", self)
-        self.btn_explore.clicked.connect(lambda: self.open_in_explorer("output"))
-        self.btn_explore.setVisible(False)
-        self.btn_load_secondary = PushButton(FIF.ADD_TO, "副标注", self)
-        self.btn_load_secondary.clicked.connect(self.on_load_secondary_annotations)
-        self.btn_load_secondary.setVisible(False)
+        self.btn_open_dir = ButtonState()
+        self.btn_open_dir.clicked.connect(lambda *_: self._open_directory_ui())
+        self.btn_save = ButtonState()
+        self.btn_save.clicked.connect(lambda *_: self.save_current())
+        self.btn_explore = ButtonState()
+        self.btn_explore.clicked.connect(lambda *_: self.open_in_explorer("output"))
+        self.btn_load_secondary = ButtonState()
+        self.btn_load_secondary.clicked.connect(lambda *_: self.on_load_secondary_annotations())
 
-        # 一键标注按钮
-        self.btn_one_click = PrimaryPushButton(FIF.LABEL, "一键标注", self)
-        self.btn_one_click.clicked.connect(self.on_one_click_clicked)
-        self.btn_one_click.setVisible(False)
+        self.btn_one_click = ButtonState()
+        self.btn_one_click.clicked.connect(lambda *_: self.on_one_click_clicked())
 
-        # 精度模式开关
-        self.cb_high_precision = SwitchButton()
-        self.cb_high_precision.setOnText('高精度')
-        self.cb_high_precision.setOffText('普通')
+        self.cb_high_precision = SwitchState()
+        self.cb_high_precision.setOnText("高精度")
+        self.cb_high_precision.setOffText("普通")
         self.cb_high_precision.setFixedWidth(80)
         self.cb_high_precision.setChecked(settings.get("high_precision", True))
         self.cb_high_precision.checkedChanged.connect(lambda c: settings.set("high_precision", c))
-        self.cb_high_precision.setVisible(False)
 
-        # 示例模式开关
-        self.example_mode_switch = SwitchButton()
-        self.example_mode_switch.setOnText('')
-        self.example_mode_switch.setOffText('')
+        self.example_mode_switch = SwitchState()
+        self.example_mode_switch.setOnText("")
+        self.example_mode_switch.setOffText("")
         self.example_mode_switch.setChecked(False)
         self.example_mode_switch.checkedChanged.connect(self.on_example_mode_changed)
-        self.example_mode_switch.setVisible(False)
 
-        # 视图按钮
-        self.btn_reset_view = TransparentToolButton(AppIcon.FIT_VIEW, self)
-        self.btn_reset_view.clicked.connect(self.reset_view)
-        self.btn_reset_view.setVisible(False)
-        self.btn_enhance = TransparentToolButton(FIF.BRIGHTNESS, self)
+        self.btn_reset_view = ButtonState()
+        self.btn_reset_view.clicked.connect(lambda *_: self.reset_view())
+        self.btn_enhance = ButtonState()
         self.btn_enhance.setCheckable(True)
-        self.btn_enhance.clicked.connect(self._on_enhance_btn_clicked)
-        self.btn_enhance.setVisible(False)
-        self.btn_set_save_path = TransparentToolButton(FIF.SETTING, self)
-        self.btn_set_save_path.setVisible(False)
+        self.btn_enhance.clicked.connect(lambda *_: self._on_enhance_btn_clicked())
+        self.btn_set_save_path = ButtonState()
 
-        # 工具栏内容容器（隐藏，兼容旧代码引用）
+        # 自定义模型实例在启动时已由 core 侧注册；这里把失败项提示出来
+        self._restore_custom_models_from_config()
+
+        # 旧代码引用的工具栏内容容器（界面已由主窗口标题栏承担，这里只留空壳）
         self.toolbar_content = QWidget()
         self.toolbar_content.setObjectName("AnnotationToolbarContent")
         self.toolbar_content.setVisible(False)
@@ -2319,110 +2667,13 @@ class AnnotationInterface(Interface):
 
 
     def setup_mode_toolbar(self):
-        """横向模式工具栏（画布顶部居中，dock 底色）"""
-        self.mode_toolbar = QWidget()
-        self.mode_toolbar.setObjectName("AnnotationModeToolbar")
-        self.mode_toolbar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-
-        layout = QHBoxLayout(self.mode_toolbar)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(4)
-        
-        # AI Tools Group
-        self.btn_mode_sam = TransparentToolButton(AppIcon.POINT, self)
-        self.btn_mode_sam.setToolTip("AI 点工具 (Q/1)")
-        self.btn_mode_sam.setCheckable(True)
-        self.btn_mode_sam.setAutoExclusive(True)
-        self.btn_mode_sam.setChecked(True)
-
-        self.btn_mode_ai_rect = TransparentToolButton(AppIcon.AI_RECT, self)
-        self.btn_mode_ai_rect.setToolTip("AI 矩形框工具 (W/2)")
-        self.btn_mode_ai_rect.setCheckable(True)
-        self.btn_mode_ai_rect.setAutoExclusive(True)
-
-        # 添加 AI 工具按钮
-        for btn in [self.btn_mode_sam, self.btn_mode_ai_rect]:
-            btn.clicked.connect(self.on_mode_btn_clicked)
-            btn.setFixedSize(30, 30)
-            layout.addWidget(btn)
-
-        # 添加竖向分割线
-        from qfluentwidgets import VerticalSeparator
-        separator1 = VerticalSeparator()
-        separator1.setFixedHeight(24)
-        layout.addWidget(separator1)
-
-        # 普通工具 Group
-        self.btn_mode_rect = TransparentToolButton(AppIcon.RECT, self)
-        self.btn_mode_rect.setToolTip("矩形标注 (R/3)")
-        self.btn_mode_rect.setCheckable(True)
-        self.btn_mode_rect.setAutoExclusive(True)
-
-        self.btn_mode_poly = TransparentToolButton(AppIcon.POLYGON, self)
-        self.btn_mode_poly.setToolTip("多边形标注 (P/4)")
-        self.btn_mode_poly.setCheckable(True)
-        self.btn_mode_poly.setAutoExclusive(True)
-
-        self.btn_mode_obb = TransparentToolButton(AppIcon.OBB, self)
-        self.btn_mode_obb.setToolTip("旋转检测 (X/5)")
-        self.btn_mode_obb.setCheckable(True)
-        self.btn_mode_obb.setAutoExclusive(True)
-
-        self.btn_mode_edit = TransparentToolButton(AppIcon.CURSOR, self)
-        self.btn_mode_edit.setToolTip("编辑模式 (E/6)")
-        self.btn_mode_edit.setCheckable(True)
-        self.btn_mode_edit.setAutoExclusive(True)
-
-        self.btn_mode_roi = TransparentToolButton(AppIcon.ROI, self)
-        self.btn_mode_roi.setToolTip("ROI 区域选择 (S/7)")
-        self.btn_mode_roi.setCheckable(True)
-        self.btn_mode_roi.setAutoExclusive(True)
-
-        self.mode_group = [self.btn_mode_sam, self.btn_mode_ai_rect, self.btn_mode_rect, self.btn_mode_poly, self.btn_mode_obb, self.btn_mode_edit, self.btn_mode_roi]
-        for btn in self.mode_group[2:]:
-            btn.clicked.connect(self.on_mode_btn_clicked)
-            btn.setFixedSize(30, 30)
-            layout.addWidget(btn)
-
-        # 分割线 + 重置视图按钮
-        separator2 = VerticalSeparator()
-        separator2.setFixedHeight(24)
-        layout.addWidget(separator2)
-
-        self.btn_reset_view_toolbar = TransparentToolButton(AppIcon.FIT_VIEW, self)
-        self.btn_reset_view_toolbar.setToolTip("重置画布 (Ctrl+0)")
-        self.btn_reset_view_toolbar.setFixedSize(30, 30)
-        self.btn_reset_view_toolbar.clicked.connect(self.reset_canvas_view)
-        layout.addWidget(self.btn_reset_view_toolbar)
+        """模式栏由 QML 渲染（AnnotationModeBar.qml），按钮状态在 _build_state_objects 里建。"""
+        return
 
 
     def setup_bottom_bar(self):
-        self.bottom_bar = QWidget()
-        self.bottom_bar.setFixedHeight(30)
-        self.bottom_bar.setObjectName("AnnotationBottomBar")
-        self.bottom_layout = QHBoxLayout(self.bottom_bar)
-        self.bottom_layout.setContentsMargins(10, 0, 10, 0)
-        
-        # 状态信息
-        self.status_label = CaptionLabel("就绪")
-        self.bottom_layout.addWidget(self.status_label)
-        
-        self.bottom_layout.addSpacing(20)
-        
-        # 图片分辨率
-        self.resolution_label = CaptionLabel("分辨率: -")
-        self.resolution_label.setObjectName("AnnotationResolutionLabel")
-        self.bottom_layout.addWidget(self.resolution_label)
-        
-        self.bottom_layout.addSpacing(20)
-        
-        # 鼠标坐标
-        self.mouse_pos_label = CaptionLabel("坐标: -, -")
-        self.mouse_pos_label.setObjectName("AnnotationMousePosLabel")
-        self.mouse_pos_label.setMinimumWidth(280)
-        self.bottom_layout.addWidget(self.mouse_pos_label)
-        
-        self.bottom_layout.addStretch(1)
+        """底栏由 QML 渲染（AnnotationStatusBar.qml），文本状态在 _build_state_objects 里建。"""
+        return
 
     @Slot()
     @action("interact.set_display_options", description="设置画布显示选项。\n- show_bbox：是否显示边界框（True=显示，False=隐藏，None=保持当前）\n- show_label：是否显示标签（True=显示，False=隐藏，None=保持当前）\n- 控制 draw_area 的 display_controls 显示状态", category="标注", params={"show_bbox": "bool", "show_label": "bool"})
@@ -2444,7 +2695,9 @@ class AnnotationInterface(Interface):
 
     def reset_view(self):
         """重置全部默认布局：面板显示、显示选项、画布缩放、splitter 比例"""
-        # 恢复面板显示
+        # 恢复面板显示（先复位栏宽，避免隐藏前的记录把默认比例带偏）
+        if hasattr(self, "_panel_saved_width"):
+            self._panel_saved_width = {"left": 250, "right": 300}
         self._toggle_panel("left", True)
         self._toggle_panel("right", True)
         # 恢复显示选项
@@ -2459,9 +2712,11 @@ class AnnotationInterface(Interface):
         if self.draw_area.image:
             self.draw_area.reset_view()
 
-    @action("interact.reset_canvas_view", description="仅重置画布视图（缩放/平移回到初始状态）。\n- 不影响面板显示、显示选项、splitter 布局", category="画布", scope="ui")
     def reset_canvas_view(self):
-        """仅重置画布视图，不恢复面板等其他布局"""
+        """仅重置画布视图，不恢复面板等其他布局
+
+        不注册为 action：与 agent 动作 interact.reset_view 重复，界面按钮直接连本方法。
+        """
         if self.draw_area.image:
             self.draw_area.reset_view()
 
@@ -2536,6 +2791,8 @@ class AnnotationInterface(Interface):
 
     def _on_annotations_load_failed(self, request, message):
         print(f"[AnnotationInterface] 标注装载异常: {request['path']}: {message}")
+        self._notify_error("标注加载失败",
+                           f"{os.path.basename(str(request.get('path', '')))}：{message}")
         self.manual.session.mark_annotations_unloaded()
         self._drain_pending_annotation_request()
 
@@ -2570,26 +2827,33 @@ class AnnotationInterface(Interface):
             # 这是审计 D2/D3 那类"把 A 图标注装进 B 图当前状态、随后被自动保存
             # 写进 B 图文件"的静默数据损坏的直接拦截点。
             if not self.manual.set_current_annotations(
-                    annotations, for_path=path, expected_generation=generation):
+                    annotations, for_path=path, expected_generation=generation,
+                    image_meta=res.get("image_meta") or {}):
                 print("[AnnotationInterface] 标注装载结果不属于当前图，已丢弃")
                 return
             self._add_new_categories_from_annotations(annotations)
             self.draw_area.update()
             self.refresh_label_list()
             self.status_label.setText(f"已加载现有标注: {len(annotations)} 个")
+            self._refresh_image_meta_ui()
         elif status == "error":
             # 装载失败：标记为"未成功装载" -> 禁止保存，避免把空标注覆盖到那张
             # 可恢复的坏文件上（审计 D8）。内存里的标注保持为空。
             session.mark_annotations_unloaded()
-            print(f"[Warning] 标注加载失败: {res.get('message', '未知错误')}")
-            self.status_label.setText(f"标注加载失败: {res.get('message', '未知错误')}")
+            reason = res.get('message', '未知错误')
+            print(f"[Warning] 标注加载失败: {reason}")
+            self.status_label.setText(f"标注加载失败: {reason}")
+            self._notify_error("标注加载失败", f"{os.path.basename(path)}：{reason}")
             self.draw_area.update()
             self.refresh_label_list()
+            self._refresh_image_meta_ui()
         else:
             self.manual.set_current_annotations([], for_path=path,
-                                                expected_generation=generation)
+                                                expected_generation=generation,
+                                                image_meta={})
             self.draw_area.update()
             self.refresh_label_list()
+            self._refresh_image_meta_ui()
 
 
     @action("nav.switch_image", description="按方向切换图片。\n- direction：1=下一张，-1=上一张\n- 无图片时无操作\n- 如果 auto_save_enabled 为 True，切换前自动保存当前标注\n- 跳过被筛选隐藏的图片，只加载可见图片\n- 已处于第一张/最后一张可见图片时无操作", category="导航", params={"direction": "int"}, scope="ui")
@@ -2624,58 +2888,217 @@ class AnnotationInterface(Interface):
 
 
     @action("interact.toggle_tool", description="切换当前使用的标注工具。\n- tool 参数可选值见 set_drawing_mode 的 mode 说明\n- 切换后 get_state 中的 drawing_mode 会更新\n- 建议切换后调用 get_state 确认状态", category="标注",
-            params={"tool": {"type": "str", "enum": ["sam", "ai_rect", "rect", "polygon", "obb", "edit", "roi"],
-                             "description": "工具类型: sam=SAM交互, ai_rect=AI矩形, rect=矩形, polygon=多边形, obb=旋转框, edit=编辑, roi=ROI"}}, scope="ui")
+            params={"tool": {"type": "str", "enum": _drawing_mode_ids(),
+                             "description": "工具类型：内置 sam/ai_rect/rect/polygon/obb/point/edit/roi，插件可追加"}}, scope="ui")
+    def _current_task_id(self):
+        """当前任务类型 id：项目设置优先，退回画布模式，最后回落注册表默认任务。"""
+        from plugins.annotation.common.annotation_profile import default_task_id
+        return (project_settings.get("task_type")
+                or getattr(getattr(self, "draw_area", None), "task_mode", None)
+                or project_settings.get("task_mode")
+                or default_task_id())
+
     @Slot()
+    def _apply_task_tool_visibility(self):
+        """按当前任务的 annotation profile 收窄绘制工具按钮。
+
+        任务声明 drawEnabled=false 时绘制按钮全部禁用并给出状态提示；
+        未知任务放开全部（与 core/common/drawing_tools.py 的取舍一致）。
+        """
+        try:
+            from plugins.annotation.common.annotation_profile import profile_for, visible_buttons_for
+            task_id = self._current_task_id()
+            profile = profile_for(task_id)
+            states = visible_buttons_for(task_id)
+            can_draw = bool(profile.get("drawEnabled", True))
+            for row in self._tool_rows:
+                btn = row["button"]
+                if not can_draw:
+                    # 分类/描述等非绘制任务：画布工具全部隐藏且不保留选中态。
+                    btn.setAutoExclusive(False)
+                    btn.setChecked(False)
+                    btn.setVisible(False)
+                    btn.setEnabled(False)
+                    continue
+                btn.setAutoExclusive(True)
+                if row["id"] in states:
+                    enabled = bool(states.get(row["id"], True))
+                    btn.setVisible(enabled)
+                    btn.setEnabled(enabled)
+                    if not enabled and btn.isChecked():
+                        fallback = getattr(self, "btn_mode_edit", None)
+                        if fallback is not None:
+                            self._active_tool_id = "edit"
+                            fallback.setChecked(True)
+                else:
+                    # 通用工具（sam/edit/roi…）不参与收窄；从非绘制任务切回时恢复显示
+                    btn.setVisible(True)
+                    btn.setEnabled(True)
+            if not can_draw:
+                self._active_tool_id = ""
+                if self.draw_area.mode != DrawingMode.EDIT:
+                    self.draw_area.set_mode(DrawingMode.EDIT)
+                label_widget = getattr(self, "status_label", None)
+                if label_widget is not None:
+                    label_widget.setText("当前任务不支持绘制标注（drawEnabled=false）")
+            # 按钮可见性/禁用态属于 QML 模式栏的 bridge 数据，立即推一次刷新
+            self._qml_sync()
+        except Exception:
+            if settings.DEBUG:
+                raise
+
+    # ------------------------------------------------------------------
+    # 工具按钮：来自 annotation.tools 扩展点（内置 8 个 + 第三方贡献）
+    # ------------------------------------------------------------------
+
+    def _build_tool_buttons(self):
+        """按工具目录创建按钮对象（首次构建；扩展工具由 refresh 追加）。"""
+        from plugins.annotation import tools as annotation_tools
+        for spec in annotation_tools.tools():
+            self._add_tool_button(spec)
+
+    @staticmethod
+    def _tool_mode_value(spec):
+        """工具 -> 模式数值；`spec.mode` 可写模式 id 或 DrawingMode 枚举名。"""
+        try:
+            from plugins.annotation import drawing_modes as annotation_modes
+            value = annotation_modes.resolve_ref(getattr(spec, "mode", ""))
+            if isinstance(value, int):
+                return value
+        except Exception:  # noqa: BLE001
+            pass
+        return getattr(DrawingMode, str(getattr(spec, "mode", "")).upper(), DrawingMode.EDIT)
+
+    def _add_tool_button(self, spec):
+        """为一个工具建按钮；属性名 btn_mode_<id> 保留，兼容既有测试/脚本。"""
+        btn = ButtonState()
+        icon = getattr(AppIcon, str(spec.icon or ""), None)
+        if icon is not None:
+            btn.setIcon(icon)
+        btn.setToolTip(spec.tooltip or spec.label)
+        btn.setCheckable(True)
+        btn.setAutoExclusive(True)
+        btn.setChecked(len(self._tool_rows) == 0)
+        btn.setFixedSize(30, 30)
+        btn.clicked.connect(lambda *_args, _tool=spec.id: self.on_mode_btn_clicked(_tool))
+        setattr(self, "btn_mode_" + spec.id, btn)
+        self.mode_group.append(btn)
+        self._tool_rows.append({
+            "id": spec.id,
+            "label": spec.label,
+            "tooltip": btn.toolTip(),
+            "icon": spec.icon,
+            "order": spec.order,
+            "mode": self._tool_mode_value(spec),
+            "button": btn,
+        })
+        if not getattr(self, "_active_tool_id", ""):
+            self._active_tool_id = spec.id
+
+    def refresh_annotation_tools(self):
+        """扩展点新增工具后补建按钮：只追加缺口，不删除、不重建（方案 B）。"""
+        from plugins.annotation import tools as annotation_tools
+        existing = {row["id"] for row in self._tool_rows}
+        for spec in annotation_tools.tools():
+            if spec.id not in existing:
+                self._add_tool_button(spec)
+        self._apply_task_tool_visibility()
+        self.update_mode_buttons(self.draw_area.mode)
+
+    def _tool_id_of_button(self, btn):
+        for row in self._tool_rows:
+            if row["button"] is btn:
+                return row["id"]
+        return ""
+
+    def _button_for_tool(self, tool_id):
+        for row in self._tool_rows:
+            if row["id"] == tool_id:
+                return row["button"]
+        return None
+
+    def _switch_task_for_button(self, button: str):
+        """绘制按钮 -> 任务由任务声明决定（无声明时按内置默认，且仅在可用时切换）。"""
+        from plugins.annotation.common.annotation_profile import task_for_button
+        target = task_for_button(self._current_task_id(), button)
+        if target:
+            self.on_task_changed(target)
+
+    def _sync_default_tool_mode(self, task_id: str):
+        """切任务时若当前绘制工具不被新任务支持，切到任务声明的默认工具。
+
+        只处理「形状按钮」（rect/poly/obb/point）：通用工具 sam/ai_rect/edit/roi
+        始终保留，不打断用户。这样关键点任务进入是 POINT 模式，检测任务进入是
+        矩形模式，而不是停留在上一个任务被隐藏的工具上。
+        """
+        try:
+            from plugins.annotation.common.annotation_profile import (
+                default_mode_for, visible_buttons_for)
+            from plugins.annotation import tools as annotation_tools
+            current = self.draw_area.mode
+            current_btn = next((row["id"] for row in self._tool_rows
+                                if row["mode"] == current), None)
+            visible = visible_buttons_for(task_id)
+            # 只有「当前是新任务支持的形状工具」才保留；通用工具（sam/ai_rect/
+            # edit/roi）不在形状白名单里，切任务时回到任务默认工具，避免关键点
+            # 任务停在 AI 点工具上把点当成提示分割。
+            from plugins.annotation.common.annotation_profile import profile_for
+            profile = profile_for(task_id)
+            if not profile.get("drawEnabled", True):
+                # 非绘制任务没有任何可激活的绘制工具：清掉旧选中态，画布离开 POINT 等模式。
+                self._active_tool_id = ""
+                self._sam_active = False
+                self.draw_area.sam_points = []
+                if self.draw_area.mode != DrawingMode.EDIT:
+                    self.draw_area.set_mode(DrawingMode.EDIT)
+                self.update_mode_buttons(DrawingMode.EDIT)
+                return
+            if current_btn is not None and visible.get(current_btn):
+                return
+            name = default_mode_for(task_id)
+            if not name:
+                return
+            mode = annotation_tools.resolve_mode(name)
+            if mode is not None and mode != current:
+                self.draw_area.set_mode(mode)
+                self._active_tool_id = str(name).strip().lower()
+                self.update_mode_buttons(mode)
+        except Exception:
+            if settings.DEBUG:
+                raise
+
+    def _supports_vertex_editing(self) -> bool:
+        """当前任务是否允许顶点/边编辑（多边形或旋转框）。"""
+        from plugins.annotation.common.annotation_profile import editable_shape_types
+        return bool(editable_shape_types(self._current_task_id()))
+
     def on_mode_btn_clicked(self, tool: str = ""):
         # action调用路径：直接设置模式，确保可靠切换
-        if tool and isinstance(tool, str):
-            mode, auto_task, error = self.manual.resolve_tool_mode(tool)
-            if error:
-                return error
-            # Reset SAM state
-            self._sam_active = False
-            self.draw_area.sam_points = []
-            # 设置绘制模式
-            self.draw_area.set_mode(mode)
-            if auto_task:
-                self.on_task_changed(auto_task)
-            # 同步按钮状态
-            btn_map = {
-                DrawingMode.SAM: self.btn_mode_sam, DrawingMode.AI_RECT: self.btn_mode_ai_rect,
-                DrawingMode.RECT: self.btn_mode_rect, DrawingMode.POLYGON: self.btn_mode_poly,
-                DrawingMode.OBB: self.btn_mode_obb, DrawingMode.EDIT: self.btn_mode_edit,
-                DrawingMode.ROI: self.btn_mode_roi,
-            }
-            btn = btn_map.get(mode)
-            if btn and not btn.isChecked():
-                btn.setChecked(True)
-            self.update_mode_buttons(mode)
-            return
-
-        # 信号调用路径：通过sender判断
-        sender = self.sender()
-        if not sender: return
-
-        # Reset SAM state when switching modes
+        if not (tool and isinstance(tool, str)):
+            # 信号调用路径：由 sender 反查工具 id，再走同一条统一路径
+            sender = self.sender()
+            tool = self._tool_id_of_button(sender) if sender is not None else ""
+            if not tool:
+                return
+        mode, auto_task, error = self.manual.resolve_tool_mode(tool)
+        if error:
+            self._notify_status(str(error))
+            return error
+        # Reset SAM state
         self._sam_active = False
         self.draw_area.sam_points = []
-
-        if sender == self.btn_mode_sam: self.draw_area.set_mode(DrawingMode.SAM)
-        elif sender == self.btn_mode_ai_rect: self.draw_area.set_mode(DrawingMode.AI_RECT)
-        elif sender == self.btn_mode_rect:
-            self.draw_area.set_mode(DrawingMode.RECT)
-            self.on_task_changed('det')
-        elif sender == self.btn_mode_poly:
-            self.draw_area.set_mode(DrawingMode.POLYGON)
-            self.on_task_changed('seg')
-        elif sender == self.btn_mode_obb:
-            self.draw_area.set_mode(DrawingMode.OBB)
-            self.on_task_changed('obb')
-        elif sender == self.btn_mode_edit: self.draw_area.set_mode(DrawingMode.EDIT)
-        elif sender == self.btn_mode_roi: self.draw_area.set_mode(DrawingMode.ROI)
-
-        self.update_mode_buttons(self.draw_area.mode)
+        # 设置绘制模式
+        self.draw_area.set_mode(mode)
+        self._active_tool_id = str(tool).strip().lower()
+        if auto_task:
+            self.on_task_changed(auto_task)
+        self.update_mode_buttons(mode)
+        # 快捷键能切到被当前任务隐藏的工具（按钮 visible=False）：画布模式变了，
+        # 但工具栏上找不到高亮，用户看到的就是「按了没反应」。补一条提示。
+        btn = self._button_for_tool(self._active_tool_id)
+        if btn is not None and (not btn.isVisible() or not btn.isEnabled()):
+            self._notify_status("当前任务不支持「%s」，请先切换任务" % btn.toolTip())
+        return
 
 
     @action("nav.switch_project", description="切换到指定项目。\n- project_name：项目名称\n- 切换后自动刷新文件列表\n- 可在项目界面调用，无需先切换到标注界面\n- 切换后文件列表随事件自动刷新，可观察确认", category="导航", params={"project_index": "int", "project_name": "str"}, scope="ui")
@@ -2724,22 +3147,19 @@ class AnnotationInterface(Interface):
         service = self.project_service or ProjectService()
         projects = service.get_all_projects()
 
-        self.project_combo.blockSignals(True)
-        try:
-            self.project_combo.clear()
-            # 使用 self.current_project_name 而不是 settings.get，保持一致性
-            current_name = self.current_project_name
-
-            current_idx = -1
-            for i, p in enumerate(projects):
-                self.project_combo.addItem(p['name'])
-                if p['name'] == current_name:
-                    current_idx = i
-
-            if current_idx >= 0:
-                self.project_combo.setCurrentIndex(current_idx)
-        finally:
-            self.project_combo.blockSignals(False)
+        # 隐藏的项目下拉仍被 on_project_combo_changed（菜单 / agent 切换项目）
+        # 用来做「名称 <-> 索引」映射，所以这里同步维护它的内容。
+        combo = getattr(self, "project_combo", None)
+        if combo is not None:
+            combo.blockSignals(True)
+            combo.clear()
+            for item in projects:
+                name = item.get("name") if isinstance(item, dict) else None
+                if name:
+                    combo.addItem(name)
+            index = combo.findText(self.current_project_name or "")
+            combo.setCurrentIndex(index if index >= 0 else -1)
+            combo.blockSignals(False)
 
         # 同步更新菜单栏中的项目子菜单
         self._rebuild_project_menu(projects)
@@ -2853,11 +3273,14 @@ class AnnotationInterface(Interface):
                     while self.file_list.count() > 0:
                         self.file_list.takeItem(0)
                     for f in self.image_files:
-                        item = QListWidgetItem(os.path.basename(f))
+                        # 同 on_manual_refresh：行必须是 ItemState，QListWidgetItem
+                        # 会被 str() 成 repr 显示在 QML 列表里。
+                        item = ItemState(os.path.basename(f))
                         item.setData(Qt.UserRole, f)
                         item.setSizeHint(QSize(0, 52))
                         self.file_list.addItem(item)
                     self._populate_file_thumbnails()
+                    self._qml_sync()
 
                     # 清空搜索框必然会发射 textChanged；不屏蔽就会在"目录刚重建、
                     # currentRow 尚未确定"时启动一次搜索/去抖，造成状态被并发改写
@@ -2951,6 +3374,8 @@ class AnnotationInterface(Interface):
                 # 标注真值已被整体替换（换图）：派生出来的"上次刷新签名"必须作废，
                 # 否则新图标注恰好同签名时刷新会被跳过（D33）
                 self.reset_annotations_refresh_state()
+                # 整图标注（分类/描述）随换图清空，立即推给 QML 避免显示上一张图的内容
+                self._refresh_image_meta_ui()
 
                 # 安全地调用 set_image
                 try:
@@ -3020,8 +3445,10 @@ class AnnotationInterface(Interface):
         if self.auto_save_enabled:
             self.save_current(silent=True)
         self.load_image(row)
+        self._qml_sync()
 
 
+    @_menu_guard
     def show_roi_context_menu(self, global_pos):
         """Shows a simplified menu for the persistent ROI"""
         if isinstance(global_pos, QPointF):
@@ -3132,7 +3559,7 @@ class AnnotationInterface(Interface):
             self._sam_active = False
             self.draw_area.sam_points = []
             self.draw_area.update()
-        elif self.draw_area.mode == DrawingMode.POLYGON and len(self.draw_area.current_poly) > 2:
+        elif self.draw_area.mode_behavior == "polygon" and len(self.draw_area.current_poly) > 2:
             pts = [[int(p.x()), int(p.y())] for p in self.draw_area.current_poly]
             self.on_annotation_finished(pts)
             self.draw_area.current_poly = []
@@ -3153,6 +3580,7 @@ class AnnotationInterface(Interface):
         self.draw_area.selected_index = -1
         self.draw_area.hover_index = -1
 
+    @_menu_guard
     def show_draw_context_menu(self, index, global_pos):
         menu = RoundMenu(parent=self)
 
@@ -3177,6 +3605,7 @@ class AnnotationInterface(Interface):
             img_name = os.path.basename(self.current_image_path) if self.current_image_path else ""
             if img_name:
                 send_menu = RoundMenu("添加到对话", parent=self)
+                send_menu.setIcon(FIF.PHOTO.icon())
                 act_local = Action(FIF.PHOTO, "标注区域")
                 act_local.triggered.connect(
                     lambda: self._send_reference(f"@局部:{img_name}标注{index}"))
@@ -3189,7 +3618,7 @@ class AnnotationInterface(Interface):
 
             ctx_vertex = getattr(self.draw_area, "context_vertex_info", None)
             ctx_edge = getattr(self.draw_area, "context_edge_info", None)
-            if self.draw_area.task_mode in ["seg", "obb"]:
+            if self._supports_vertex_editing():
                 if ctx_vertex and ctx_vertex[0] == index:
                     ann_idx, poly_idx, pt_idx = ctx_vertex
                     vertex_del_action = Action(FIF.DELETE, "删除顶点")
@@ -3237,6 +3666,7 @@ class AnnotationInterface(Interface):
         if hasattr(self, "draw_area"):
             self.draw_area.ignore_next_left_press = False
 
+    @_menu_guard
     def show_secondary_context_menu(self, secondary_idx, global_pos):
         menu = RoundMenu(parent=self)
 
@@ -3270,6 +3700,7 @@ class AnnotationInterface(Interface):
         # 标注列表/画布刷新由 annotation:annotations_changed 事件处理器完成
         InfoBar.success("添加成功", f"已将副标注添加为主标注 #{new_primary_idx + 1}，显示为 [主+副]", parent=self)
 
+    @_menu_guard
     def show_label_context_menu(self, pos):
         item = self.label_list.itemAt(pos)
         menu = RoundMenu(parent=self)
@@ -3292,6 +3723,7 @@ class AnnotationInterface(Interface):
             img_name = os.path.basename(self.current_image_path) if self.current_image_path else ""
             if img_name:
                 send_menu = RoundMenu("添加到对话", parent=self)
+                send_menu.setIcon(FIF.PHOTO.icon())
                 act_local = Action(FIF.PHOTO, "标注区域")
                 act_local.triggered.connect(
                     lambda: self._send_reference(f"@局部:{img_name}标注{idx}"))
@@ -3313,6 +3745,24 @@ class AnnotationInterface(Interface):
     def save_categories_to_settings(self):
         self.manual.save_categories_to_settings()
 
+    def _ask_category(self, current_label: str = ""):
+        """弹统一的 QML 类别选择框，返回选中的类别名（取消返回 None）。"""
+        from core.common.widgets.qml_form_dialog import QmlFormDialog
+
+        names = list(self.categories.keys()) if hasattr(self.categories, "keys") else list(self.categories)
+        if not names:
+            return None
+        options = sorted(names, key=lambda n: (str(n) != str(current_label), str(n)))
+        value = current_label if current_label in options else options[0]
+        dialog = QmlFormDialog(
+            "选择类别",
+            [{"key": "category", "label": "目标类别", "kind": "combo",
+              "options": options, "value": value}],
+            parent=self, ok_text="确定", desc="把这条标注改成所选类别")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return str(dialog.values().get("category") or "")
+
     @action("edit.change_annotation_category", description="修改指定标注的类别。\n- index：标注在 annotations 列表中的索引（从 0 开始）\n- category：目标类别名称，为空时弹出类别选择对话框\n- 前提条件：index 有效\n- 操作后自动保存当前标注", category="标注", params={"index": "int", "category": "str"}, scope="ui")
     def on_update_annotation_category(self, index: int = -1, category: str = ""):
         if index < 0 or index >= len(self.draw_area.annotations):
@@ -3321,10 +3771,9 @@ class AnnotationInterface(Interface):
             if not self.categories:
                 return "错误: 没有可用的类别"
             current_label = self.draw_area.annotations[index].get('label', '')
-            dialog = CategorySelectionDialog(self.categories, current_label, self, recent_order=self._recent_categories)
-            if not dialog.exec_():
+            category = self._ask_category(current_label)
+            if not category:
                 return None
-            category = dialog.get_selected_category()
             if not category or category == current_label:
                 return None
         new_annotations, err = self.manual.update_annotation_label(
@@ -3349,17 +3798,18 @@ class AnnotationInterface(Interface):
         if not self.draw_area.annotations:
             InfoBar.warning("提示", "当前没有标注", parent=self)
             return
-        w = MessageBox("确认清除", "是否确定清除当前图片的所有标注？清除后仍可通过画布右键「撤销」恢复。", self)
-        if not w.exec():
+        if not ask(self, '确认清除',
+                   '是否确定清除当前图片的所有标注？清除后仍可通过画布右键「撤销」恢复。',
+                   ok_text='清除'):
             return
         from core.common.action_recorder import ActionRecorder
         recorder = ActionRecorder.instance()
         if recorder.is_recording:
             recorder.record_step(
-                action_name="clear_annotations",
+                action_name="manual.clear_annotations",
                 params={},
                 description="清除所有标注",
-                expected_result="弹出确认清除对话框"
+                expected_result="标注已清空"
             )
         new_annotations, err = self.manual.clear_annotations(
             self.draw_area.annotations, self.current_image_path
@@ -3379,10 +3829,9 @@ class AnnotationInterface(Interface):
             return
         ann = self.draw_area.annotations[index]
         current_label = ann.get('label', 'default')
-        dialog = CategorySelectionDialog(self.categories, current_label, self, recent_order=self._recent_categories)
-        if dialog.exec_():
-            new_cat = dialog.get_selected_category()
-            if new_cat and new_cat != current_label:
+        new_cat = self._ask_category(current_label)
+        if new_cat:
+            if new_cat != current_label:
                 result = self.on_update_annotation_category(index=index, category=new_cat)
                 if result is True:
                     InfoBar.success("类别已修改", f"已将目标 {index + 1} 的类别修改为 '{new_cat}'", parent=self)
@@ -3390,10 +3839,10 @@ class AnnotationInterface(Interface):
                     recorder = ActionRecorder.instance()
                     if recorder.is_recording:
                         recorder.record_step(
-                            action_name="change_annotation_category",
-                            params={"index": index},
+                            action_name="edit.change_annotation_category",
+                            params={"index": index, "category": new_cat},
                             description=f"修改标注类别(标注#{index+1})",
-                            expected_result="弹出类别选择对话框"
+                            expected_result="类别已修改"
                         )
 
     @action("edit.delete_annotation", description="删除指定索引的标注。\n- index：要删除的标注在 annotations 列表中的索引（从 0 开始）\n- 操作前自动保存 undo 状态，可通过 undo 撤销\n- 删除后自动更新 hidden_indices 索引集合\n- 如果 auto_save_enabled 为 True，自动保存当前标注", category="标注", scope="ui",
@@ -3474,6 +3923,7 @@ class AnnotationInterface(Interface):
             self.hard_sample_desc_edit.setText("")
             self.hard_sample_desc_edit.setEnabled(False)
         self.cb_hard_sample.blockSignals(False)
+        self._sync_hard_sample_hint()
 
     def on_label_item_clicked(self, item):
         idx = self.label_list.row(item)
@@ -3486,8 +3936,11 @@ class AnnotationInterface(Interface):
 
         self.draw_area.update()
 
-    @action("edit.toggle_annotations_visibility", description="切换标注的显示/隐藏（UI 包装：调用 manual.toggle_annotation_visibility 后刷新画布与复选框）。\n- scope：all=切换全部标注（全部显示→全部隐藏，有隐藏→全部显示），current=切换当前选中标注\n- scope=all 无标注时返回错误\n- scope=current 需先用 edit.select_annotation_at 选中标注\n- 用于菜单/快捷键入口；agent 直接调用 service 层 manual.toggle_annotation_visibility(index=-1 切换全部 / index=具体值 切换单个)", category="标注", params={"scope": "str"}, scope="ui")
     def toggle_annotations_visibility(self, scope="current"):
+        """切换标注显示/隐藏（菜单与快捷键入口）。
+
+        不注册为 action：与 agent 动作 manual.toggle_annotation_visibility 重复，界面直接连本方法。
+        """
         # 合并调用：scope=all 传 -1 切换全部，scope=current 传选中索引切换单个
         idx = -1 if scope == "all" else self.draw_area.selected_index
         err = self.manual.toggle_annotation_visibility(idx)
@@ -3496,17 +3949,15 @@ class AnnotationInterface(Interface):
         # 标注列表/画布刷新由 annotation:annotations_changed 事件处理器完成
 
     def _sync_visibility_checkbox(self, index, visible):
+        """同步对象列表某一行的可见性标记。
+
+        行本身与勾选框由 AnnotationPanel.qml 渲染，画布以 draw_area.hidden_indices
+        为准；这里只把状态对象上的标记改掉，供桥取行数据时使用。
+        """
         item = self.label_list.item(index)
         if item is None:
             return
-        widget = self.label_list.itemWidget(item)
-        if widget is None:
-            return
-        cb = widget.findChild(CheckBox)
-        if cb:
-            cb.blockSignals(True)
-            cb.setChecked(visible)
-            cb.blockSignals(False)
+        item._visible = bool(visible)
 
     @action("edit.set_annotation_visibility", description="设置指定标注的可见性（UI 包装：调用 manual.set_annotation_visibility 后刷新画布）。\n- index：标注索引（从 0 开始）\n- visible：True=显示，False=隐藏\n- 索引无效时返回错误\n- 用于标注列表复选框交互；agent 直接调用 service 层 manual.set_annotation_visibility", category="标注", params={"index": "int", "visible": "bool"}, scope="ui")
     def on_annotation_visibility_changed(self, state=None, index: int = -1, visible: bool = None):
@@ -3619,41 +4070,38 @@ class AnnotationInterface(Interface):
             self._select_category_in_list(category_name)
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("添加类别")
-        dialog.setMinimumWidth(300)
+        from core.common.widgets.qml_form_dialog import QmlFormDialog
 
-        layout = QVBoxLayout(dialog)
-        edit = LineEdit()
-        edit.setPlaceholderText("输入类别名称")
-        layout.addWidget(edit)
-        btn = PrimaryPushButton("确定")
-        btn.clicked.connect(dialog.accept)
-        layout.addWidget(btn)
-
-        if dialog.exec_():
-            name = edit.text().strip()
-            if name and name not in self.categories:
-                new_cats, err = self.manual.add_category(name, None)
-                if err:
-                    return err
-                self._refresh_category_state()
-                self._select_category_in_list(name)
-                from core.common.action_recorder import ActionRecorder
-                recorder = ActionRecorder.instance()
-                if recorder.is_recording:
-                    recorder.record_step(
-                        action_name="add_category",
-                        params={},
-                        description="添加类别",
-                        expected_result="弹出类别输入对话框"
-                    )
+        dialog = QmlFormDialog(
+            "添加类别",
+            [{"key": "name", "label": "类别名称", "kind": "string", "value": "",
+              "placeholder": "输入类别名称", "required": True}],
+            parent=self, ok_text="确定", desc="名称不能与已有类别重名")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = str(dialog.values().get("name") or "").strip()
+        if name and name not in self.categories:
+            new_cats, err = self.manual.add_category(name, None)
+            if err:
+                return err
+            self._refresh_category_state()
+            self._select_category_in_list(name)
+            from core.common.action_recorder import ActionRecorder
+            recorder = ActionRecorder.instance()
+            if recorder.is_recording:
+                recorder.record_step(
+                    action_name="manual.add_category",
+                    params={"category_name": name},
+                    description="添加类别",
+                    expected_result="类别已添加"
+                )
 
     def on_category_double_clicked(self, item):
         widget = self.category_list.itemWidget(item)
         name = widget._name if widget else (item.text() if item else "")
         self._rename_category_ui(old_name=name)
 
+    @_menu_guard
     def show_category_context_menu(self, pos):
         item = self.category_list.itemAt(pos)
         if not item: return
@@ -3674,6 +4122,7 @@ class AnnotationInterface(Interface):
 
         if name:
             send_menu = RoundMenu("添加到对话", parent=self)
+            send_menu.setIcon(FIF.TAG.icon())
             act_cat = Action(FIF.TAG, "引用类别")
             act_cat.triggered.connect(
                 lambda: self._send_reference(f"@类别:{name}"))
@@ -3816,14 +4265,29 @@ class AnnotationInterface(Interface):
     # interact.set_task_mode method
     # ============================================================
 
-    @action("interact.set_task_mode", description="设置标注任务类型。\n- mode 可选值：seg(分割任务，多边形标注), det(检测任务，矩形框标注), obb(旋转框任务)\n- 影响自动标注的推理方式和类别管理的行为", category="标注",
-            params={"mode": {"type": "str", "enum": ["seg", "det", "obb"], "description": "任务模式: seg=分割, det=检测, obb=旋转框"}}, scope="ui")
+    @action("interact.set_task_mode", description="设置标注任务类型。\n- mode：任务类型 id（内置 seg=分割, det=检测, obb=旋转框；插件任务用其贡献的 id）\n- 未知 id 返回可用任务列表且不改变当前状态\n- 切换后绘制按钮按任务声明自动收窄，并影响自动标注的推理方式", category="标注",
+            params={"mode": {"type": "str", "description": "任务类型 id，如 det/seg/obb 或插件贡献的任务 id"}}, scope="ui")
     def on_task_changed(self, mode: str = ""):
+        # 在 apply_task_mode 之前记录界面当前任务：apply_task_mode 会发
+        # TASK_MODE_CHANGED，已注册的 on_task_mode_changed 会把 draw_area.task_mode
+        # 同步成新值；事后再读 _current_task_id() 会误判为「任务没变」，跳过了
+        # _sync_default_tool_mode，关键点任务就会停留在 AI 点工具（SAM）上。
+        before_task = self._current_task_id()
         old_mode, error = self.manual.apply_task_mode(mode)
         if error:
             return error
-        if old_mode is not None and old_mode != mode:
-            self.draw_area.task_mode = mode
+        tid = str(mode).strip().lower()
+        # 以界面实际任务为准判断是否需要刷新：项目设置恢复的 task_type 与
+        # 服务层的 context.task_mode 可能不同步，只看 apply_task_mode 的旧值
+        # 会把「界面还是关键点、请求切分割」误判成无变化。
+        if before_task == tid and old_mode == tid:
+            return
+        self.draw_area.task_mode = tid
+        # 项目设置里的 task_type 优先于画布模式参与工具面计算，手动切换后
+        # 必须同步，否则工具栏仍按旧任务收窄（例如从关键点切回分割仍是点）。
+        project_settings.set("task_type", tid)
+        self._sync_default_tool_mode(tid)
+        self._apply_task_tool_visibility()
 
     def convert_all_with_ai(self, image_paths, source_mode='det', target_mode='seg'):
         if not image_paths:
@@ -3907,7 +4371,7 @@ class AnnotationInterface(Interface):
         if empty_results > 0:
             msg = f"已成功处理 {total} 张图片的标注（其中 {converted} 个目标 AI 转换成功）。\n\n"
             msg += f"注意：有 {images_with_empty} 张图片（共 {empty_results} 个目标）AI 转换未生成精确掩码，已自动回退为矩形多边形。"
-            MessageBox("转换完成 (包含回退)", msg, self).exec()
+            inform(self, '转换完成 (包含回退)', msg)
         else:
             InfoBar.success("全量转换完成", f"已成功处理 {total} 张图片的标注", parent=self)
 
@@ -4001,7 +4465,7 @@ class AnnotationInterface(Interface):
                 apply_state=False,          # 状态由 GUI 线程在提交结果时回写
             ),
             on_result=lambda result: self._on_search_done(request, result),
-            on_error=lambda message: print(f"[AnnotationInterface] 后台搜索失败: {message}"),
+            on_error=lambda message: self._notify_error("搜索失败", message),
         )
         if not started:
             self._pending_search_request = request
@@ -4087,7 +4551,8 @@ class AnnotationInterface(Interface):
         popup = self._ref_popup
         target_pos = self.search_box.mapToGlobal(QPoint(0, self.search_box.height() + 2))
         target_w = max(240, self.search_box.width())
-        target_h = min(len(entries), 6) * 30 + 52
+        # 非列表部分 = QML 上下留白 6+6 + 按钮 30 + 间距 6 = 48，少算会让最后一行被裁
+        target_h = min(len(entries), 6) * 30 + 48
         # 候选与几何都未变化时跳过重建(clear/addItems/show 每键重建会造成闪烁)
         if (popup.isVisible() and popup.pos() == target_pos
                 and popup.width() == target_w and popup.height() == target_h
@@ -4297,6 +4762,8 @@ class AnnotationInterface(Interface):
 
         if not current_item_still_visible and first_visible_idx != -1:
             self.load_image(first_visible_idx)
+        # 隐藏状态变了要让 QML 列表跟着少几行（可见性指纹在 bridge._signature 里）
+        self._qml_sync()
 
     def _refresh_file_visibility(self, force=False):
         """根据当前筛选/搜索条件重算文件可见性并应用到文件列表。
@@ -4471,11 +4938,29 @@ class AnnotationInterface(Interface):
 
         is_bbox = isinstance(data, list) and len(data) == 4 and all(isinstance(x, (int, float)) for x in data)
 
+        # 保存的 shape_type 由任务声明决定（rotation 需要转旋转框，其余按模式给矩形/多边形/关键点）
+        from plugins.annotation.common.annotation_profile import shape_type_for
+        save_shape_type = shape_type_for(self._current_task_id(), self.draw_area.mode)
+
+        # 关键点任务：画布一次提交 [[x, y], ...]，每个点落一个 point 标注
+        if save_shape_type == 'point' and isinstance(data, list):
+            pts = [p for p in data
+                   if isinstance(p, (list, tuple)) and len(p) >= 2
+                   and all(isinstance(v, (int, float)) for v in p[:2])]
+            if pts:
+                self._save_undo_state()
+                for p in pts:
+                    self.manual.add_annotation(
+                        self.manual.build_annotation_from_point(p, label, 'point'))
+                if self.auto_save_enabled:
+                    self.save_current(silent=True)
+            return
+
         new_ann = None
 
         self._save_undo_state()
 
-        use_ai = (self.draw_area.mode == DrawingMode.SAM or self.draw_area.mode == DrawingMode.AI_RECT)
+        use_ai = (self.draw_area.mode_behavior in ("sam", "ai_rect"))
 
         if use_ai:
             bbox = None
@@ -4494,11 +4979,13 @@ class AnnotationInterface(Interface):
 
                 if res['status'] == 'success':
                     res['label'] = label
-                    if self.draw_area.mode == DrawingMode.OBB:
+                    if save_shape_type == 'rotation':
                         self.manual.convert_single_ann_to_obb(res)
                         res['shape_type'] = 'rotation'
+                    elif save_shape_type == 'rectangle' or not res.get('polygons'):
+                        res['shape_type'] = 'rectangle'
                     else:
-                        res['shape_type'] = 'rectangle' if not res.get('polygons') else 'polygon'
+                        res['shape_type'] = 'polygon'
                     new_ann = res
                     self.manual.add_annotation(res)
                 else:
@@ -4507,18 +4994,19 @@ class AnnotationInterface(Interface):
         if new_ann is None:
             if is_bbox:
                 ann = self.manual.build_annotation_from_bbox(data, label, 'rectangle')
-                if self.draw_area.mode == DrawingMode.OBB:
+                if save_shape_type == 'rotation':
                     self.manual.convert_single_ann_to_obb(ann)
+                    ann['shape_type'] = 'rotation'
                 new_ann = ann
                 self.manual.add_annotation(ann)
             elif isinstance(data, list) and len(data) > 0:
-                shape_type = 'rotation' if self.draw_area.mode == DrawingMode.OBB else 'polygon'
+                shape_type = 'rotation' if save_shape_type == 'rotation' else 'polygon'
                 ann = self.manual.build_annotation_from_polygon(
                     [data], label,
                     shape_type=shape_type,
                     image_path=self.current_image_path if shape_type == 'polygon' else None
                 )
-                if self.draw_area.mode == DrawingMode.OBB:
+                if shape_type == 'rotation':
                     self.manual.convert_single_ann_to_obb(ann)
                 new_ann = ann
                 self.manual.add_annotation(ann)
@@ -4561,9 +5049,11 @@ class AnnotationInterface(Interface):
             for ann in filtered_annotations:
                 ann['label'] = refs[0].get('label', self.current_category or 'default')
 
-                if self.draw_area.task_mode == 'obb':
+                from core.common.drawing_tools import shape_types_for
+                _task_types = set(shape_types_for(self._current_task_id()))
+                if 'rotation' in _task_types:
                     self.manual.convert_single_ann_to_obb(ann)
-                elif self.draw_area.task_mode == 'det':
+                elif 'rectangle' in _task_types:
                     self.manual.convert_single_ann_to_det(ann)
 
                 self.manual.add_annotation(ann)
@@ -4610,9 +5100,11 @@ class AnnotationInterface(Interface):
 
         res['label'] = self.current_category
 
-        if self.draw_area.task_mode == 'obb':
+        from core.common.drawing_tools import shape_types_for
+        _task_types = set(shape_types_for(self._current_task_id()))
+        if 'rotation' in _task_types:
             self.manual.convert_single_ann_to_obb(res)
-        elif self.draw_area.task_mode == 'det':
+        elif 'rectangle' in _task_types:
             self.manual.convert_single_ann_to_det(res)
 
         self._save_undo_state()
@@ -4633,96 +5125,39 @@ class AnnotationInterface(Interface):
 
     @staticmethod
     def _clear_list_widget(list_widget):
-        """清空 QListWidget，并**销毁**通过 setItemWidget 挂上去的子控件。
+        """清空列表。
 
-        Qt 语义：`takeItem()` 只把 item 从列表里摘下来，**不会销毁** itemWidget
-        —— 那些控件仍是 viewport 的子对象，会一直常驻。原先 label_list /
-        category_list 都用 `while count(): takeItem(0)` 清空，于是每次重建都泄漏
-        「每个 item 6 个控件」。实测（tests/annotation/test_label_list_leak.py，
-        20 个标注）：单次 refresh_label_list 泄漏 120 个控件，重建 30 次后
-        viewport 子控件从 120 涨到 3720 —— 而 refresh_label_list 每次切图都会
-        被调用一次，界面因此逐步变慢直到卡死。
-
-        其它列表（version_list / prompt_library_dialog / example_selection_dialog）
-        用的是 `clear()`，Qt 会连同 indexWidget 一起销毁，所以不受影响。
+        列表行已改成 ui_state.ItemState（纯数据对象，行内不创建控件），
+        因此不再需要逐行摘 itemWidget 并 deleteLater —— 直接 clear()。
+        QListWidget 与 ListState 都有 clear()，两处调用点无需区分。
         """
-        while list_widget.count() > 0:
-            item = list_widget.item(0)
-            widget = list_widget.itemWidget(item)
-            if widget is not None:
-                list_widget.removeItemWidget(item)
-                widget.setParent(None)
-                widget.deleteLater()
-            list_widget.takeItem(0)
+        list_widget.clear()
 
     def refresh_label_list(self):
-        # 重建标志：防止旧复选框销毁/新复选框创建时 stateChanged 信号干扰 hidden_indices
+        """按当前标注重建对象列表。
+
+        行由 AnnotationPanel.qml 渲染（model 走 bridge.objects），这里只维护
+        状态对象：序号、类别名与可见性，界面不再逐行拼 QWidget。
+        """
         self._is_rebuilding_labels = True
         try:
             self.label_list.blockSignals(True)
             self._clear_list_widget(self.label_list)
-            self.label_list.blockSignals(False)
-
             for i, ann in enumerate(self.draw_area.annotations):
                 label = ann.get('label', 'unknown')
-
-                item = QListWidgetItem()
+                item = ItemState(f"{i + 1}: {label}")
                 item.setData(Qt.ItemDataRole.UserRole, i)
-
-                item_widget = QWidget()
-                item_layout = QHBoxLayout(item_widget)
-                item_layout.setContentsMargins(5, 2, 5, 2)
-                item_layout.setSpacing(4)
-
-                visible_cb = CheckBox()
-                visible_cb.setChecked(i not in self.draw_area.hidden_indices)
-                visible_cb.setFixedSize(18, 18)
-                visible_cb.setProperty("annotation_idx", i)
-                visible_cb.stateChanged.connect(self.on_annotation_visibility_changed)
-                item_layout.addWidget(visible_cb)
-
-                color = self.categories.get(label, QColor(0, 255, 255))
-                if not isinstance(color, QColor):
-                    try:
-                        if isinstance(color, str):
-                            c = QColor(color)
-                            color = c if c.isValid() else QColor(0, 255, 255)
-                        elif hasattr(color, '__len__') and len(color) >= 3:
-                            color = QColor(*[int(c) for c in color[:3]])
-                        else:
-                            color = QColor(0, 255, 255)
-                    except Exception:
-                        color = QColor(0, 255, 255)
-                pixmap = QPixmap(12, 12)
-                pixmap.fill(color)
-                color_icon = QLabel()
-                color_icon.setPixmap(pixmap)
-                item_layout.addWidget(color_icon)
-
-                info_label = CaptionLabel(f"{i+1}: {label}")
-                item_layout.addWidget(info_label)
-                item_layout.addStretch(1)
-
-                refine_btn = TransparentToolButton(FIF.BRUSH)
-                refine_btn.setFixedSize(22, 22)
-                refine_btn.setToolTip("细化该标注 (C)")
-                refine_btn.setProperty("annotation_idx", i)
-                refine_btn.clicked.connect(lambda checked, idx=i: self.refine_single_annotation(idx))
-                item_layout.addWidget(refine_btn)
-
-                delete_btn = TransparentToolButton(FIF.DELETE)
-                delete_btn.setFixedSize(22, 22)
-                delete_btn.setToolTip("删除该标注")
-                delete_btn.setProperty("annotation_idx", i)
-                delete_btn.clicked.connect(lambda checked, idx=i: self.delete_annotation_by_index(idx))
-                item_layout.addWidget(delete_btn)
-
-                item.setSizeHint(item_widget.sizeHint())
-
+                item.setToolTip(f"{i + 1}: {label}")
+                item._label = label
+                item._visible = i not in self.draw_area.hidden_indices
                 self.label_list.addItem(item)
-                self.label_list.setItemWidget(item, item_widget)
         finally:
+            self.label_list.blockSignals(False)
             self._is_rebuilding_labels = False
+
+        # 对象计数与空态占位跟随列表内容（纯展示同步，不改动列表数据）
+        self._sync_object_list_hint()
+        self._qml_sync()
 
     @action("edit.save_current", description="保存当前图片的标注结果到磁盘。\n- silent: 是否静默保存（不显示提示，默认 False）\n- 非项目模式下自动识别格式并保存到 output_dir\n- 项目模式下固定使用 labelme 格式保存到 annotations/ 目录\n- 保存时同时更新 dataset_split.json 分割信息\n- 保存后刷新文件列表状态图标\n\nLabelMe JSON 格式说明：标注文件为 JSON 格式，包含 shapes 数组（每个 shape 有 label/points/bbox/shape_type）、imagePath/imageWidth/imageHeight 等字段。shape_type 可选 rectangle/polygon/obb。bbox 格式为 [x, y, width, height]，x,y 为左上角图像坐标。", category="标注", params={"silent": "bool"})
     def save_current(self, silent=False):
@@ -4768,7 +5203,8 @@ class AnnotationInterface(Interface):
         if res['status'] == 'success':
             self.annotation_cache[self.current_image_path] = copy.deepcopy(self.draw_area.annotations)
             if not silent:
-                mode_name = "分割" if task_mode == 'seg' else "检测" if task_mode == 'det' else "旋转检测"
+                from core.common.task_registry import task_registry
+                mode_name = getattr(task_registry.get(task_mode), "name", None) or str(task_mode)
                 return f"保存成功: 当前 {mode_name} 标注已保存"
             else:
                 return "success"
@@ -4837,26 +5273,23 @@ class AnnotationInterface(Interface):
         ordered_cats = list(self.categories)
 
         # 行集合与顺序都没变时只就地更新颜色/选中，**不重建**：
-        # 重建会销毁 itemWidget，单击（先于双击的 itemClicked）触发的重建会把
-        # 第二下点击连同 item 一起丢掉，导致双击重命名永远弹不出来。
+        # 重建会丢掉单击刚选中的行，导致双击重命名永远弹不出来。
         current_rows = []
         for i in range(self.category_list.count()):
             it = self.category_list.item(i)
             w = self.category_list.itemWidget(it)
             current_rows.append(w._name if w is not None else it.text())
         if current_rows == ordered_cats:
-            self.category_list.blockSignals(True)
-            try:
-                for i, cat in enumerate(ordered_cats):
-                    w = self.category_list.itemWidget(self.category_list.item(i))
-                    if w is not None:
-                        w.set_color(self.categories.get(cat))
-                if self.current_category in ordered_cats:
-                    self.category_list.setCurrentRow(ordered_cats.index(self.current_category))
-                else:
-                    self.category_list.clearSelection()
-            finally:
-                self.category_list.blockSignals(False)
+            for i, cat in enumerate(ordered_cats):
+                w = self.category_list.itemWidget(self.category_list.item(i))
+                if w is not None:
+                    w.set_color(self.categories.get(cat))
+            if self.current_category in ordered_cats:
+                self.category_list.setCurrentRow(ordered_cats.index(self.current_category))
+            else:
+                self.category_list.clearSelection()
+            self._apply_category_filter(self.category_search.text())
+            self._qml_sync()
             return
 
         self.category_list.blockSignals(True)
@@ -4864,17 +5297,21 @@ class AnnotationInterface(Interface):
             self._clear_list_widget(self.category_list)
             for cat in ordered_cats:
                 color = self.categories[cat]
-                item = QListWidgetItem()
+                item = ItemState(str(cat))
                 item.setSizeHint(QSize(0, 30))
-                self.category_list.addItem(item)
                 widget = CategoryItemWidget(cat, color)
                 widget.rename_requested.connect(self._rename_category_ui)
                 widget.delete_requested.connect(lambda name: self.remove_category(name))
+                self.category_list.addItem(item)
                 self.category_list.setItemWidget(item, widget)
                 if cat == self.current_category:
                     self.category_list.setCurrentItem(item)
         finally:
             self.category_list.blockSignals(False)
+
+        # 重建会清掉行的隐藏状态，按当前搜索词重新应用过滤，并同步空态提示
+        self._apply_category_filter(self.category_search.text())
+        self._qml_sync()
 
     @action("category.delete_category", description="删除指定的标注类别。\n- category_name：要删除的类别名称（可选），留空时弹出确认对话框\n- skip_confirm：是否跳过确认对话框（默认 False）\n- 删除类别后：从 categories 列表中移除\n- 自动移除当前图片中属于该类别的标注\n- 批量更新所有标注文件中该类别的标注\n- 如果删除的类别是 current_category，自动切换到第一个可用类别", category="标注", params={"category_name": "str", "skip_confirm": "bool"}, scope="ui")
     def remove_category(self, target=None, category_name: str = "", skip_confirm: bool = False):
@@ -4901,17 +5338,19 @@ class AnnotationInterface(Interface):
             return
 
         if not skip_confirm and not category_name:
-            w = MessageBox("删除类别", f"确定要删除类别 '{cat_to_del}' 吗？\n删除后，当前图片中属于该类别的标注将被设为 'default'。", self)
-            if not w.exec():
+            if not ask(self, '删除类别',
+                       f"确定要删除类别 '{cat_to_del}' 吗？\n"
+                       "删除后，当前图片中属于该类别的标注将被设为 'default'。",
+                       ok_text='删除', danger=True):
                 return
             from core.common.action_recorder import ActionRecorder
             recorder = ActionRecorder.instance()
             if recorder.is_recording:
                 recorder.record_step(
-                    action_name="delete_category",
-                    params={},
+                    action_name="category.delete_category",
+                    params={"category_name": cat_to_del, "skip_confirm": True},
                     description="删除类别",
-                    expected_result="弹出删除确认对话框"
+                    expected_result="类别已删除"
                 )
 
         categories, annotations, result = self.manual.remove_category(
@@ -5008,21 +5447,16 @@ class AnnotationInterface(Interface):
         if old_name not in self.categories:
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("重命名类别")
-        dialog.setMinimumWidth(300)
+        from core.common.widgets.qml_form_dialog import QmlFormDialog
 
-        layout = QVBoxLayout(dialog)
-        edit = LineEdit()
-        edit.setText(old_name)
-        edit.setPlaceholderText("输入新类别名称")
-        layout.addWidget(edit)
-        btn = PrimaryPushButton("确定")
-        btn.clicked.connect(dialog.accept)
-        layout.addWidget(btn)
-
-        if dialog.exec_():
-            new_name = edit.text().strip()
+        dialog = QmlFormDialog(
+            "重命名类别",
+            [{"key": "name", "label": "新类别名称", "value": old_name,
+              "placeholder": "输入新类别名称", "required": True}],
+            parent=self, ok_text="确定",
+            desc="重命名后当前图片与其它文件里的同类标注会一起更新")
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_name = str(dialog.values().get("name") or "").strip()
             if not new_name or new_name == old_name:
                 return
 
@@ -5037,13 +5471,9 @@ class AnnotationInterface(Interface):
                 )
 
             if new_name in self.categories:
-                from qfluentwidgets import MessageBox
-                content = f"类别 '{new_name}' 已存在。\n\n是否将 '{old_name}' 合并到 '{new_name}'？\n\n合并后，所有 '{old_name}' 的标注将变为 '{new_name}'，且 '{old_name}' 将被删除。"
-                msg_box = MessageBox('类别已存在', content, self)
-                msg_box.yesButton.setText('合并')
-                msg_box.cancelButton.setText('取消')
-
-                if not msg_box.exec():
+                content = (f"类别 '{new_name}' 已存在。是否将 '{old_name}' 合并到 '{new_name}'？"
+                           f"合并后，所有 '{old_name}' 的标注将变为 '{new_name}'，且 '{old_name}' 将被删除。")
+                if not ask(self, '类别已存在', content, ok_text='合并', danger=True):
                     return
 
                 self._merge_categories_core(old_name, new_name)
@@ -5079,22 +5509,54 @@ class AnnotationInterface(Interface):
 
     # ====== 区域: 自动标注 UI（原 batch_mixin） ======
     def _restore_custom_models_from_config(self):
-        from core.backend.core import ModelFactory
-        from core.backend.path_resolver import get_custom_models
-        # 四个角色全部恢复：旧实现只恢复 interactive/auto，于是 plain（普通
-        # 已训练模型）与 refine（细化模型）的自定义条目重启后从菜单里消失。
-        for role in ("interactive", "auto", "plain", "refine"):
-            models = get_custom_models(role)
-            for info in models:
-                ModelFactory.register_custom_model(info["name"], info["category"], info["weight_path"], role=role)
+        # 自定义模型已统一为「实例」，启动时由 core.main / core.core 的
+        # register_custom_models_from_config() 载入；这里只把失败项提示出来，
+        # 不再重复注册（重复注册会因重名被拒并产生噪声）。
+        from core.backend.core import report_custom_model_failures
+        from core.backend.model_instances import instance_store
+        failed = []
+        for item in instance_store.load():
+            failed.append({
+                "role": "/".join(item.get("roles") or []) or "plain",
+                "name": item.get("name", ""),
+                "type": item.get("type", ""),
+                "error": item.get("error", "加载失败"),
+            })
+        report_custom_model_failures(failed)
+
+    @staticmethod
+    def _effective_enabled(enabled, available):
+        """把「启用白名单」和当前可用模型对齐。
+
+        白名单存在 settings 里（enabled_<role>_models），只勾选时会切实减少
+        菜单项。但模型清单会变：插件被卸载/停用、权重搬走、换了任务类型，
+        白名单里就会留下已不存在的 id。以前这种情况会把**所有内置模型**
+        都过滤掉，只剩远端服务器的模型，看起来像「内置模型全没了」。
+        这里与当前可用集合求交集；交集为空就视为「没设过」，全显示。
+        """
+        available = list(available)
+        if enabled is None:
+            return available
+        if isinstance(enabled, str):
+            enabled = [enabled]
+        try:
+            wanted = [str(x).strip() for x in enabled if str(x).strip()]
+        except TypeError:
+            return available
+        keep = [m for m in available if m in wanted]
+        return keep or available
 
     def _rebuild_model_menu(self, menu, models, enabled, current_model, on_change, role):
         """通用重建模型选择菜单：内置/自定义模型 + enabled 过滤 + 管理入口"""
         from PySide6.QtGui import QAction
-        from core.backend.core import ModelFactory
+        from plugins.annotation.services.model_provider import models as model_facade
         menu.clear()
-        builtin = [m for m in models if m not in ModelFactory._custom_weight_paths]
-        custom = [m for m in models if m in ModelFactory._custom_weight_paths]
+        remote = model_facade.remote_of(models)
+        remote_set = set(remote)
+        local_ids = [m for m in models if m not in remote_set]
+        builtin = model_facade.builtin_of(local_ids)
+        custom = model_facade.custom_of(local_ids)
+        shown = 0
         for name in builtin:
             if enabled is not None and name not in enabled:
                 continue
@@ -5103,6 +5565,7 @@ class AnnotationInterface(Interface):
             act.setChecked(name == current_model)
             act.triggered.connect(lambda checked, n=name: on_change(model_name=n))
             menu.addAction(act)
+            shown += 1
         if custom:
             menu.addSeparator()
             for name in custom:
@@ -5111,18 +5574,70 @@ class AnnotationInterface(Interface):
                 act.setChecked(name == current_model)
                 act.triggered.connect(lambda checked, n=name: on_change(model_name=n))
                 menu.addAction(act)
+            shown += len(custom)
+        if remote:
+            # 远端模型直接列在末尾，标签自带「（服务器名·远端/离线）」，
+            # 不再插一个「远端服务器」分组标题——那会让用户以为内置模型
+            # 也被归到服务端。
+            menu.addSeparator()
+            for name in remote:
+                act = QAction(model_facade.label_of(name), self)
+                act.setCheckable(True)
+                act.setChecked(name == current_model)
+                act.triggered.connect(lambda checked, n=name: on_change(model_name=n))
+                menu.addAction(act)
+            shown += len(remote)
+        if not shown:
+            # 空菜单看起来像「功能坏了」：补一条禁用的原因说明。
+            menu.addAction(self._empty_role_model_hint(role))
         menu.addSeparator()
         act_manage = QAction("管理模型...", self)
         act_manage.triggered.connect(lambda: self._open_model_selection_dialog(role))
         menu.addAction(act_manage)
 
+    def _empty_role_model_hint(self, role):
+        """没有候选模型时的说明项（禁用）：说清是任务不匹配还是没有模型。"""
+        from PySide6.QtGui import QAction
+        task_id = ''
+        try:
+            task_id = self._current_task_id()
+        except Exception:  # noqa: BLE001
+            task_id = ''
+        task_name = task_id
+        if task_id:
+            try:
+                from core.common.task_registry import task_registry
+                task_name = task_registry.display(task_id) or task_id
+            except Exception:  # noqa: BLE001
+                task_name = task_id
+        if role == 'refine' and task_name:
+            text = '（细化模型仅用于分割任务，当前任务：%s）' % task_name
+        elif task_name:
+            text = '（当前任务无可用模型）'
+        else:
+            text = '（没有可用的模型）'
+        act = QAction(text, self)
+        act.setEnabled(False)
+        return act
+
+    @staticmethod
+    def _role_enabled_key(role_id: str) -> str:
+        """角色白名单的设置键（来自 RoleSpec.enabled_key，未声明时按历史键名回退）。"""
+        try:
+            from core import model_api
+            return model_api.role_enabled_key(role_id)
+        except Exception:  # noqa: BLE001
+            return "enabled_%s_models" % role_id
+
     def _rebuild_interactive_model_menu(self):
-        enabled = settings.get("enabled_interactive_models", None)
-        interactive_models = self.model_manager.get_interactive_models()
-        if enabled is None:
-            from core.backend.core import ModelFactory
-            enabled = [m for m in interactive_models if m not in ModelFactory._custom_weight_paths]
-            settings.set("enabled_interactive_models", enabled)
+        from plugins.annotation.services.model_provider import models
+        enabled = settings.get(self._role_enabled_key("interactive"), None)
+        interactive_models = self.model_manager.get_interactive_models(self._current_task_id())
+        local = [m for m in interactive_models if not models.remote_of([m])]
+        builtin = models.builtin_of(local)
+        # 白名单过期（指向已不存在的型号）时只在本次显示时回落成全量，
+        # 不改写用户的设置：等他重新启用对应插件，原来的选择仍然有效。
+        enabled = self._effective_enabled(enabled, builtin)
         self._rebuild_model_menu(
             self._interactive_model_menu, interactive_models, enabled,
             getattr(self, 'interactive_model_type', ''),
@@ -5130,12 +5645,12 @@ class AnnotationInterface(Interface):
         )
 
     def _rebuild_auto_model_menu(self):
-        enabled = settings.get("enabled_auto_models", None)
-        auto_models = self.model_manager.get_auto_models()
-        if enabled is None:
-            from core.backend.core import ModelFactory
-            enabled = [m for m in auto_models if m not in ModelFactory._custom_weight_paths]
-            settings.set("enabled_auto_models", enabled)
+        from plugins.annotation.services.model_provider import models
+        enabled = settings.get(self._role_enabled_key("example"), None)
+        auto_models = self.model_manager.get_auto_models(self._current_task_id())
+        local = [m for m in auto_models if not models.remote_of([m])]
+        builtin = models.builtin_of(local)
+        enabled = self._effective_enabled(enabled, builtin)
         self._rebuild_model_menu(
             self._auto_model_menu, auto_models, enabled,
             getattr(self, 'model_type', ''),
@@ -5143,11 +5658,11 @@ class AnnotationInterface(Interface):
         )
 
     def _rebuild_plain_model_menu(self):
-        enabled = settings.get("enabled_plain_models", None)
-        plain_models = self.model_manager.get_plain_models()
-        if enabled is None:
-            enabled = list(plain_models)
-            settings.set("enabled_plain_models", enabled)
+        from plugins.annotation.services.model_provider import models
+        enabled = settings.get(self._role_enabled_key("plain"), None)
+        plain_models = self.model_manager.get_plain_models(self._current_task_id())
+        local = [m for m in plain_models if not models.remote_of([m])]
+        enabled = self._effective_enabled(enabled, local)
         self._rebuild_model_menu(
             self._plain_model_menu, plain_models, enabled,
             getattr(self, 'plain_model_type', ''),
@@ -5155,13 +5670,154 @@ class AnnotationInterface(Interface):
         )
 
     def _rebuild_refine_model_menu(self):
-        from core.backend.core import ModelFactory
-        refine_models = ModelFactory.get_refine_models()
+        from plugins.annotation.services.model_provider import models
+        refine_models = models.list_refine(self._current_task_id())
         self._rebuild_model_menu(
             self._refine_model_menu, refine_models, None,
             settings.get("refine_method", "vitmatte"),
             self.on_refine_model_changed, "refine"
         )
+
+    # ---- 动态模型角色菜单 -------------------------------------------
+
+    def _role_model_ids(self, role_id: str):
+        """某角色可用的模型 id（来自 models 能力契约）。"""
+        from plugins.annotation.services.model_provider import models as model_facade
+        try:
+            task_id = self._current_task_id() if hasattr(self, "_current_task_id") else None
+            return list(model_facade.list_ids(role_id, task_id))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[AnnotationInterface] 读取角色 {role_id} 的模型失败: {exc}")
+            return []
+
+    def _append_role_model_menus(self, model_menu):
+        """为注册表里非内置的角色各加一个子菜单。"""
+        from core import model_api
+        builtin = ("interactive", "example", "plain", "refine")
+        try:
+            specs = model_api.list_roles()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[AnnotationInterface] 读取模型角色失败: {exc}")
+            return
+        for spec in specs:
+            if spec.id in builtin or spec.id in self._role_model_menus:
+                continue
+            sub = model_menu.addMenu(spec.label or spec.id)
+            self._role_model_menus[spec.id] = sub
+            sub.aboutToShow.connect(lambda rid=spec.id: self._rebuild_role_model_menu(rid))
+
+    def _rebuild_role_model_menu(self, role_id: str):
+        """重建某个动态角色子菜单（勾选状态取 settings["model_role_<role>"]）。"""
+        from PySide6.QtGui import QAction
+        from core import model_api
+        menu = getattr(self, "_role_model_menus", {}).get(role_id)
+        if menu is None:
+            return
+        menu.clear()
+        ids = self._role_model_ids(role_id)
+        spec = model_api.role_spec(role_id)
+        enabled_key = getattr(spec, "enabled_key", None) if spec else None
+        if enabled_key:
+            enabled = settings.get(enabled_key, None)
+            if enabled is not None:
+                ids = [m for m in ids if m in enabled]
+        current = settings.get("model_role_%s" % role_id, "")
+        if not ids:
+            empty = QAction("（该角色暂无可用模型）", self)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+        for name in ids:
+            label = name
+            try:
+                from plugins.annotation.services.model_provider import models as _facade
+                label = _facade.label_of(name)
+            except Exception:  # noqa: BLE001
+                label = name
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(name == current)
+            act.triggered.connect(
+                lambda checked, n=name, r=role_id: self._on_role_model_changed(r, n))
+            menu.addAction(act)
+        menu.addSeparator()
+        act_manage = QAction("管理模型...", self)
+        act_manage.triggered.connect(lambda: self._open_model_selection_dialog(role_id))
+        menu.addAction(act_manage)
+
+    def _on_role_model_changed(self, role_id: str, model_name: str):
+        """切换动态角色当前模型（不加载推理器，由消费方按需构造）。"""
+        try:
+            result = self.auto.set_model(role_id, model_name)
+        except Exception as exc:  # noqa: BLE001
+            result = f"错误: {exc}"
+        if result is not True:
+            InfoBar.warning("提示", str(result), parent=self)
+            return
+        settings.set("model_role_%s" % role_id, model_name)
+        self.status_label.setText(f"已选择 {role_id} 模型: {model_name}")
+
+    # ---- 扩展菜单（插件动作） ----------------------------------------
+
+    def _refresh_extension_actions(self):
+        """把插件注册的标注扩展动作挂到「标注」菜单末尾（没有注册就什么都不加）。"""
+        menu = self._menus.get("标注")
+        if menu is None:
+            return
+        for act in getattr(self, "_extension_action_items", None) or ():
+            try:
+                menu.removeAction(act)
+            except (RuntimeError, TypeError):
+                pass
+        self._extension_action_items = []
+        try:
+            from plugins.annotation.extension_points import actions as _actions
+            items = _actions()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[AnnotationInterface] 读取标注扩展动作失败: {exc}")
+            return
+        if not items:
+            return
+        added = [menu.addSeparator()]
+        sub_menus = {}
+        for spec in items:
+            group = (getattr(spec, "menu", "") or "").strip()
+            if not group:
+                act = self._make_extension_action(spec)
+                menu.addAction(act)
+                added.append(act)
+                continue
+            sub = sub_menus.get(group)
+            if sub is None:
+                sub = menu.addMenu(group)
+                sub_menus[group] = sub
+                added.append(sub.menuAction())
+            sub.addAction(self._make_extension_action(spec))
+        self._extension_action_items = added
+
+    def _make_extension_action(self, spec):
+        from PySide6.QtGui import QAction
+        act = QAction(spec.title, self)
+        if spec.tooltip:
+            act.setToolTip(spec.tooltip)
+        if spec.shortcut:
+            act.setShortcut(spec.shortcut)
+        if spec.enabled is not None:
+            try:
+                act.setEnabled(bool(spec.enabled()))
+            except Exception:  # noqa: BLE001
+                pass
+        act.triggered.connect(lambda checked=False, s=spec: self._run_extension_action(s))
+        return act
+
+    def _run_extension_action(self, spec):
+        try:
+            result = spec.handler()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[AnnotationExtensions] 动作 {spec.id} 执行失败: {exc}")
+            InfoBar.error("扩展动作失败", f"{spec.title}: {exc}", parent=self)
+            return
+        if isinstance(result, dict) and result.get("message"):
+            InfoBar.warning(spec.title, str(result["message"]), parent=self)
 
     def on_refine_model_changed(self, model_name: str = ""):
         if model_name:
@@ -5195,7 +5851,7 @@ class AnnotationInterface(Interface):
             # 只重建了菜单、没刷新 combo）。此时按名字切换会在 combo 里找不到
             # 目标，旧实现直接 return 一个没人显示的字符串 —— 用户看到的就是
             # "菜单里点了自定义模型，毫无反应"。这里先刷新 combo，仍找不到
-            # 就按注册表事实补进去（combo 只是视图，可用性由 ModelFactory 决定）。
+            # 就按注册表事实补进去（combo 只是视图，可用性由模型能力契约（models provider）决定）。
             if combo.findText(model_name) < 0:
                 self._refresh_model_combos()
             if combo.findText(model_name) < 0:
@@ -5323,39 +5979,33 @@ class AnnotationInterface(Interface):
     def _on_set_as_example_with_dialog(self, index: int = -1):
         if index < 0 or index >= len(self.draw_area.annotations):
             return
-        ann = self.draw_area.annotations[index]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("添加到示例库")
-        dialog.setMinimumWidth(350)
-        v_layout = QVBoxLayout(dialog)
-        v_layout.addWidget(CaptionLabel("为该示例命名 (方便后续选择):"))
-        name_edit = LineEdit()
-        name_edit.setText(f"示例_{len(self.auto.get_example_library()) + 1}")
-        v_layout.addWidget(name_edit)
-        btn_box = QHBoxLayout()
-        ok_btn = PrimaryPushButton("确定")
-        ok_btn.clicked.connect(dialog.accept)
-        btn_box.addStretch(1)
-        btn_box.addWidget(ok_btn)
-        v_layout.addLayout(btn_box)
-        if dialog.exec_():
-            name = name_edit.text().strip()
-            saved_name = self._set_as_example_core(index, name)
-            if saved_name:
-                from core.common.action_recorder import ActionRecorder
-                recorder = ActionRecorder.instance()
-                if recorder.is_recording:
-                    recorder.record_step(
-                        action_name="set_as_example",
-                        params={"index": index},
-                        description=f"设为示例(标注#{index+1})",
-                        expected_result="弹出命名对话框"
-                    )
-                InfoBar.success("示例库更新", f"已将 '{saved_name}' 添加到示例库。现在可以在批量标注时勾选使用。", parent=self)
-            else:
-                err = getattr(self.auto, "_last_example_error", "") or "标注索引无效"
-                self.auto._last_example_error = ""
-                InfoBar.error("添加到示例库失败", err, parent=self)
+        from core.common.widgets.qml_form_dialog import QmlFormDialog
+
+        default_name = f"示例_{len(self.auto.get_example_library()) + 1}"
+        dialog = QmlFormDialog(
+            "添加到示例库",
+            [{"key": "name", "label": "示例名称", "kind": "string",
+              "value": default_name, "required": True}],
+            parent=self, ok_text="确定", desc="为该示例命名（方便后续选择）")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = str(dialog.values().get("name") or "").strip()
+        saved_name = self._set_as_example_core(index, name)
+        if saved_name:
+            from core.common.action_recorder import ActionRecorder
+            recorder = ActionRecorder.instance()
+            if recorder.is_recording:
+                recorder.record_step(
+                    action_name="set_as_example",
+                    params={"index": index},
+                    description=f"设为示例(标注#{index+1})",
+                    expected_result="弹出命名对话框"
+                )
+            InfoBar.success("示例库更新", f"已将 '{saved_name}' 添加到示例库。现在可以在批量标注时勾选使用。", parent=self)
+        else:
+            err = getattr(self.auto, "_last_example_error", "") or "标注索引无效"
+            self.auto._last_example_error = ""
+            InfoBar.error("添加到示例库失败", err, parent=self)
 
     def on_example_mode_changed(self, checked):
         self.example_mode_enabled = checked
@@ -5405,8 +6055,8 @@ class AnnotationInterface(Interface):
     def set_rule(self, key: str, value: str):
         return self.auto.set_rule(key, value)
 
-    @action("resource.open_example_library", description="打开示例库管理对话框。\n- 查看和管理支持集示例库\n- 前提条件：示例库非空（需先用 set_as_example 添加示例）\n- 在对话框中可选择示例用于批量标注", category="自动标注")
     def open_example_library_manager(self):
+        """打开示例库管理对话框（纯界面弹窗，不注册为 action）。"""
         library = self.auto.get_example_library()
         if not library:
             InfoBar.info("提示", "当前示例库为空，请先添加示例。", parent=self)
@@ -5439,8 +6089,8 @@ class AnnotationInterface(Interface):
             return ", ".join(selected_prompts)
         return ""
 
-    @action("resource.open_prompt_library", description="打开提示词管理对话框。\n- 查看、添加和编辑提示词\n- 提示词用于 batch.one_click_by_current(mode='text') 自动标注\n- 编辑后自动保存到项目设置", category="自动标注")
     def open_prompt_library_manager(self):
+        """打开提示词管理对话框（纯界面弹窗，不注册为 action）。"""
         if self.prompt_library is None:
             self.prompt_library = []
 
@@ -5450,8 +6100,8 @@ class AnnotationInterface(Interface):
             self.save_prompt_library()
             InfoBar.success("提示词库已保存", f"已保存 {len(self.prompt_library)} 个提示词", parent=self)
 
-    @action("resource.open_rule_config", description="打开规则配置对话框。\n- 配置自动标注的规则和参数\n- 规则包括文本提示词等配置\n- 保存后自动应用新规则", category="自动标注")
     def open_rule_config(self):
+        """打开规则配置对话框（纯界面弹窗，不注册为 action）。"""
         if not hasattr(self, 'current_project_rules'):
             return "错误: 未加载项目规则配置"
         rule_dialog = RuleConfigDialog(self, initial_rules=self.current_project_rules)
@@ -5465,9 +6115,14 @@ class AnnotationInterface(Interface):
                 self.add_prompt(rules['text'])
             InfoBar.success("规则已保存", "规则配置已成功保存", parent=self)
 
-    @action("batch.one_click_annotate", description="一键标注入口，显示标注操作菜单。\n- 展示包含示例库管理、提示词管理、规则配置等功能的菜单\n- 需要先打开图片目录\n- 无图片时提示打开目录", category="自动标注")
     @Slot()
+    @_menu_guard
     def on_one_click_clicked(self):
+        """「一键标注」按钮的下拉菜单（纯界面弹菜单，不注册为 action）。
+
+        菜单项自身都有对应操作：batch.one_click_by_all / batch.one_click_by_current /
+        set_as_example / batch.add_prompt / batch.set_rule，agent 直接调这些即可。
+        """
         if not self.image_files:
             InfoBar.warning("提示", "请先打开包含图片的目录", parent=self)
             return "错误: 请先打开包含图片的目录"
@@ -5531,6 +6186,34 @@ class AnnotationInterface(Interface):
         model_curr_action.triggered.connect(lambda: self.one_click_by_current("model"))
         menu.addAction(model_curr_action)
 
+        # 其它插件贡献的消费点（如 promptgen=看图生成提示词、wevision.count）动态列出来，
+        # 新增模型能力后菜单自动出现，不需要改这里。
+        try:
+            extra_consumers = [
+                item for item in (self.auto.list_consumers().get("consumers") or [])
+                if item.get("id") not in ("text", "model", "example")
+            ]
+        except Exception as e:
+            print(f"[AnnotationInterface] 读取标注消费点失败: {e}")
+            extra_consumers = []
+        if extra_consumers:
+            menu.addSeparator()
+            more_menu = menu.addMenu("更多标注模式")
+            for item in extra_consumers:
+                cid = item.get("id") or ""
+                if not cid:
+                    continue
+                label = item.get("label") or cid
+                if not item.get("available", True):
+                    reason = item.get("reason") or ""
+                    disabled = more_menu.addAction(f"{label}（不可用：{reason}）" if reason else f"{label}（不可用）")
+                    disabled.setEnabled(False)
+                    continue
+                act_current = more_menu.addAction(f"{label}：标注当前图片")
+                act_current.triggered.connect(lambda _=False, m=cid: self.one_click_by_current(m))
+                act_all = more_menu.addAction(f"{label}：标注全部图片")
+                act_all.triggered.connect(lambda _=False, m=cid: self.one_click_by_all(m))
+
         menu.addSeparator()
 
         fit_check_action = Action(FIF.SEARCH, "检查当前图片标注贴合度")
@@ -5539,9 +6222,12 @@ class AnnotationInterface(Interface):
 
         menu.exec(QCursor.pos())
 
-    @action("batch.one_click_by_all_ui", description="按模式对全部图片进行批量自动标注（**立即返回，任务在后台线程执行**）。\n- mode: 标注模式，text=基于文本 / example=基于示例 / model=基于普通模型\n- text: mode=text 时的描述文本（可选），留空则使用提示词库中选中的提示词\n- 本方法只负责启动：返回「已在后台开始」。进度由进度对话框展示，完成/取消由界面提示\n- 需要**同步拿到处理结果**（processed/total/errors）时请用 service 层的 batch.one_click_by_all\n- 已有批量在跑时返回错误，不会并发执行", category="自动标注", params={"mode": "str", "text": "str"}, scope="ui")
-    def one_click_by_all(self, mode: str = "", text: str = "", selected_examples: list = None):
+    def one_click_by_all(self, mode: str = "", text: str = "", selected_examples: list = None,
+                         model: str = None):
         """UI 包装：把批量标注交给**后台线程**执行并立即返回。
+
+        不作为 action 暴露：数据变更由 annotation:annotations_changed 事件自动刷新界面，
+        Agent 侧用 service 层的 batch.one_click_by_all 即可，无需再有一份界面包装。
 
         刻意不再同步执行：批量可能是成百上千张图，同步跑就必须靠 processEvents
         才能重绘进度条、让取消按钮可点，而那会在状态变更处理器内部重入事件循环
@@ -5564,7 +6250,7 @@ class AnnotationInterface(Interface):
         total = len(self.manual.image_files or [])
         started = self._batch_runner.start(
             lambda: self.auto.one_click_by_all(
-                mode=mode, text=text, selected_examples=selected_examples),
+                mode=mode, text=text, selected_examples=selected_examples, model=model),
             on_result=self._on_batch_job_finished,
             on_error=self._on_batch_job_failed,
         )
@@ -5575,6 +6261,13 @@ class AnnotationInterface(Interface):
     def _on_batch_job_finished(self, result):
         """批量任务结束（GUI 线程）：刷新类别状态并提示结果。"""
         self._batch_result = result
+        if isinstance(result, dict) and result.get("status") == "success":
+            self._emit_annotation_hook("annotation_finished", {
+                "mode": result.get("mode", ""),
+                "image_path": "",
+                "added": result.get("processed", 0),
+                "source": "one_click_by_all",
+            })
         try:
             self._refresh_category_state()
         except Exception as e:
@@ -5602,9 +6295,12 @@ class AnnotationInterface(Interface):
         print(f"[AnnotationInterface] 批量标注异常: {message}")
         InfoBar.error("批量标注失败", message, parent=self)
 
-    @action("batch.one_click_by_current_ui", description="按模式对当前图片进行自动标注并刷新画布。\n- mode: 标注模式，text=基于文本 / example=基于示例 / model=基于普通模型\n- text: mode=text 时的描述文本，留空则使用提示词库中选中的提示词\n- 数据由 service 层写入磁盘，成功后自动重载并刷新画布/列表/类别", category="自动标注", params={"mode": "str", "text": "str"}, scope="ui")
-    def one_click_by_current(self, mode: str = "", text: str = ""):
-        """UI 包装：调用 service 层 one_click_by_current 后通过 refresh_view 刷新界面。"""
+    def one_click_by_current(self, mode: str = "", text: str = "", model: str = None):
+        """UI 包装：调用 service 层 one_click_by_current 后通过 refresh_view 刷新界面。
+
+        不作为 action 暴露：刷新由 annotations_changed 事件驱动，
+        Agent 侧直接用 service 层的 batch.one_click_by_current。
+        """
         mode = (mode or "").strip()
         self.status_label.setText("正在自动标注当前图片...")
 
@@ -5612,6 +6308,7 @@ class AnnotationInterface(Interface):
             mode=mode, text=text,
             reference_annotation=self.reference_annotation,
             task_mode=self.draw_area.task_mode,
+            model=model,
         )
 
         if res['status'] != 'success':
@@ -5644,11 +6341,18 @@ class AnnotationInterface(Interface):
             else:
                 self.status_label.setText(f"已添加 {added} 个新标注")
 
-    @action("manual.fit_check_current_ui",
-            description="检查当前图片所有标注框与实际目标轮廓的贴合度，弹窗提示概览并允许选择将标注替换为 hybrid 分割结果。\n- 小目标（max(w,h)<30）使用超分+经典CV前景提取，中大目标使用SAM2交互分割\n- 检查完成后弹出对话框，用户可勾选要替换的标注并应用，替换后自动保存并刷新画布",
-            category="标注", scope="ui")
+        self._emit_annotation_hook("annotation_finished", {
+            "mode": mode,
+            "image_path": self.current_image_path or "",
+            "added": added,
+            "source": "one_click_by_current",
+        })
+
     def fit_check_current_ui(self):
-        """UI 包装：调用 service 层贴合度检查，弹窗汇总结果并支持应用 hybrid 结果替换标注。"""
+        """贴合度检查的界面入口：调 service 层 manual.fit_check_current，弹窗汇总并支持应用结果。
+
+        不注册为 action：弹窗属于界面行为，agent 直接用 manual.fit_check_current 拿结构化结果。
+        """
         if not self.current_image_path:
             InfoBar.warning("提示", "请先打开图片目录并选择图片", parent=self)
             return "错误: 请先打开图片目录并选择图片"
@@ -5729,17 +6433,31 @@ class AnnotationInterface(Interface):
     def list_builtin_models(self, role: str = ""):
         return self.auto.list_builtin_models(role)
 
-    def add_custom_model(self, name: str, category: str, weight_path: str, role: str = "auto"):
-        result = self.auto.add_custom_model(name, category, weight_path, role)
+    def _rebuild_model_menu_for_role(self, role: str):
+        """按角色重建对应模型菜单（内置四类走历史方法，插件角色走动态菜单）。
+
+        角色 id 先做规范化（auto → example），避免同一个角色两条路径；
+        未在历史映射里的角色一律交给 _rebuild_role_model_menu。
+        """
+        from core.backend.models.registry import canonical_role
+
+        rid = canonical_role(role or "")
         rebuild_map = {
             "interactive": "_rebuild_interactive_model_menu",
-            "auto": "_rebuild_auto_model_menu",
+            "example": "_rebuild_auto_model_menu",
             "plain": "_rebuild_plain_model_menu",
             "refine": "_rebuild_refine_model_menu",
         }
-        rebuild_method = rebuild_map.get(role)
-        if rebuild_method and hasattr(self, rebuild_method):
-            getattr(self, rebuild_method)()
+        method = rebuild_map.get(rid) or rebuild_map.get((role or "").strip())
+        if method and hasattr(self, method):
+            getattr(self, method)()
+            return
+        if hasattr(self, "_rebuild_role_model_menu"):
+            self._rebuild_role_model_menu(rid)
+
+    def add_custom_model(self, name: str, category: str, weight_path: str, role: str = "auto"):
+        result = self.auto.add_custom_model(name, category, weight_path, role)
+        self._rebuild_model_menu_for_role(role)
         # 菜单与隐藏 combo 必须一起刷新：只重建菜单时按名字切换会在 combo 里
         # findText 失败，新加的模型依旧点不动。
         if hasattr(self, "_refresh_model_combos"):
@@ -5748,15 +6466,7 @@ class AnnotationInterface(Interface):
 
     def remove_custom_model(self, name: str, role: str = "auto"):
         result = self.auto.remove_custom_model(name, role)
-        rebuild_map = {
-            "interactive": "_rebuild_interactive_model_menu",
-            "auto": "_rebuild_auto_model_menu",
-            "plain": "_rebuild_plain_model_menu",
-            "refine": "_rebuild_refine_model_menu",
-        }
-        rebuild_method = rebuild_map.get(role)
-        if rebuild_method and hasattr(self, rebuild_method):
-            getattr(self, rebuild_method)()
+        self._rebuild_model_menu_for_role(role)
         if hasattr(self, "_refresh_model_combos"):
             self._refresh_model_combos()
         return result

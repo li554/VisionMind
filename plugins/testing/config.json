@@ -1,0 +1,30 @@
+[
+  {
+    "key": "test_wait_after_action",
+    "title": "步骤后等待（毫秒）",
+    "type": "int",
+    "min": 0,
+    "max": 5000,
+    "default": 200,
+    "value": 200,
+    "description": "每一步动作执行后等待多久再继续；界面渲染慢或动作耗时长时可以调大，单个步骤仍可用自己的 wait_after 覆盖。"
+  },
+  {
+    "key": "test_fail_on_error",
+    "title": "失败即停",
+    "type": "bool",
+    "default": false,
+    "value": false,
+    "description": "打开后某个步骤失败就立即终止当前流程；关闭则继续跑完剩余步骤，最后统一报失败数。"
+  },
+  {
+    "key": "test_log_rows",
+    "title": "日志保留行数",
+    "type": "int",
+    "min": 50,
+    "max": 5000,
+    "default": 400,
+    "value": 400,
+    "description": "运行日志面板最多保留的条数，超出后丢弃最早的记录；行数越多越占内存。"
+  }
+]

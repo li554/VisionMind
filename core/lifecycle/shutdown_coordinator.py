@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ShutdownCoordinator — 在 Qt 对象树析构之前，按 LIFO 顺序排空后台工作。
 
 为什么必须有它：本项目的关闭链路原本是
@@ -119,6 +119,13 @@ class ShutdownCoordinator(QObject):
 
         self._shutting_down = True
         _set_dispatcher_shutdown(True)
+        # 关闭期禁用事件泵：自动化测试的 processEvents 循环若还在跑，会把已析构
+        # 页面的待处理事件再分发一遍（PySide6 下就是访问冲突闪退）。
+        try:
+            from core.common.builtin_actions import set_event_pump_enabled
+            set_event_pump_enabled(False)
+        except Exception:  # noqa: BLE001
+            pass
 
         results: List[Tuple[str, bool, float]] = []
         deadline = time.perf_counter() + max(0, int(total_ms)) / 1000.0

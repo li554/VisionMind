@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """多模态图片编解码与引用解析(纯数据,机制 A/B 共用)。
 
 - ImageCodec: 图片压缩、缩放、ROI 裁剪、标注叠加渲染、base64 编码
@@ -119,6 +119,8 @@ class ImageCodec:
         Agent 从图中读到的刻度即原图像素坐标，可直接用于 bbox，避免把显示尺寸
         与真实尺寸混淆。
         """
+        import cv2
+
         h, w = img.shape[:2]
         scale = 1.0
         longest = max(h, w)

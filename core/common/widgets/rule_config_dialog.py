@@ -1,11 +1,11 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import traceback
 
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout
-from qfluentwidgets import (PrimaryPushButton, PushButton, CaptionLabel,
-                            LineEdit, SpinBox, DoubleSpinBox, ComboBox, CheckBox,
-                            InfoBar)
+from core.common.widgets.compat import (CaptionLabel, CheckBox, ComboBox,
+                                        DoubleSpinBox, InfoBar, LineEdit,
+                                        PrimaryPushButton, PushButton, SpinBox)
 
 from core.common.settings import settings
 from core.common.widgets.base import BaseDialog

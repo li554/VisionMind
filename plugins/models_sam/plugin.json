@@ -1,0 +1,128 @@
+{
+  "id": "models_sam",
+  "name": "模型：SAM（PyTorch）",
+  "description": "Meta 官方 SAM ViT-B/L/H 交互式分割（Apache-2.0 官方推理，不打包权重）",
+  "order": 63,
+  "version": "1.0.0",
+  "icon": "ROBOT",
+  "loadPriority": 10,
+  "pluginApiVersion": 3,
+  "requires": [
+    "capability:models"
+  ],
+  "contributes": {
+    "models": [
+      {
+        "id": "sam_b",
+        "name": "SAM ViT-B",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg"
+        ],
+        "category": "sam",
+        "familyTokens": [
+          "sam"
+        ],
+        "class": "@model.py:SAMWrapper",
+        "imgSize": 640,
+        "weightPathKey": "sam_b_path",
+        "catalog": {
+          "name": "SAM ViT-B（官方 PyTorch）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "Meta 官方 SAM ViT-B 模型（Apache-2.0），需安装 segment-anything 官方包；权重从 Meta 官方链接下载，不随软件分发。",
+          "files": [
+            {
+              "filename": "sam_vit_b_01ec64.pth",
+              "target": "weights/sam/sam_vit_b_01ec64.pth",
+              "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
+              "size_bytes": 375042383
+            }
+          ],
+          "requires": {
+            "module": "segment_anything",
+            "module_label": "官方 segment-anything"
+          }
+        }
+      },
+      {
+        "id": "sam_l",
+        "name": "SAM ViT-L",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg"
+        ],
+        "category": "sam",
+        "familyTokens": [
+          "sam"
+        ],
+        "class": "@model.py:SAMWrapper",
+        "imgSize": 640,
+        "weightPathKey": "sam_l_path",
+        "catalog": {
+          "name": "SAM ViT-L（官方 PyTorch）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "Meta 官方 SAM ViT-L 模型（Apache-2.0），需安装 segment-anything 官方包；权重从 Meta 官方链接下载，不随软件分发。",
+          "files": [
+            {
+              "filename": "sam_vit_l_0b3195.pth",
+              "target": "weights/sam/sam_vit_l_0b3195.pth",
+              "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth",
+              "size_bytes": 1249524607
+            }
+          ],
+          "requires": {
+            "module": "segment_anything",
+            "module_label": "官方 segment-anything"
+          }
+        }
+      },
+      {
+        "id": "sam_h",
+        "name": "SAM ViT-H",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg"
+        ],
+        "category": "sam",
+        "familyTokens": [
+          "sam"
+        ],
+        "class": "@model.py:SAMWrapper",
+        "imgSize": 640,
+        "weightPathKey": "sam_vit_h_path",
+        "catalog": {
+          "name": "SAM ViT-H（官方 PyTorch）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "Meta 官方 SAM ViT-H 模型（Apache-2.0，约 2.4 GB），需安装 segment-anything 官方包；权重从 Meta 官方链接下载，不随软件分发。",
+          "files": [
+            {
+              "filename": "sam_vit_h_4b8939.pth",
+              "target": "weights/sam/sam_vit_h_4b8939.pth",
+              "url": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth",
+              "size_bytes": 2564550879
+            }
+          ],
+          "requires": {
+            "module": "segment_anything",
+            "module_label": "官方 segment-anything"
+          }
+        }
+      }
+    ]
+  }
+}

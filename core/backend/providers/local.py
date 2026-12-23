@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """本地推理 provider（packaging-plan.md P6）
 
 直接委托 core.backend.unified_inference（原实现），行为零变化：

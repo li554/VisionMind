@@ -1,9 +1,8 @@
 # VisionMind
 
-**Agent 驱动的工业级图像标注软件 · 基于 PySide6 + QFluentWidgets + LLM**
+**Agent 驱动的工业级图像标注软件 · 基于 PySide6 + QML + LLM**
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
-[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)]()
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)]()
 [![PySide6](https://img.shields.io/badge/PySide6-Qt6-green)]()
 
@@ -11,7 +10,7 @@
 
 ## 项目简介 / Overview
 
-VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对话式智能体，用自然语言即可驱动全部标注操作——"说话即标注"。意图分析自动匹配操作，`@action` 动作体系全量暴露为 LLM 工具（Tool Call），支持多模态读图（原图 / ROI 裁剪 / 标注叠加），并结合 SAM 系列交互式分割与 YOLO 检测模型，提供从手动标注到 AI 辅助标注、从数据管理到模型推理的完整工作流。插件化架构设计，所有能力可扩展、可测试、可被 Agent 调用。
+VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对话式智能体，用自然语言即可驱动全部标注操作——"说话即标注"。意图分析自动匹配操作，`@action` 动作体系全量暴露为 LLM 工具（Tool Call），支持多模态读图（原图 / ROI 裁剪 / 标注叠加），并结合官方 SAM / SAM 2 / SAM 3 分割与 ONNX 模型推理，提供从手动标注到 AI 辅助标注、从数据管理到模型推理的完整工作流。自有代码采用 MIT 许可，不捆绑模型权重；插件化架构让能力可扩展、可测试、可被 Agent 调用。
 
 <video src="docs/videos/01-agent-demo.mp4" controls width="960"></video>
 
@@ -37,17 +36,19 @@ VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对�
 
 - 旋转矩形（OBB）
 
-- SAM 交互式分割（点击/框选提示）：SAM / SAM2 / HQ-SAM
+- SAM 交互式分割（点击/框选提示）：官方 SAM / SAM2（需自行安装官方推理包并准备权重）
 
 ### AI 辅助标注
 
-- 示例分割与文本引导分割（示例模型）：SAM3 概念分割、YOLOE-26 / yolo26e 开放词汇分割
+- 示例分割与文本引导分割（可选官方模型）：SAM 3 概念分割、SAM 2 多掩码交互式分割、SAM 框/点提示分割
 
 - 基于示例的少样本标注（Few-Shot）
 
 - 文本引导标注（Text-Guided）
 
-- YOLOv8 自动检测标注（普通模型需自行注册）
+- ONNX 模型推理（内置 ONNX Runtime，可用于支持检测/分割的 ONNX 权重）
+
+- 多任务示范模型 WeViSion（`models_wevision`，text / understand 角色，推理需安装 `wevisone_vl`）
 
 ### 多格式支持
 
@@ -93,6 +94,8 @@ VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对�
 
 - 意图分析悬浮球：常驻状态提示与快捷操作入口
 
+- 界面知识自动扫描：按钮、菜单、导航、对话框与快捷键自动入库（`ui_scanner` / `dialog_scan` / `shortcut_scan`），Agent 通过 `ui.search` / `ui.describe` / `ui.dialog_steps` 查询
+
 ### 插件系统
 
 - 完整的插件开发框架（`IPlugin` 接口 + `PluginContext` 上下文）
@@ -103,13 +106,32 @@ VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对�
 
 - `ActionRegistry` 统一注册与调用插件动作
 
+- 13 类贡献点（`plugin.json` 的 `contributes`），含 `uiGuide` 声明与插件页面可扫描性门禁
+
 ### 自动化测试
 
 - 基于 `TestEngine` 的 UI 自动化测试框架
 
 - JSON 配置驱动的测试场景
 
+- 七层全量测试工具链（单测 / 配置校验 / 场景回放 / 界面知识问答 / 一致性 / 对话扩展 / 工具检索）
+
 - `@action` 装饰器注册可测试动作
+
+### 界面外观（QML + shadcn）
+
+- 全部页面（项目大厅、版本管理、图像质检、自动化测试、模型管理、系统设置、标注界面、Agent 对话侧栏）都由 QML 绘制，
+  组件来自仓库内置的 `core/qml/Shadcn`（shadcn 风格）与 `core/qml/LucideIcons`（图标），深/浅色跟随主题
+
+- 页面类只保留业务（动作、信号、服务），界面结构与样式全部在 QML 里，通过 `*Bridge` 读写；
+  旧的 QWidget 页面实现与 `VISIONMIND_*_UI=widget` 回退开关已全部移除
+
+- 界面不再依赖 qfluentwidgets：主题由 `core/common/theme_manager.py` 管理，旧控件名由
+  `core/common/widgets/compat.py` 提供原生替身；标注画布 `DrawingWidget` 仍是 QWidget（画布用 QML 重写没有收益）
+
+- Agent 侧栏走 QML（`core/agent/qml/`）；旧 WebEngine 版 `core/agent/webui/` 已移除
+
+- QML 模块路径可用 `VISIONMIND_QML_IMPORTS` 覆盖
 
 ***
 
@@ -118,11 +140,12 @@ VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对�
 | 类别       | 技术                             |
 | -------- | ------------------------------ |
 | UI 框架    | PySide6 (Qt6)                  |
-| 组件库      | QFluentWidgets (Fluent Design) |
-| 交互式分割    | SAM / SAM2 / HQ-SAM            |
-| 示例/文本引导分割 | SAM3 / YOLOE-26               |
-| 检测模型     | YOLOv8                          |
-| 模型部署     | ONNX Runtime                   |
+| 界面层      | QML（Qt Quick）+ 内置 Shadcn 组件 |
+| 交互式分割    | 官方 SAM / SAM 2（可选 Meta 包）     |
+| 示例/文本引导分割 | 官方 SAM 3（可选 Meta 包）          |
+| 检测/分割模型  | ONNX Runtime（插件扩展 / 自带权重）   |
+| 多任务模型    | WeViSion（需 `wevisone_vl`）       |
+| 模型部署     | ONNX Runtime / PyTorch         |
 | 大语言模型    | OpenAI 兼容接口（多模型可配）             |
 | Agent 架构 | Tool Call 工具调用 / 意图分析 / 多模态消息  |
 | 编程语言     | Python 3.10+                   |
@@ -134,42 +157,70 @@ VisionMind 是一款 **Agent 驱动的工业级图像标注软件**：内置对�
 ```
 VisionMind/
 ├── core/                        # 核心框架
-│   ├── backend/                 # AI 后端
-│   │   ├── autoannotation/      # 自动标注引擎
-│   │   │   ├── formats/         # 标注格式（LabelMe/COCO/VOC/YOLO/SA1B/Mask）
-│   │   │   └── models/          # 模型封装（SAM/SAM2/SAM3/HQ-SAM/YOLOv8/YOLOE）
-│   │   └── ...                    # AI 后端扩展
+│   ├── backend/                 # AI 后端基础
+│   │   ├── formats/             # 标注格式（LabelMe/COCO/VOC/YOLO/SA1B/Mask）
+│   │   ├── models/              # 模型基类与结果容器（ModelOutput 等）
+│   │   └── providers/           # 推理后端（本地/远端）
 │   ├── agent/                     # AI 智能体
-│   │   ├── agent_dialog.py        # 对话侧栏（会话/流式/工具调用展示）
+│   │   ├── qml_sidebar.py         # 对话侧栏（QML）
+│   │   ├── sidebar_core.py        # 对话侧栏状态与桥接逻辑
+│   │   ├── qml/                   # 对话侧栏 QML 组件
 │   │   ├── visionmind_agent.py    # LLM 智能体（意图分析 + 工具调用循环）
 │   │   ├── multimodal.py          # 多模态编解码（读图/ROI/标注叠加）
+│   │   ├── ui_index.py / ui_merge.py  # 界面知识索引与四来源合并
+│   │   ├── tool_index.py / tool_strategy.py  # Agent 工具索引与分层暴露
 │   │   ├── tools/                 # Agent 工具（状态/读图/Python 沙箱/提示词）
 │   │   └── ...
 │   ├── common/                  # 公共组件
 │   │   ├── widgets/             # 通用控件（绘图/示例选择/规则配置/参数调节）
 │   │   ├── action_registry.py   # 动作注册中心
 │   │   ├── test_engine.py       # 自动化测试引擎
+│   │   ├── ui_scanner.py / dialog_scan.py / shortcut_scan.py  # 界面/对话框/快捷键扫描
+│   │   ├── ui_guide.py / ui_guide_service.py  # 界面知识声明与查询服务
 │   │   ├── settings.py          # 全局设置
 │   │   └── ...
 │   ├── service/                 # 服务层（项目/数据集）
-│   ├── view/                    # 核心界面
+│   ├── view/                    # 核心界面（模型管理、系统配置、主壳）
+│   ├── qml_support/             # QML 页面宿主/主题/截图支持
+│   ├── mcp/                     # MCP 桥接
+│   ├── qml/                     # 内置 Shadcn 组件与 Lucide 图标
+│   ├── corecoder/               # Agent 内核（工具调用循环/上下文压缩）
+│   ├── lifecycle/               # 退出协调
+│   ├── server/                  # 远端推理服务端（core/server/run.py 入口）
 │   ├── event_bus.py             # 事件总线
+│   ├── plugin_api.py            # 插件协议与 manifest 校验
+│   ├── plugin_registry.py       # 13 类贡献点登记
+│   ├── plugin_pack.py           # plugin.vm 打包/校验/安装
+│   ├── extension_points.py      # 标注消费点/扩展点
 │   ├── plugin_manager.py        # 插件管理器
 │   ├── main_window.py           # 主窗口
 │   └── main.py                  # 启动入口
-├── plugins/                     # 插件目录
+├── plugins/                     # 插件目录（内置与用户安装统一在此）
 │   ├── annotation/              # 手动标注
+│   ├── annotation_formats/      # 标注格式导入导出
 │   ├── dashboard/               # 项目大厅
 │   ├── version/                 # 版本管理
+│   ├── testing/                 # 自动化测试（编辑器 / 录制 / 回放）
+│   ├── quality/                 # 图像质检（教程示例）
+│   ├── hello_demo/              # 最小 Hello 示例（教程示例）
+│   ├── example_model/           # 模型插件示例
+│   ├── example_task/            # 任务类型插件示例
+│   ├── models_sam/ / models_sam2/ / models_sam_onnx/ / models_sam3/ / models_refine/  # SAM 系列模型插件
+│   ├── models_wevision/         # WeViSion 多任务示范模型
+│   ├── .backup/                 # 安装或升级前的旧版本备份
 │   └── ...                      # 更多插件陆续开放（系统配置为核心内置模块）
-├── config/                      # 测试流程配置
+├── config/                      # 测试场景（scenario_*.json）；插件启停与来源在 core/plugins.json
+├── outputs/                     # 运行时输出（sessions / logs / states）
 ├── resources/                   # 资源文件（图标、主题、示例、配方）
-├── scripts/                     # 辅助脚本（对话/回放流程汇总）
+├── scripts/                     # 辅助脚本（run_dialog.py / run_replay.py）
 └── docs/                        # 文档
 ```
 
-> 默认项目数据目录为 `D:\VisionMindProjects`（可用环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖）。
-> `external/`（视频工程、安装器、推理服务等外围项目）、`docs/not-exposed/`、`tests/` 不随主仓库发布。
+> 默认项目数据目录为当前用户数据目录下的 `projects/`（可用环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖，旧目录 `D:\VisionMindProjects` 只读保留并提示手动迁移，不会自动搬动）。
+> 运行时输出统一在 `outputs/`：`sessions`（Agent 会话、`agent.test_action` / `agent.review` 报告、对话与回放汇总 JSON）、
+> `logs`（`crash_log_*.txt`、`mcp_core.log`）、`states`（`first_run.json`、`mcp_core.json`）。开发期临时产物放
+> `external/tmp/`（例如流程测试项目 `external/tmp/flowtests/projects`）。
+> `external/`（视频工程、安装器、插件包等外围项目）、`docs/not-exposed/`、`tests/` 不随主仓库发布。
 
 ***
 
@@ -198,15 +249,37 @@ conda activate visionmind
 pip install -r requirements.txt
 ```
 
+可选依赖（按需安装）：`pip install libllie` 启用「增强图」显示；未安装时该功能自动降级，不影响其它功能。
+
 ### 启动
 
 ```bash
 # 启动主程序
 python -m core.main
 
-# 以自动化测试模式启动
-python -m core.main --test test_annotation.json
+# 以自动化测试模式启动（配置在 config/ 下）
+python -m core.main --test scenario_annotation.json
 ```
+
+远端推理服务端（可选，独立进程，不依赖 Qt）：
+
+```bash
+pip install -r core/server/requirements-server.txt
+python core/server.py --core-config core/core.json \
+    --host 0.0.0.0 --port 8000 --token xxx
+```
+
+客户端在「设置 → 远程服务器」里登记这台机器的地址并点「刷新」，模型菜单就会出现它提供的模型；
+服务端装了新插件后客户端刷新即可看到，客户端本身不需要改配置。服务端就在本机时，
+直接点同一张卡片上的「启动本机服务器」，会在本机拉起 `core/server` 并自动登记地址。
+
+> 远端模型**只在本机本次运行确认服务器在线后**才出现在菜单和「模型管理 → 云端推理」里：
+> 磁盘上的目录缓存只是上次看到的快照，不会让已停掉的服务器继续挂出模型。内置模型（含插件
+> 自带权重的型号，例如 `models_wevision` 的权重目录）永远是本地模型，不需要任何服务端。
+
+模型菜单里内置模型和远端模型是**并列**的：菜单只对内置型号应用「管理模型…」里的启用白名单，
+远端模型单独列在末尾并标注服务器名。如果白名单里存着已经卸载/停用的型号（插件关了、权重搬走），
+菜单会自动回退成显示当前全部内置模型，不会出现「开了服务器之后一个内置模型都看不到」。
 
 ***
 
@@ -261,7 +334,7 @@ class IPlugin(ABC):
 
     @staticmethod
     @abstractmethod
-    def plugin_icon() -> str: ...    # FluentIcon 名称
+    def plugin_icon() -> str: ...    # 图标名（core/common/icons.py 的 AppIcon）
 
     @abstractmethod
     def on_load(self, ctx: PluginContext): ...   # 加载回调
@@ -270,7 +343,8 @@ class IPlugin(ABC):
     def on_unload(self, ctx: PluginContext): ... # 卸载回调
 ```
 
-> 详细的插件开发指南请参考 [插件开发文档](docs/action_reference.md) 和项目内嵌的插件开发 Skill。
+> 详细的插件开发指南请参考 [插件开发教程](docs/plugin-tutorial/README.md)、
+> [插件协议：贡献点](docs/architecture/visionmind/03-contribution-points.md) 和项目内嵌 Skill（`visionmind-plugin-guide`）。
 
 ***
 
@@ -280,14 +354,14 @@ class IPlugin(ABC):
 
 1. **创建项目** — 在项目大厅（Dashboard）中新建项目，导入图像数据
 2. **选择标注模式** — 矩形框 / 多边形 / OBB / SAM 交互式分割
-3. **标注与编辑** — 手动标注或使用 AI 辅助（SAM 点击分割、YOLO 自动检测）
+3. **标注与编辑** — 手动标注或使用 AI 辅助（官方 SAM 点击/框分割、SAM 3 文本提示或 ONNX 模型推理）
 4. **导出结果** — 支持 LabelMe / COCO / VOC / YOLO / SA1B / Mask 多格式导出
 
 ### AI 辅助标注
 
-- **交互式分割**：在图像上点击目标区域，SAM / SAM2 / HQ-SAM 自动生成分割掩码
+- **交互式分割**：安装官方 Meta 包后，SAM / SAM 2 在点击或框提示下自动生成掩码
 
-- **示例分割与文本引导分割**：以示例框或自然语言概念提示，SAM3 / YOLOE-26 分割出全部同类目标
+- **示例分割与文本引导分割**：SAM 3 支持框/几何示例与自然语言概念提示（权重需自行从 Meta 申请下载）
 
 - **少样本标注**：提供示例图像，模型自动学习并标注相似目标
 
@@ -311,21 +385,35 @@ class IPlugin(ABC):
 
 ### 自动化测试
 
-编写 JSON 测试配置，启动时通过 `--test` 参数加载：
+编写 JSON 测试配置（放在 `config/`，文件名以 `scenario_` 开头），启动时通过 `--test` 参数加载：
 
 ```json
 {
-  "scenarios": [
+  "test_scenarios": [
     {
       "name": "标注流程测试",
       "steps": [
-        { "action": "annotation.create_rect", "args": {"x": 100, "y": 100, "w": 200, "h": 150} },
-        { "action": "annotation.save", "assert": { "result": "success" } }
+        { "action": "annotation.add_annotation", "label": "object", "bbox": [100, 100, 200, 150] },
+        { "action": "assert", "check": "lambda e: len(e.annotation_interface.draw_area.annotations) > 0", "message": "画布上应有 1 个标注" }
       ]
     }
   ]
 }
 ```
+
+文件名以 `scenario_` 开头（旧 `test_` 开头的配置仍可加载）。`--test` 只写文件名即可，写成
+`config/xxx.json` 会被拼成 `config/config/xxx.json`。
+
+- 单测回归：`python -u tests/run_all.py`
+- 全量七层（单测 / 配置校验 / 场景回放 / 界面知识问答 / 一致性 / 对话扩展 / 工具检索）：
+  `python -u tests/tools/run_full_suite.py`（`--layers l1,l2` 只跑部分，`--no-judge` 跳过 LLM 判分）
+- 界面知识问答：`gen_knowledge_scenarios.py` 生成场景 → `core/main.py --test` → `knowledge_runner.py` 按金标准判分
+- 录制/回放对齐：`python -u tests/tools/record_replay_roundtrip.py`（录制产物→回放→状态一致、对话框自动执行）
+
+详细说明见 [自动化测试指南](docs/testing-guide.md)。
+
+内置 `testing` 插件提供可视化测试编辑器（动作工具箱 / 步骤列表 / 步骤属性面板）与录制、回放：
+录制结果直接保存为 `config/scenario_*.json`，与 `--test` 使用同一格式；在文件列表选中配置文件即可回放。
 
 ***
 
@@ -339,11 +427,11 @@ class IPlugin(ABC):
 
 - [ ] 开发DSH插件版：将标注能力接入 DeepSeek Harness（DSH），在 DSH 中直接交互打标
 
-- [ ] 更多插件陆续开放（录制回放、训练平台 ... ）
+- [ ] 更多插件陆续开放（训练平台等 ... ）
 
 - [ ] 开发Web端版本
 
-- [ ] 支持云端推理
+- [x] 支持云端推理（远端推理服务器与模型管理器的「云端推理」区）
 
 ***
 
@@ -372,9 +460,9 @@ class IPlugin(ABC):
 
 如需开发自定义插件，请参考以下资源：
 
-- 项目内嵌 Skill：`插件开发指南`、`测试流程指南`
+- 项目内嵌 Skill：`visionmind-plugin-guide`、`visionmind-testing-guide`（`.agents/skills/`）
 
-- 现有插件示例：`plugins/annotation/`、`plugins/dashboard/`
+- 现有插件示例：`plugins/annotation/`、`plugins/dashboard/`、`plugins/quality/`、`plugins/hello_demo/`
 
 ***
 
@@ -384,9 +472,9 @@ class IPlugin(ABC):
 
 - [CoreCoder](https://github.com/he-yufeng/CoreCoder)（MIT）— 内置 Agent 内核（`core/corecoder/`）的 LLM 工具调用循环、上下文压缩、子代理等核心模式源自 CoreCoder 对 Claude Code 的精简重实现。
 
-- [X-AnyLabeling](https://github.com/CVHub520/X-AnyLabeling)（GPL-3.0）— 本项目交互式分割所用的 SAM / MobileSAM / HQ-SAM / SAM2 **ONNX 权重**由其 Release 官方托管（见 `weights/README.md`），可直接下载使用；其标注工具链的设计也提供了重要参考。
+- [X-AnyLabeling](https://github.com/CVHub520/X-AnyLabeling)（GPL-3.0）— 本项目部分 SAM / MobileSAM / SAM2 **ONNX 权重**的公开下载索引指向其 Release（见 `weights/README.md`）；其代码未复制进本项目，标注工具链的设计提供了重要参考。
 
-- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH，MIT）— Web 版 Agent 侧栏（`core/agent/webui/`）的视觉与交互设计参照 DSH 前端实现。
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH，MIT）— Agent 侧栏（`core/agent/qml/`）的视觉与交互设计参照 DSH 前端实现。
 
 感谢以上项目作者与社区的出色工作。
 
@@ -394,16 +482,11 @@ class IPlugin(ABC):
 
 ## 许可证 / License
 
-本项目基于 **GNU AGPL-3.0** 协议开源。详见 [LICENSE](LICENSE)。
+VisionMind 自有代码与插件采用 **[MIT License](LICENSE)**。第三方依赖与可选模型各自保留上游许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [NOTICE](NOTICE)。
 
-> 本项目整体采用 AGPL-3.0（运行时依赖 `ultralytics` 等 AGPL-3.0 组件）。除分发源码外，
-> **通过网络向用户提供服务时**，也须按 AGPL-3.0 第 13 条向使用者提供完整对应源码。
->
-> 本项目的**依赖与模型权重**各自遵循其上游协议，不因本项目采用 AGPL-3.0 而改变：
-> `ultralytics` 及 Ultralytics 系权重（`sam*.pt`、`yolo*.pt`、`yoloe*.pt`）为 AGPL-3.0，
-> Meta SAM / HQ-SAM / MobileSAM 权重为 Apache-2.0，各权重来源与许可见
-> [`weights/README.md`](weights/README.md) 的「权重来源与致谢」。
-> 如需闭源 / 非 AGPL 分发，请评估 Ultralytics 企业授权或移除相应 AGPL 依赖。
+> - PySide6 / Qt 6 采用 **LGPL-3.0**（或 GPLv3 / 商业许可），分发时应遵守 Qt 动态库替换及许可文本附随义务。
+> - Meta **segment-anything（SAM）** 与 **SAM 2** 官方包为 Apache-2.0；**SAM 3** 官方包与权重采用自定义 **SAM License**。本软件不提供也不托管权重，仅提供官方页面/链接，请自行确认并遵守对应模型许可。
+> - 软件不依赖 Ultralytics，也不包含其运行时代码、YOLO 权重或 SAM / SAM2 / SAM3 权重。模型权重、第三方依赖和用户上传数据仍受各自条款保护。
 
 ***
 

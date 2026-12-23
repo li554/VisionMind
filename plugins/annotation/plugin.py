@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 
@@ -15,11 +15,16 @@ class AnnotationPlugin(IPlugin):
     @staticmethod
     def dependencies(): return ["dashboard"]
 
+    @staticmethod
+    def _create_interface(project_service):
+        """创建标注界面：只有 QML 一版（画布仍是 QWidget，其余由 QML 渲染）。"""
+        from .interfaces.annotation_interface import AnnotationInterface
+        return AnnotationInterface(project_service, None)
+
     def on_load(self, ctx: PluginContext):
         from core.event_bus import StateType
-        from .interfaces.annotation_interface import AnnotationInterface
 
-        self.interface = AnnotationInterface(ctx.project_service, None)
+        self.interface = self._create_interface(ctx.project_service)
         # 先注册领域服务，让 @action(scope="agent") 优先注册
         ctx.register_service(self.interface.manual, prefix="annotation")
         ctx.register_service(self.interface.auto, prefix="annotation")
@@ -43,9 +48,80 @@ class AnnotationPlugin(IPlugin):
         }
         ctx.register_state_handlers(self._handlers)
 
-        # 注册配置卡片
-        from plugins.annotation.interfaces.settings_card import AnnotationSettingsCard
-        ctx.register_config_card("标注设置", AnnotationSettingsCard, order=20)
+        # 插件自身设置统一由 config.json 的 schema 自动生成配置页
+        # （见 设置 → 插件管理 → 手动标注 配置）。「远程服务器」的登记与本机服务端
+        # 启停已经在设置页的远程服务器面板里（core/view/config_qml_page.py），
+        # 不再注册 QWidget 配置卡片。
+
+        # 先声明本插件对外开放的四个扩展点（consumers/actions/hooks/panels），
+        # 其他插件随后就能用同一套 ctx.contribute 往里加东西——内核不必知道标注。
+        from plugins.annotation.extension_points import declare
+        self._extension_points = declare(ctx)
+
+        # 画布交互族目录：内置 8 族之外，插件可注册全新交互（直线/曲线等）。
+        # 画布事件入口会优先询问注册的 handler；返回 True 表示该事件被接管。
+        from plugins.annotation import behaviors as annotation_behaviors
+        self._behavior_point = annotation_behaviors.declare(ctx)
+
+        # 绘制模式目录：画布交互模式从它解析，第三方插件可追加新模式
+        # （新模式可以复用内置交互族，也可以引用上面注册的新交互族）。
+        from plugins.annotation import drawing_modes as annotation_modes
+        self._mode_point = annotation_modes.declare(ctx)
+        annotation_modes.contribute_builtin(ctx)
+
+        # 工具目录同样做成扩展点：工具栏按钮从它生成，第三方插件可追加新工具。
+        from plugins.annotation import tools as annotation_tools
+        self._tool_point = annotation_tools.declare(ctx)
+        annotation_tools.contribute_builtin(ctx)
+        # 扩展点追加工具后补建工具栏按钮（只追加缺口，不重建已有按钮）。
+        ctx.on_extension_changed(self._tool_point, self._on_tools_changed)
+
+        # 把历史硬编码的三条标注模式贡献成消费点：
+        # 界面菜单 / Agent 都从扩展点枚举，插件可以再追加自己的模式（如 promptgen）。
+        self._register_builtin_consumers(ctx)
+
+    def _on_tools_changed(self, _point_id: str = ""):
+        """annotation.tools 变更：界面已建则补建缺口按钮。"""
+        iface = getattr(self, "interface", None)
+        if iface is None:
+            return
+        try:
+            iface.refresh_annotation_tools()
+        except Exception:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).exception("[Annotation] 追加工具按钮失败")
+
+    def _register_builtin_consumers(self, ctx: PluginContext):
+        """贡献 text / example / model 三条内置消费点。"""
+
+        from plugins.annotation.extension_points import POINT_CONSUMERS, ConsumerSpec
+
+        def _executor(mode: str):
+            def run(payload: dict) -> dict:
+                auto = getattr(self.interface, "auto", None)
+                if auto is None:
+                    return {"status": "error", "message": "标注服务未就绪"}
+                # 内置模式仍走原有实现（能力校验由 service 内部负责，行为与历史一致）
+                return auto.one_click_by_current(
+                    mode=mode,
+                    text=(payload.get("text") or ""),
+                    reference_annotation=payload.get("reference_annotation"),
+                    task_mode=payload.get("task_type") or None,
+                )
+            return run
+
+        specs = (
+            ("text", "基于文本标注", 10),
+            ("example", "基于示例标注", 20),
+            ("model", "基于普通模型标注", 30),
+        )
+        for cid, label, order in specs:
+            ctx.contribute(
+                POINT_CONSUMERS, cid,
+                ConsumerSpec(id=cid, label=label, executor=_executor(cid),
+                             scope="both", order=order, owner="annotation",
+                             description="内置标注模式（标注插件提供）"),
+                order=order)
 
     def on_unload(self, ctx: PluginContext):
         ctx.unregister_state_handlers(self._handlers)

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 全程序操作记录器 — 记录 VisionMind 的所有用户操作
 
@@ -285,11 +285,23 @@ class OperationLogger(QObject):
             print(f"[OperationLogger] 加载历史失败: {e}")
 
 
-def capture_state_snapshot() -> dict:
+def capture_state_snapshot(timeout_ms: int = 200) -> dict:
     """在主线程采集轻量应用状态快照（供操作记录器记录操作前后状态）
 
     返回：interface / image_index / total_images / annotation_count / categories 等
+
+    `timeout_ms`：等待主线程的上限。界面快照只是操作日志的附加信息，丢了
+    不影响正确性；主线程正阻塞在 drain / 关闭流程上时必须尽快放弃，否则
+    后台线程（搜索扫描器、批量标注等）会被一起拖住而超时（见
+    tests/annotation/test_search_async.py 的修复记录）。
     """
+    try:
+        from core.common.main_thread_dispatcher import (
+            MainThreadCallTimeout,
+            run_on_main,
+        )
+    except Exception as e:  # 无 Qt 环境等：没有调度器就只能放弃快照
+        return {"snapshot_error": f"{type(e).__name__}: {e}"}
     try:
         def _do():
             from PySide6.QtWidgets import QApplication
@@ -318,8 +330,9 @@ def capture_state_snapshot() -> dict:
                     break
             return snap
 
-        from core.common.main_thread_dispatcher import run_on_main
-        return run_on_main(_do)
+        return run_on_main(_do, timeout_ms=timeout_ms)
+    except MainThreadCallTimeout:
+        return {"snapshot_timeout": True}
     except Exception as e:
         return {"snapshot_error": f"{type(e).__name__}: {e}"}
 

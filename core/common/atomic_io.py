@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """原子文件写入 — 临时文件 + `os.replace`。
 
 为什么必须有它：审计确认 `core/backend/formats/*` 与 `manual_annotation_service.py`

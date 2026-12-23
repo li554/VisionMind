@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """BackgroundTaskRunner — 把"原本在 GUI 线程同步跑 + processEvents 重绘"的长任务
 搬到 QThreadPool，结果以**队列化信号**回到 GUI 线程。
 
@@ -33,18 +33,22 @@ class _BackgroundSignals(QObject):
 class _BackgroundTask(QRunnable):
     """跑一次函数调用；成功/失败都**必定**发信号，不会让调用方永远等不到结果。"""
 
-    def __init__(self, fn, signals):
+    def __init__(self, fn, signals, quiet=False):
         super().__init__()
         self.setAutoDelete(True)
         self._fn = fn
         self._signals = signals
+        self._quiet = quiet
 
     def run(self):
         try:
             result = self._fn()
         except Exception as exc:
-            print(f"[BackgroundTask] 任务执行失败: {type(exc).__name__}: {exc}")
-            traceback.print_exc()
+            # quiet=True 用于「失败是预期内降级」的任务（如缺可选依赖），
+            # 调用方会自己给出用户提示，不需要把堆栈刷到控制台。
+            if not self._quiet:
+                print(f"[BackgroundTask] 任务执行失败: {type(exc).__name__}: {exc}")
+                traceback.print_exc()
             self._signals.failed.emit(f"{type(exc).__name__}: {exc}")
             return
         self._signals.finished.emit(result)
@@ -81,14 +85,17 @@ class BackgroundTaskRunner(QObject):
 
     # ---- 启动 ----
 
-    def start(self, fn, on_result=None, on_error=None) -> bool:
-        """启动任务。已有任务在跑时返回 False（不排队、不并发）。"""
+    def start(self, fn, on_result=None, on_error=None, quiet=False) -> bool:
+        """启动任务。已有任务在跑时返回 False（不排队、不并发）。
+
+        quiet=True 时任务异常不打印堆栈，只通过 on_error 交付摘要。
+        """
         if self._inflight:
             return False
         self._inflight = True
         self._on_result = on_result
         self._on_error = on_error
-        self._pool.start(_BackgroundTask(fn, self._signals))
+        self._pool.start(_BackgroundTask(fn, self._signals, quiet))
         return True
 
     # ---- 结果交付（GUI 线程）----

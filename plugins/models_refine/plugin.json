@@ -1,0 +1,132 @@
+{
+  "id": "models_refine",
+  "name": "模型：细化（Hybrid / CascadePSP / ViTMatte）",
+  "description": "掩膜细化模型族，权重路径由各自内部解析",
+  "order": 67,
+  "version": "1.0.0",
+  "icon": "ROBOT",
+  "loadPriority": 10,
+  "pluginApiVersion": 3,
+  "requires": [
+    "capability:models"
+  ],
+  "contributes": {
+    "models": [
+      {
+        "id": "hybrid",
+        "name": "Hybrid 细化",
+        "role": "refine",
+        "roles": [
+          "refine"
+        ],
+        "tasks": [
+          "seg"
+        ],
+        "category": "refine",
+        "familyTokens": [
+          "hybrid"
+        ],
+        "class": "@hybrid.py:HybridWrapper",
+        "imgSize": 1024,
+        "catalog": {
+          "name": "混合细化（ViTMatte + 交互模型）",
+          "category": "refine",
+          "role": "refine",
+          "description": "不引入新权重，内部复用 sam2_l 的掩码做引导。",
+          "reuses": "sam2_l"
+        }
+      },
+      {
+        "id": "cascadepsp",
+        "name": "CascadePSP",
+        "role": "refine",
+        "roles": [
+          "refine"
+        ],
+        "tasks": [
+          "seg"
+        ],
+        "category": "refine",
+        "familyTokens": [
+          "cascadepsp"
+        ],
+        "class": "@refine.py:RefineWrapper",
+        "imgSize": 640,
+        "catalog": {
+          "name": "CascadePSP（可选细化）",
+          "category": "refine",
+          "role": "refine",
+          "description": "segmentation-refinement 包加载的级联细化权重，文件名固定为 model（无扩展名）。此处直链即该包内置的官方地址，下载到 refine 目录后包启动时直接复用、不会再联网；MD5 7478d4a9c42ab52beb6d7e9683402fe0。",
+          "files": [
+            {
+              "filename": "model",
+              "target": "weights/refine/model",
+              "url": "https://github.com/hkchengrex/CascadePSP/releases/download/v1.0/model",
+              "size_bytes": 271067364
+            }
+          ]
+        }
+      },
+      {
+        "id": "vitmatte",
+        "name": "ViTMatte",
+        "role": "refine",
+        "roles": [
+          "refine"
+        ],
+        "tasks": [
+          "seg"
+        ],
+        "category": "refine",
+        "familyTokens": [
+          "vitmatte"
+        ],
+        "class": "@refine.py:RefineWrapper",
+        "imgSize": 640,
+        "catalog": {
+          "name": "ViTMatte（默认细化）",
+          "category": "refine",
+          "role": "refine",
+          "description": "边缘细化默认模型：ONNX 量化版（默认）或 PyTorch 权重；HuggingFace 整目录，无单文件直链。",
+          "files": [
+            {
+              "filename": "config.json",
+              "target": "weights/refine/vitmatte-small-composition-1k/config.json",
+              "url": null,
+              "size_bytes": 837
+            },
+            {
+              "filename": "preprocessor_config.json",
+              "target": "weights/refine/vitmatte-small-composition-1k/preprocessor_config.json",
+              "url": null,
+              "size_bytes": 284
+            },
+            {
+              "filename": "model_quantized.onnx",
+              "target": "weights/refine/vitmatte-small-composition-1k/onnx/model_quantized.onnx",
+              "url": null,
+              "size_bytes": 27499369,
+              "manual_hint": "HuggingFace 整目录（无单文件直链）：hf download hustvl/vitmatte-small-composition-1k --local-dir weights/refine/vitmatte-small-composition-1k"
+            },
+            {
+              "filename": "model.safetensors",
+              "target": "weights/refine/vitmatte-small-composition-1k/model.safetensors",
+              "url": null,
+              "size_bytes": 103294572,
+              "optional": true,
+              "manual_hint": "HuggingFace 整目录（无单文件直链）：hf download hustvl/vitmatte-small-composition-1k --local-dir weights/refine/vitmatte-small-composition-1k"
+            },
+            {
+              "filename": "model.onnx",
+              "target": "weights/refine/vitmatte-small-composition-1k/onnx/model.onnx",
+              "url": null,
+              "size_bytes": 103885865,
+              "optional": true,
+              "manual_hint": "HuggingFace 整目录（无单文件直链）：hf download hustvl/vitmatte-small-composition-1k --local-dir weights/refine/vitmatte-small-composition-1k"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

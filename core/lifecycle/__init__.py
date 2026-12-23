@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """应用生命周期基座。
 
 目前只包含关闭协调器（ShutdownCoordinator）。放在 core 层而不是

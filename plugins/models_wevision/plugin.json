@@ -1,0 +1,49 @@
+{
+  "id": "models_wevision",
+  "name": "模型：WeViSion（多任务视觉语言模型）",
+  "description": "多任务文本提示模型：清单 weights 指向仓库内的权重目录，目录存在即默认可用（缺目录时不出现在模型菜单，可另加实例指定其它权重）；图像理解为 prompt_gen（看图生成提示词），文本提示分割为 segment_text，不支持示例输入",
+  "order": 69,
+  "version": "1.0.0",
+  "icon": "ROBOT",
+  "loadPriority": 10,
+  "pluginApiVersion": 3,
+  "entry": "plugin.py:WeViSionPlugin",
+  "requires": [
+    "capability:models"
+  ],
+  "contributes": {
+    "models": [
+      {
+        "id": "wevision",
+        "name": "WeViSion（多任务视觉语言模型）",
+        "description": "多任务文本提示模型：文本提示分割（segment_text）、看图生成提示词（prompt_gen），以及计数/OCR/抠图等任务；不支持示例输入，未安装 wevisone_vl 时不可用。",
+        "role": "example",
+        "roles": [
+          "text",
+          "understand"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb",
+          "kpt",
+          "cls",
+          "caption"
+        ],
+        "requireWeights": true,
+        "weights": "weights/wevision/WeVisOne-VL-2B",
+        "category": "wevision",
+        "class": "@provider.py:WeViSionWrapper",
+        "capabilities": [
+          "segment_text",
+          "prompt_gen",
+          "count",
+          "ocr",
+          "matting"
+        ],
+        "adapter": "@adapter.py:WeViSionAdapter",
+        "imgSize": 1024
+      }
+    ]
+  }
+}

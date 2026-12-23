@@ -1,57 +1,34 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
-import os
-import importlib
-import inspect
-from pathlib import Path
+# SPDX-License-Identifier: MIT
+"""模型基础设施：接口基类与模型注册表。
 
-from .base import ModelInterface, MockBoxes, MockMasks, MockResults
-from .registry import get_registry, ModelType, register_model
-from ..utils import configure_ultralytics_runs_dir
+所有具体模型实现（SAM / SAM2 / SAM ONNX / SAM3 / 细化 / YOLO 自训练）都已迁到
+plugins/models_* 插件，本包不再直接依赖任何 *Wrapper 类。
 
-# 自动扫描并导入所有 Wrapper 类
-_wrapper_classes = {}
-_models_dir = Path(__file__).parent
+类型与实例：注册表里的是"模型类型"（有 wrapper、roles、tasks、是否 requireWeights）；
+用户为类型挂的具体权重是"模型实例"，见 core/backend/model_instances.py。
+"""
 
-for _f in _models_dir.glob("*_wrapper.py"):
-    _module_name = _f.stem
-    try:
-        _module = importlib.import_module(f".{_module_name}", package=__package__)
-        for _name, _obj in inspect.getmembers(_module, inspect.isclass):
-            if _name.endswith("Wrapper") and issubclass(_obj, ModelInterface) and _obj is not ModelInterface:
-                globals()[_name] = _obj
-                _wrapper_classes[_name] = _obj
-    except Exception as e:
-        print(f"[models] 加载 {_module_name} 失败: {e}")
-
-# Ultralytics 的 Predictor 构造时会建 runs/ 输出目录（即使 save=False），
-# 这里统一打补丁：get_save_dir 只算路径、不建目录，项目目录不会再冒出 runs/。
-configure_ultralytics_runs_dir()
-
-# 便捷别名
-SAMWrapper = _wrapper_classes.get("SAMWrapper")
-SAM2Wrapper = _wrapper_classes.get("SAM2Wrapper")
-HQSAMWrapper = _wrapper_classes.get("HQSAMWrapper")
-YOLOEWrapper = _wrapper_classes.get("YOLOEWrapper")
-SAM3Wrapper = _wrapper_classes.get("SAM3Wrapper")
-FSWrapper = _wrapper_classes.get("FSWrapper")
-SAMONNXWrapper = _wrapper_classes.get("SAMONNXWrapper")
-HQSAMONNXWrapper = _wrapper_classes.get("HQSAMONNXWrapper")
-SAM2ONNXWrapper = _wrapper_classes.get("SAM2ONNXWrapper")
-YOLOTrainedWrapper = _wrapper_classes.get("YOLOTrainedWrapper")
-
-
+from .base import ModelInterface, ModelOutput, coerce_model_outputs
+from .registry import (
+    get_registry,
+    register_model,
+    register_wrapper,
+    unregister_owner,
+)
 def get_wrapper_class(name: str):
-    """按名称获取 Wrapper 类"""
-    return _wrapper_classes.get(name)
+    """按型号名取 Wrapper 类（兼容旧接口，实际实现由模型插件注册）。"""
+    entry = get_registry().get(name)
+    return entry.get("wrapper_class") if entry else None
 
 
 def get_all_wrapper_classes():
-    """获取所有已发现的 Wrapper 类 {name: cls}"""
-    return dict(_wrapper_classes)
+    """获取所有已注册的 Wrapper 类 {model_type: cls}。"""
+    return {mt: e.get("wrapper_class") for mt, e in get_registry().items()}
 
 
 __all__ = [
-    'ModelInterface', 'MockBoxes', 'MockMasks', 'MockResults',
-    'ModelType', 'register_model', 'get_registry',
+    'ModelInterface', 'ModelOutput', 'coerce_model_outputs',
+    'register_model', 'register_wrapper',
+    'unregister_owner', 'get_registry',
     'get_wrapper_class', 'get_all_wrapper_classes',
-] + list(_wrapper_classes.keys())
+]

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 回放对话框拦截器
 
@@ -260,6 +260,25 @@ class ReplayDialogInterceptor(QObject):
         params = self._current_params
         if not params:
             return
+
+        # 0) 先按录制时的控件标识（objectName / placeholderText）做精确匹配。
+        #    AutoInteractionRecorder 收录的 key 就是这两者之一；多个输入框时
+        #    纯按顺序 zip 会错位，所以能对上的先对掉。
+        consumed = set()
+        for le in dialog.findChildren(QLineEdit):
+            if not le.isVisible():
+                continue
+            key = le.objectName()
+            if not key or key.startswith("qt_"):
+                key = le.placeholderText().replace("请输入", "").replace("，", "").strip()
+            if key and key in params and not isinstance(params[key], (list, dict)):
+                le.setText(str(params[key]))
+                consumed.add(key)
+        if consumed:
+            params = {k: v for k, v in params.items() if k not in consumed}
+            self._current_params = params
+            if not params:
+                return
 
         # 1. 填入 LineEdit（输入对话框）
         line_edits = [le for le in dialog.findChildren(QLineEdit) if le.isVisible()]

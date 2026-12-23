@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from PySide6.QtGui import QColor
 
 from ..services import CATEGORY_COLOR_PALETTE

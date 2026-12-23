@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import os
 import json
 import copy
@@ -14,6 +14,30 @@ from .settings import settings
 #   2 = 当前「绝对规则」：最大数量/面积/宽度/高度/宽高比/灰度/置信度 全部为绝对阈值
 #       （center_range 已删除）
 RULES_SCHEMA_VERSION = 2
+
+def _default_task_mode() -> str:
+    """默认任务模式：注册表的默认任务（插件可改默认），不在代码里写死 seg。"""
+    try:
+        from .task_registry import task_registry
+        return task_registry.default_task_id()
+    except Exception:  # noqa: BLE001
+        return "seg"
+
+
+def _default_export_format(task_mode: str = "") -> str:
+    """默认导出格式：任务注册表 -> 格式注册表；失败时回落历史默认值。
+
+    历史问题是这里写死 "yoloseg"：插件新增任务/改了默认导出后，新项目的
+    初始导出格式会与任务不匹配，用户得手动再选一次。
+    """
+    try:
+        from .task_registry import task_registry
+        from core.service.export_dispatcher import export_dispatcher
+        task = task_mode or task_registry.default_task_id()
+        return export_dispatcher.default_format(task) or "yoloseg"
+    except Exception:  # noqa: BLE001
+        return "yoloseg"
+
 
 # 语义发生不兼容变化的规则字段：旧值（相对比例/示例偏差）在绝对语义下会误过滤，
 # 例如 area_range=[0.5, 1.5] 会被当成 0.5~1.5 像素²，把目标全部滤掉，因此加载旧
@@ -78,10 +102,11 @@ class ProjectSettingsManager(QObject):
     settings_changed = Signal(str, object)
     project_loaded = Signal(str)
 
-    # 预定义的默认设置
+    # 预定义的默认设置：任务与导出格式由注册表推导（见本模块顶部的两个 helper）
+    _DEFAULT_TASK_MODE = _default_task_mode()
     DEFAULT_SETTINGS = {
-        "task_mode": "seg",
-        "export_format": "yoloseg",
+        "task_mode": _DEFAULT_TASK_MODE,
+        "export_format": _default_export_format(_DEFAULT_TASK_MODE),
         "current_category": "defect",
         "roi": None,
         "rules": {

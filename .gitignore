@@ -3,7 +3,7 @@
 # 发布内容：core/ plugins/ resources/ docs/（not-exposed 除外）、
 #           scripts/、README 等；config 仅本地测试流程使用
 # 不发布：tests/（内部测试）、external/（外围工程）、
-#         docs/not-exposed/（内部文档）、output/（运行产物）
+#         docs/ours/、docs/architecture/（内部文档）、outputs/（运行产物）
 # ============================================================
 
 # 运行产物 / 本地缓存
@@ -38,12 +38,15 @@ external/
 docs/ours/
 docs/architecture/
 
+# 用户从 .vm 包安装的插件直接落进 plugins/（源码标记见 config/plugin_meta/），
+# 升级时的旧版本备份在 plugins/.backup/
+plugins/**/.backup/
+
 # 未启用的插件与试验目录
 plugins/flow/*
 plugins/generation/*
 plugins/inference/*
 plugins/kachi/*
-plugins/testing/*
 plugins/unsupervised/*
 plugins/training/*
 
@@ -59,5 +62,11 @@ venv/
 # 杂项
 _test_titlebar.py
 
-# 运行状态（首次启动标记等；现已归到 outputs/state，此项仅忽略历史残留）
+# 运行缓存（模型目录缓存等本机生成文件）
+/cache/
+
+# 演示视频的 Remotion 生成工程（原始素材体积大；成品见 docs/videos/01-agent-demo.mp4）
+/docs/videos/01-agent-demo/
+
+# 运行状态（首次启动标记等；现已归到 outputs/states，此项仅忽略历史残留）
 state/

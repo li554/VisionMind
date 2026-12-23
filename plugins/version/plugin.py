@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 class VersionPlugin(IPlugin):
@@ -10,15 +10,22 @@ class VersionPlugin(IPlugin):
     def plugin_icon(): return "HISTORY"
     @staticmethod
     def dependencies(): return ["dashboard"]
+
+    @staticmethod
+    def _create_interface(project_service):
+        """版本管理页：外观在 QML 里，动作在 version_actions 里（QWidget 版已删除）。"""
+        from .interfaces.version_qml_page import VersionQmlPage
+        return VersionQmlPage(project_service, None)
+
     def on_load(self, ctx):
         from core.event_bus import StateType
-        from .interfaces.version_interface import VersionInterface
-        self.interface = VersionInterface(ctx.project_service, None)
+        self.interface = self._create_interface(ctx.project_service)
+
         # 先注册 service，让 @action(scope="agent") 优先注册
         ctx.register_service(self.interface.version_service, prefix="version")
         ctx.register_interface(self.interface, "HISTORY", "版本管理", order=3)
-        from .interfaces.settings_card import VersionSettingsCard
-        ctx.register_config_card("版本设置", VersionSettingsCard, order=25)
+        # 插件设置由 config.json 的 schema 自动生成配置页（设置 → 插件管理 → 版本管理 配置），
+        # 不再额外注册手写卡片，避免同一批设置出现两个页面。
 
         # 声明响应的统一状态事件（核心 StateRouter 统一分发）
         self._handlers = {

@@ -1,40 +1,54 @@
-# VisionMind 依赖清单
+# VisionMind 依赖清单（开发/源码运行；与 external/installer/requirements-deps.txt
+# 的默认 CPU ONNX 档保持同一组 S1 版本，并补上 S0 基础环境包）
 # 推荐环境: conda create -n visionmind python=3.10
-# 版本取自开发环境(sam3)实测, 标注版本号的为已验证组合
+# 外部安装器只往程序目录 deps 补 S1；torch/torchvision/numpy 由基础环境提供。
 # ------------------------------------------------------------------
+
+# ---------- 基础环境 S0（需要用户/开发环境提供，安装器不写入 deps） ----------
+numpy==2.3.5
+torch>=2.6
+torchvision                       # 与 torch 同一次官方指引安装
+# 需要 CUDA 时请按 PyTorch 官方指引安装匹配的 CUDA 版 torch/torchvision 与
+# 对应 onnxruntime-gpu；本清单默认走 CPU onnxruntime，不自动下载 CUDA 运行时。
 
 # ---------- 核心 UI ----------
 PySide6==6.10.2
-PySide6-Fluent-Widgets==1.11.1      # qfluentwidgets (Fluent Design)
-Markdown==3.10.2                    # Agent 侧栏消息渲染
-
-# ---------- AI / 图像处理 ----------
-numpy==1.26.0
-opencv-python==4.13.0.92
-torch>=2.0                          # 建议按官方指引安装 CUDA 版:
-                                    #   pip install torch --index-url https://download.pytorch.org/whl/cu121
-ultralytics==8.4.3                  # YOLO / SAM2 / SAM3 推理
-onnxruntime-gpu==1.25.0             # ONNX 模型推理; 纯 CPU 环境可替换为 onnxruntime
-tokenizers==0.22.2                  # SAM3 文本提示分词器
-
-# ---------- Agent 内核 (core/corecoder) ----------
-openai==2.28.0
-rich==15.0.0
+Markdown==3.10.2
 prompt_toolkit==3.0.52
-python-dotenv==1.2.2
 
-# ---------- 通用工具 ----------
+# ---------- ONNX 推理（默认 CPU） ----------
+onnxruntime==1.29.0               # 可用 NVIDIA GPU 时可改用 onnxruntime-gpu==1.25.0
+
+# ---------- 本地服务 ----------
+fastapi==0.141.1
+uvicorn==0.52.1
+
+# ---------- OpenCV / 模型 ----------
+# SAM / SAM 2.1 / SAM 3 使用 Meta 官方 PyTorch 实现；仅在用户按需安装并下载
+# 官方权重后启用。程序不内置模型权重，也不自动下载权重。
+opencv-python==4.13.0.92          # numpy 2.x 档；如保留 numpy 1.x 请用 external/installer 的 numpy1 档
+segment-anything==1.0             # SAM 官方推理包（segment_anything）
+transformers==4.57.6              # ViTMatte 精修（可选能力）
+tokenizers==0.22.2                # 固定版本，随 transformers 精修栈使用
+timm==1.0.22                      # 固定版本，随 transformers 精修栈使用
+Pillow==12.1.0                    # 图像 IO（直接 import PIL）
+
+# ---------- 数据 / 科学 ----------
+pandas==2.3.3
+matplotlib==3.10.8
+scipy==1.16.3
+
+# ---------- Agent 与通用工具 ----------
 requests==2.34.2
 tqdm==4.67.3
 PyYAML==6.0.3
+rich==15.0.0
+python-dotenv==1.2.2
+openai==2.28.0
 
-# ---------- 可选依赖 (按需安装) ----------
-# litellm               # CoreCoder 非 OpenAI 兼容提供商后端
-# segment-anything==1.0 # SAM 官方参考包 (仅使用 ONNX 权重时不需要)
-# segment-anything-hq   # HQ-SAM(.pt) 依赖: 不装则 hqsam_b/l/tiny 不注册, 交互模型请改用 hqsam_onnx_b/l
-
-# ---------- 推理服务 (inference_server, 可选) ----------
-# 仅在使用 HTTP / MCP 推理服务时需要; 桌面端不依赖
-# fastapi==0.141.1      # HTTP 接口框架 (pip install fastapi)
-# uvicorn==0.52.1       # ASGI 服务器 (pip install uvicorn)
-# mcp==2.3.0            # MCP 服务端 SDK (pip install mcp)
+# ---------- 可选依赖（按需安装，不进默认安装器） ----------
+# litellm               # CoreCoder 非 OpenAI 兼容提供商后端（应用内惰性导入）
+# libllie               # 增强图显示（低光照增强）；未安装时自动降级
+# segmentation-refinement  # CascadePSP 可选精修后端（模拟权重另行下载）
+# SAM 2.1 / SAM 3 的官方源码包与权重需按各自官方仓库单独安装和下载
+# 旧的 Ultralytics YOLO / HQ-SAM 封装已移除，不再需要 ultralytics、segment-anything-hq

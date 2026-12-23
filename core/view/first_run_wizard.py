@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """首启动向导（packaging-plan.md P5）
 
 三步：环境摘要 → 推理来源 → 完成（配置落盘 + 跳转模型管理页）。
@@ -7,7 +7,9 @@
 - 环境摘要优先读安装器写入的 env.json（快速路径）；缺失时才用
   env_probe 子进程后台补齐（P1，仅标准库、独立进程，不阻塞 UI）；
 - 向导内不内置任何模型下载（§9：下载在模型管理页）；
-- 推理来源默认「本地」；「云端」置灰为「云端·需连接」，P6 接线后放开；
+- 推理来源默认「本地」；「云端辅助推理」对应 providers.router 的
+  inference=cloud：文本/示例模式走远端 HTTP 服务，普通模型与交互式标注
+  仍在本机执行；未配置服务地址时明确报错而非静默回退；
 - 任何退出方式（开始使用 / 跳过 / Esc / 关闭）都落盘 first_run.json，
   避免反复弹出；跳过记 skipped=true。
 """
@@ -19,7 +21,7 @@ from PySide6.QtCore import QProcess, QTimer
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget,
 )
-from qfluentwidgets import (
+from core.common.widgets.compat import (
     BodyLabel, CaptionLabel, CheckBox, PrimaryPushButton, PushButton,
     RadioButton, TitleLabel,
 )
@@ -181,22 +183,56 @@ class FirstRunWizard(QDialog):
         lay.setContentsMargins(0, 4, 0, 0)
         lay.setSpacing(10)
         lay.addWidget(TitleLabel("推理来源"))
-        lay.addWidget(BodyLabel("选择推理使用的模型来源，之后可随时在「模型管理」页调整。"))
+        lay.addWidget(BodyLabel(
+            "选择默认推理方式并随首启动配置保存（outputs/states/first_run.json）。"
+            "模型权重可随时在「模型管理」页与「设置 → 远程服务器」调整；"
+            "修改推理来源请删除该状态文件后重启，向导会再次出现。"))
 
         self._local_rb = RadioButton("本地推理（推荐）")
         self._local_rb.setChecked(True)
         lay.addWidget(self._local_rb)
-        lay.addWidget(CaptionLabel("使用本机 PyTorch 与本地模型权重，数据不出本机。"))
+        lay.addWidget(CaptionLabel(
+            "使用本机 PyTorch 与本地模型权重，数据不出本机；"
+            "模型权重可在「模型管理」页按需下载或导入。"))
 
-        self._cloud_rb = RadioButton("云端推理（云端·需连接）")
-        self._cloud_rb.setEnabled(False)
+        self._cloud_rb = RadioButton("云端辅助推理（文本/示例模式）")
+        self._cloud_rb.setEnabled(True)
         lay.addWidget(self._cloud_rb)
-        lay.addWidget(CaptionLabel("后续版本接入自建推理服务后可用；当前不可选。"))
+        self._cloud_hint = CaptionLabel("")
+        self._cloud_hint.setWordWrap(True)
+        lay.addWidget(CaptionLabel(
+            "文本/示例推理请求发送到你配置的自建推理服务（VISIONMIND_CLOUD_API_BASE，"
+            "可写入 userdata/.env，访问令牌用 VISIONMIND_CLOUD_API_TOKEN）。"
+            "普通模型推理与交互式标注仍在本机执行；"
+            "服务未配置或不可达时会明确提示错误，不会静默回退到本地。"))
+        lay.addWidget(self._cloud_hint)
+        self._refresh_cloud_hint()
 
         lay.addSpacing(6)
-        lay.addWidget(CaptionLabel("向导不内置模型下载；模型权重可在「模型管理」页按需下载或导入。"))
+        lay.addWidget(CaptionLabel(
+            "向导不内置模型下载；完成后可打开「模型管理」页下载或导入模型权重。"))
         lay.addStretch(1)
         return w
+
+    def _refresh_cloud_hint(self):
+        """按真实配置状态提示云端服务是否已配置（不发起网络请求）。"""
+        endpoint = ""
+        try:
+            from core.backend import model_store
+            endpoint = str(model_store.cloud_endpoint().get("endpoint") or "").strip()
+        except Exception:  # noqa: BLE001 - 诊断失败不阻断向导
+            endpoint = ""
+        if endpoint:
+            self._cloud_hint.setText(
+                "当前检测到云端服务地址：%s（向导不发起网络请求；"
+                "选择云端后请确认该服务可连通）" % endpoint)
+        else:
+            self._cloud_hint.setText(
+                "当前未检测到云端服务地址；选择云向后需先配置 VISIONMIND_CLOUD_API_BASE"
+                "（环境变量或 userdata/.env），否则文本/示例推理会提示未配置。")
+
+    def _selected_inference(self) -> str:
+        return "cloud" if self._cloud_rb.isChecked() else "local"
 
     # ---------------- 页面 3：完成 ----------------
     def _build_done_page(self) -> QWidget:
@@ -217,9 +253,12 @@ class FirstRunWizard(QDialog):
 
     def _update_done_summary(self):
         path = first_run.first_run_path()
-        self._done_label.setText(
-            "推理来源：本地推理（云端·需连接，暂不可用）\n"
-            "配置保存：%s" % path)
+        if self._selected_inference() == "cloud":
+            source = ("云端辅助推理（文本/示例模式走自建服务；"
+                      "普通模型与交互式标注仍在本机）")
+        else:
+            source = "本地推理（本机 PyTorch，数据不出本机）"
+        self._done_label.setText("推理来源：%s\n配置保存：%s" % (source, path))
 
     # ---------------- 导航 ----------------
     def _sync_nav(self):
@@ -257,7 +296,7 @@ class FirstRunWizard(QDialog):
         if self._done:
             return
         self._done = True
-        choices = {"inference": "local"}
+        choices = {"inference": "local" if skipped else self._selected_inference()}
         if skipped:
             choices["skipped"] = True
         try:

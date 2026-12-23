@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """回放步骤进度面板（浮层卡片）
 
 回放 / 录制演示视频时的浮动进度面板，支持三种形态：
@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
-    from qfluentwidgets import isDarkTheme
+    from core.common.theme_manager import is_dark as isDarkTheme
 except Exception:  # pragma: no cover - 主题探测失败时按深色处理
 
     def isDarkTheme() -> bool:

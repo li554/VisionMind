@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """LLM provider layer - thin wrapper over OpenAI-compatible APIs.
 
 Since most providers (DeepSeek, Qwen, Kimi, GLM, Ollama, etc.) expose an

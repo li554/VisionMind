@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """AnnotationWriter — 标注写入的唯一出口（后台串行 · 同路径最新优先 · 可等待）。
 
 为什么需要这个组件（审计阶段 3 的最后一块）：逐图标注的**写盘**原先在 GUI 线程同步
@@ -37,6 +37,7 @@ class AnnotationWriter:
         self._failures = 0
         self._failure_handler = None
         self._last_failure = None
+        # crash-scan: ignore 单例 writer：线程只在 __init__ 建一次，由 close()/drain 收口
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 

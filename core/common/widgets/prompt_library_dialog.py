@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 统一的提示词管理对话框
 
@@ -8,10 +8,11 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QCheckBox
-from qfluentwidgets import (PrimaryPushButton, PushButton, SubtitleLabel, CaptionLabel,
-                            StrongBodyLabel, CheckBox, TransparentToolButton, LineEdit,
-                            FluentIcon as FIF, InfoBar, MessageBox,
-                            MessageBoxBase)
+from core.common.widgets.qml_confirm_dialog import ask
+from core.common.widgets.compat import (CaptionLabel, CheckBox, FIF, InfoBar, LineEdit,
+                                        MessageBox, MessageBoxBase, PrimaryPushButton,
+                                        PushButton, StrongBodyLabel, SubtitleLabel,
+                                        TransparentToolButton)
 
 from core.common.widgets.base import BaseDialog
 
@@ -125,8 +126,8 @@ class PromptLibraryDialog(BaseDialog):
 
     def on_delete_clicked(self, index):
         prompt_text = self.prompts[index].get('text', '')
-        w = MessageBox("删除确认", f"确定要删除提示词 '{prompt_text}' 吗？", self)
-        if w.exec():
+        if ask(self, '删除确认', f"确定要删除提示词 '{prompt_text}' 吗？",
+               ok_text='确定删除', danger=True):
             self.prompts.pop(index)
             self.refresh_list()
 
@@ -143,8 +144,9 @@ class PromptLibraryDialog(BaseDialog):
         if not self.prompts:
             return
 
-        w = MessageBox("清空确认", f"确定要删除所有 {len(self.prompts)} 个提示词吗？此操作不可恢复。", self)
-        if w.exec():
+        if ask(self, '清空确认',
+               f'确定要删除所有 {len(self.prompts)} 个提示词吗？此操作不可恢复。',
+               ok_text='清空全部', danger=True):
             self.prompts.clear()
             self.refresh_list()
             InfoBar.success("已清空", "所有提示词已删除", parent=self)

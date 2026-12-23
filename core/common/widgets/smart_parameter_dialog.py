@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import os
 from typing import List, Dict, Any, Optional
 import numpy as np
@@ -7,14 +7,16 @@ from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel,
                              QGroupBox, QCheckBox, QSpinBox,
                              QDoubleSpinBox, QSlider, QFrame,
-                             QWidget, QMessageBox)
+                             QWidget)
 
-from qfluentwidgets import (CaptionLabel, StrongBodyLabel, PrimaryPushButton,
-                            PushButton, SpinBox, DoubleSpinBox, Slider,
-                            CheckBox, LineEdit, InfoBar, ScrollArea)
+from core.common.widgets.compat import (CaptionLabel, CheckBox, DoubleSpinBox,
+                                        InfoBar, LineEdit, PrimaryPushButton,
+                                        PushButton, ScrollArea, Slider, SpinBox,
+                                        StrongBodyLabel)
 from core.common.image_utils import imread_unicode, imwrite_unicode
 from core.common.settings import settings
 from core.common.widgets.base import BaseDialog
+from core.common.widgets.themed import apply_state, install_theme_style
 
 
 class SmartParameterDialog(BaseDialog):
@@ -396,7 +398,7 @@ class SmartParameterDialog(BaseDialog):
 
         # 参考值显示
         self.reference_label = CaptionLabel("参考值 (Support Info): 加载中...")
-        self.reference_label.setStyleSheet("color: #aaaaaa;")
+        apply_state(self.reference_label, "muted")
 
         info_layout.addLayout(stats_grid)
         info_layout.addWidget(self.reference_label)
@@ -407,7 +409,9 @@ class SmartParameterDialog(BaseDialog):
         self.image_label = QLabel()
         self.image_label.setMinimumSize(400, 300)
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setStyleSheet("QLabel { background-color: #1a1a1a; border: 1px solid #333; border-radius: 4px; }")
+        install_theme_style(
+            self.image_label,
+            "QLabel { background-color: $bg; border: 1px solid $border; border-radius: 4px; }")
         self.image_label.setScaledContents(True)
 
         scroll = ScrollArea()

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 无边框主窗口
 - 自定义标题栏 + 菜单栏
@@ -14,14 +14,17 @@ from PySide6.QtWidgets import (
     QStackedWidget, QFrame, QSizePolicy, QScrollArea,
     QPushButton, QToolButton
 )
-from qfluentwidgets import FluentIcon as FIF, InfoBar
+from core.common.widgets.qml_confirm_dialog import ask
+from core.common.widgets.toast import show as show_toast
 
 from core.common.config import Config
+from core import version as app_version
 from core.common.icons import AppIcon
 from core.common.settings import settings
 from core.common.theme_manager import theme_manager
 from core.common.action_registry import action
 from core.common.widgets.title_bar import FramelessWindow
+from core.view.shell_qml import NavRailMixin
 
 
 class NavigationBar(QWidget):
@@ -169,6 +172,74 @@ class NavigationBar(QWidget):
         if callback:
             callback()
 
+    def bottom_insert_index(self):
+        """底部区追加位置（下标不含末尾的 stretch）"""
+        return self._bottom_layout.count() - 1
+
+
+class QmlNavigationBar(NavRailMixin, NavigationBar):
+    """QML 版导航栏：48px 图标栏改由 core/qml/AppUi/NavRail.qml 绘制。
+
+    接口与 NavigationBar 完全一致（main_window 只用到 addItem/insertItem/
+    setCurrentItem/removeWidget/update_icons_for_theme），装载失败时 QML 入口
+    会在日志里留下原因，不影响窗口其余部分。
+    """
+
+
+class LazyPageHost(QWidget):
+    """懒加载页面宿主：首次显示时才构造真实页面（Qt 侧零启动成本）。"""
+
+    def __init__(self, builder, text="", on_build=None, parent=None):
+        super().__init__(parent)
+        self._builder = builder
+        self._on_build = on_build
+        self._real = None
+        self._display_text = text
+        self.setObjectName(_lazy_object_name(text))
+        self._host_layout = QVBoxLayout(self)
+        self._host_layout.setContentsMargins(0, 0, 0, 0)
+        self._host_layout.setSpacing(0)
+
+    @property
+    def real_widget(self):
+        return self._real
+
+    def ensure_built(self):
+        """构造真实页面（幂等）。"""
+        if self._real is not None:
+            return self._real
+        real = self._builder()
+        self._real = real
+        self._host_layout.addWidget(real)
+        if callable(self._on_build):
+            try:
+                self._on_build(real)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[LazyPageHost] 页面动作注册失败({self._display_text}): {exc}")
+        return real
+
+    def showEvent(self, event):
+        try:
+            self.ensure_built()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[LazyPageHost] 页面构造失败({self._display_text}): {exc}")
+        super().showEvent(event)
+
+    def __getattr__(self, item):
+        # 未实体化时不代理，避免构造期无限递归
+        real = self.__dict__.get("_real")
+        if real is not None:
+            return getattr(real, item)
+        raise AttributeError(item)
+
+
+def _lazy_object_name(text: str) -> str:
+    import re
+    slug = re.sub(r"[^0-9a-zA-Z]+", "_", str(text or "")).strip("_")
+    if not slug:
+        slug = "page"
+    return f"LazyPage_{slug}"
+
 
 class MainWindow(FramelessWindow):
     """无边框主窗口，所有子界面由插件动态注册。"""
@@ -176,7 +247,8 @@ class MainWindow(FramelessWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle(f"{Config.APP_NAME} v{Config.VERSION}")
+        # 软件版本单一来源：core/version.py；Config.VERSION 仅作过渡兼容。
+        self.setWindowTitle(app_version.version_label())
         self.setMinimumSize(800, 600)
 
         self._init_icon()
@@ -204,8 +276,8 @@ class MainWindow(FramelessWindow):
         """关闭窗口：先确定性排空后台工作，再保存 AI 会话并收尾 Web 侧栏。
 
         顺序很关键 —— 排空必须最前。本项目原先的关闭链路只保存 AI 会话
-        （而 `sidebar.shutdown()` 的实现体是 `pass`、`agent_dialog` 根本没有
-        `shutdown`），全仓没有 `aboutToQuit`、没有任何线程排空，于是所有后台
+        （而 `sidebar.shutdown()` 的实现体只是 `pass`），全仓没有 `aboutToQuit`、
+        没有任何线程排空，于是所有后台
         QThread/QThreadPool 只能靠 C++ 析构期的隐式等待（无超时，且发生在解释器
         收尾阶段）—— 这正是 `logs/crash_log_*.txt` 里退出期
         `QThread: Destroyed while thread '' is still running`（56/68 份）的成因。
@@ -262,7 +334,7 @@ class MainWindow(FramelessWindow):
         body_layout.setSpacing(0)
 
         # 左侧导航栏
-        self.navigationInterface = NavigationBar()
+        self.navigationInterface = QmlNavigationBar()
         body_layout.addWidget(self.navigationInterface)
 
         # 导航栏右侧垂直分隔线
@@ -287,23 +359,19 @@ class MainWindow(FramelessWindow):
         self._ai_sidebar_separator.setVisible(False)
         body_layout.addWidget(self._ai_sidebar_separator)
 
-        # AI 侧栏:优先用 Web 实现(DSH 视觉复刻前端 + QWebChannel 桥接
-        # corecoder),QtWebEngine 不可用时回退经典 Qt 侧栏。两者同构 API。
-        self._ai_sidebar_classic = None
-        try:
-            from core.agent.webui.bridge import WebAgentSidebar
-            self._ai_sidebar = WebAgentSidebar()
-        except Exception as e:
-            print(f"[MainWindow] Web 侧栏不可用({e}),回退经典侧栏")
-            from core.agent.agent_dialog import AgentDialog
-            self._ai_sidebar = AgentDialog()
-            self._ai_sidebar_classic = self._ai_sidebar
+        # AI 侧栏：QML 单一实现（core/agent/qml_sidebar.py）。工厂只负责装载与报错，
+        # 主窗口拿到的就是一个满足 message_sent / stop_requested 接口的对象。
+        from core.agent.sidebar_factory import create_agent_sidebar
+        self._ai_sidebar = create_agent_sidebar()
         self._ai_sidebar.setVisible(False)
         self._ai_sidebar.message_sent.connect(self._on_ai_message_sent)
         self._ai_sidebar.stop_requested.connect(self._on_ai_stop)
         self._ai_sidebar.model_selected.connect(self._on_sidebar_model_selected)
         self._ai_sidebar.history_loaded.connect(self._on_ai_history_loaded)
         body_layout.addWidget(self._ai_sidebar)
+        # 徽标首屏就要有值：旧逻辑只在 toggle 里 set_model，Agent 已 ready 时
+        # 侧栏会一直停在「选择模型」。这里直接用激活配置刷一次，不依赖 Agent。
+        self._sync_sidebar_model_badge()
 
         # AI Agent 初始化
         from core.agent.visionmind_agent import VisionMindAgent
@@ -370,6 +438,7 @@ class MainWindow(FramelessWindow):
         self.navigationInterface.addItem(
             route_key='theme_toggle',
             icon=AppIcon.THEME,
+            icon_spec=AppIcon.THEME,
             text='切换主题',
             position='bottom',
             onClick=self.on_theme_toggle_clicked
@@ -410,8 +479,30 @@ class MainWindow(FramelessWindow):
     # 插件注册 API
     # ------------------------------------------------------------------
 
-    def add_plugin_interface(self, widget, icon, text, order=99, position="top"):
-        """添加插件界面"""
+    def add_plugin_interface(self, widget, icon, text, order=99, position="top",
+                             lazy_builder=None, on_build=None, icon_spec=None):
+        """添加插件界面。
+
+        Args:
+            widget: 页面实例；为 None 时必须提供 lazy_builder。
+            icon: 已解析的 QIcon（一次性快照，供需要 QIcon 的路径使用）。
+            icon_spec: 可重复解析的图标描述（AppIcon 实例）。导航栏每次重建图标时
+                都要按当前主题重新取图，传 QIcon 会把注册时的主题色永久固化——
+                亮主题下白色图标就看不见了。缺省时回退到 icon。
+            text: 导航栏文本。
+            order: 排序值。
+            position: "top" / "bottom"。
+            lazy_builder: 懒加载构造器，首次显示时才调用。
+            on_build: 懒加载页面实体化后的回调（用于注册其 @action）。
+
+        Returns:
+            route_key: 导航路由键。
+        """
+        if widget is None:
+            if lazy_builder is None:
+                raise ValueError("add_plugin_interface: widget 与 lazy_builder 不能同时为空")
+            widget = LazyPageHost(lazy_builder, text, on_build=on_build, parent=self)
+
         if not widget.objectName():
             raise ValueError("插件界面的 objectName 不能为空")
 
@@ -434,13 +525,14 @@ class MainWindow(FramelessWindow):
 
         # 底部项固定追加在底部（主题切换之后），顶部项按 order 排序
         if position == "bottom":
-            nav_index = self.navigationInterface._bottom_layout.count() - 1
+            nav_index = self.navigationInterface.bottom_insert_index()
         else:
             nav_index = insert_index
         self.navigationInterface.insertItem(
             index=nav_index,
             route_key=route_key,
             icon=icon,
+            icon_spec=icon_spec,
             text=text,
             position=position,
             onClick=on_click
@@ -452,6 +544,7 @@ class MainWindow(FramelessWindow):
 
         self._plugin_interfaces[widget] = (icon, text, order, route_key)
         self._ordered_widgets.insert(insert_index, (order, widget))
+        return route_key
 
     @action("nav.switch_to", description="切换到应用程序的指定功能界面。\n- target: 目标界面名称，可选值：annotation(标注), dashboard(项目), version(版本管理), config(配置)\n- 切换后该界面的相关工具会自动加载\n- 跨界面调用 action 前需要先切换到此界面", category="导航",
             scope="agent",
@@ -481,11 +574,41 @@ class MainWindow(FramelessWindow):
         self.stackedWidget.setCurrentWidget(interface)
         route_key = interface.objectName()
         self.navigationInterface.setCurrentItem(route_key)
+        try:
+            from core.common import breadcrumb
+            breadcrumb.mark("nav.switch_to", page=route_key)
+        except Exception:  # noqa: BLE001
+            pass
 
         # 更新菜单栏
         self._update_menubar(interface)
+        # 切页后补全该页的界面知识（菜单快捷键、懒加载页按钮、面板）
+        self._refresh_page_knowledge(interface)
 
         return True
+
+    def _refresh_page_knowledge(self, interface):
+        """切到某页后增量补全界面知识。
+
+        页面是懒加载的：启动时只构建当前页，其它页的菜单 action（如标注页的
+        ``Ctrl+B`` / ``Ctrl+\\``）与 QML 控件文案要等这一页真正被切到才有控件树可扫。
+        这里在切页后补扫一次，保证 ``ui.search`` 对“刚打开的页面”立刻可查。
+        """
+        if interface is None:
+            return
+        entry = self._plugin_interfaces.get(interface)
+        title = entry[1] if entry else ""
+        route_key = interface.objectName() or ""
+        try:
+            from core.common import ui_scanner
+            ui_scanner.ensure_scanned(interface, page_title=title, page_key=route_key)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from core.common import shortcut_scan
+            shortcut_scan.ensure_registered(self)
+        except Exception:  # noqa: BLE001
+            pass
 
     def find_interface(self, object_name):
         """根据 objectName 查找界面"""
@@ -495,15 +618,57 @@ class MainWindow(FramelessWindow):
         return None
 
     def remove_plugin_interface(self, widget):
-        """移除插件界面"""
+        """移除插件界面。
+
+        Args:
+            widget: 页面实例，或该页面的路由键（objectName）。
+
+        Returns:
+            bool: 是否移除成功。
+        """
+        if isinstance(widget, str):
+            route_key = widget
+            target = None
+            for w, (_icon, _text, _order, rk) in self._plugin_interfaces.items():
+                if rk == route_key:
+                    target = w
+                    break
+            if target is None:
+                return False
+            widget = target
+
         if widget not in self._plugin_interfaces:
-            return
+            return False
+
+        # 正在显示的页被移除时先切到别的页，避免热重载后停在空页
+        if self.stackedWidget.currentWidget() is widget:
+            for _o, candidate in self._ordered_widgets:
+                if candidate is not widget:
+                    try:
+                        self.stackedWidget.setCurrentWidget(candidate)
+                        self.navigationInterface.setCurrentItem(candidate.objectName())
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
 
         icon, text, order, route_key = self._plugin_interfaces.pop(widget)
+        # 页面销毁后，之前扫描出的界面条目也要一起清掉，避免 ui.search 指向不存在的按钮
+        try:
+            from core.common import ui_scanner
+            ui_scanner.clear_page(route_key)
+        except Exception:  # noqa: BLE001
+            pass
         self.navigationInterface.removeWidget(route_key)
         self.stackedWidget.removeWidget(widget)
-        widget.hide()
         self._ordered_widgets = [(o, w) for o, w in self._ordered_widgets if w is not widget]
+        widget.hide()
+        # 插件卸载/热重载时真正释放 Qt 对象，避免旧实例的定时器与信号继续存活
+        try:
+            widget.setParent(None)
+            widget.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
 
     # ------------------------------------------------------------------
     # 菜单栏管理
@@ -536,22 +701,26 @@ class MainWindow(FramelessWindow):
     # ------------------------------------------------------------------
 
     def load_qss(self):
-        if theme_manager.is_light_theme():
-            qss_path = os.path.join(Config.QSS_DIR, "light_theme.qss")
-        else:
-            qss_path = os.path.join(Config.QSS_DIR, "dark_theme.qss")
+        """装载主题样式：手写业务层 + theme_qss 生成的基础控件层。
 
-        if os.path.exists(qss_path):
-            with open(qss_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-                QApplication.instance().setStyleSheet(content)
+        颜色只有一个真源（core/qml_support/theme.py 的 Tokens），基础层由
+        theme_qss.compose() 每次重新渲染，切换主题只需重设一次样式表。
+        """
+        from core.common.theme_qss import compose
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(compose(theme_manager.get_current_theme()))
 
     def _on_theme_changed(self, theme):
         old_size = self.size()
         old_pos = self.pos()
         self.load_qss()
+        # 导航图标是按主题取的 SVG（亮主题用深色图形），必须跟着重刷：
+        # 之前只有「点标题栏主题按钮」这条路会刷新，从设置页切主题就留下白图标。
+        self._update_nav_colors()
         self.resize(old_size)
         self.move(old_pos)
+
 
     @Slot()
     @action("nav.toggle_theme", description="切换应用程序的明暗主题。\n- 无参数\n- 在明亮主题和暗色主题之间切换\n- 切换后所有界面同步更新", category="导航", scope="agent")
@@ -563,14 +732,7 @@ class MainWindow(FramelessWindow):
         self._update_nav_colors()
 
         theme_text = '亮色主题' if new_theme == 'light' else '暗色主题'
-        InfoBar.success(
-            title='主题已切换',
-            content=f'已切换到{theme_text}',
-            orient=Qt.Horizontal,
-            isClosable=True,
-            duration=2000,
-            parent=self
-        )
+        show_toast(self, '主题已切换', f'已切换到{theme_text}', duration=2000, level='success')
 
     def _update_nav_colors(self):
         """根据主题更新导航栏和标题栏颜色 - 通过重新加载QSS实现"""
@@ -602,6 +764,24 @@ class MainWindow(FramelessWindow):
         # 如果首次打开，初始化 Agent
         if visible and not self._ai_agent.is_ready():
             self._init_ai_agent()
+        elif visible:
+            # Agent 早已就绪时也对齐一次徽标（例如上次会话里切过提供商）。
+            self._sync_sidebar_model_badge()
+
+    def _sync_sidebar_model_badge(self):
+        """把当前激活提供商的模型名同步到侧栏徽标（幂等，不触碰 Agent 实例）。"""
+        try:
+            from core.common.ai_providers import get_active_credentials
+            model = get_active_credentials()[2]
+        except Exception as e:  # noqa: BLE001 - 读配置失败不应影响侧栏
+            print(f"[MainWindow] 读取激活模型失败: {e}")
+            return
+        if not model:
+            return
+        try:
+            self._ai_sidebar.set_model(model)
+        except Exception as e:  # noqa: BLE001
+            print(f"[MainWindow] 设置模型徽标失败: {e}")
 
     def _init_ai_agent(self):
         """初始化 AI Agent（首次打开侧栏时）。
@@ -612,6 +792,10 @@ class MainWindow(FramelessWindow):
         """
         from core.common.ai_providers import get_active_credentials
         api_key, base_url, model = get_active_credentials()
+
+        # 徽标先反映「当前选中的模型」，与是否有 Key 无关：无 Key 时也要让用户
+        # 看到自己选的是哪个模型，而不是一直停在「选择模型」。
+        self._sync_sidebar_model_badge()
 
         if not api_key:
             self._ai_sidebar.add_message("system", "请先在系统配置中设置 API Key。")
@@ -654,6 +838,10 @@ class MainWindow(FramelessWindow):
             return
         set_active_provider(provider_id)
         update_provider(provider_id, default_model=model)
+        # 先立刻回显到徽标：后面的无 Key / 忙碌分支会提前 return，
+        # 若只在 initialize 成功后设置，徽标会停在旧值。
+        if model:
+            self._ai_sidebar.set_model(model)
         if not p.get("api_key"):
             self._ai_sidebar.add_message(
                 "system", f"提供商「{p.get('name', provider_id)}」未配置 API Key，"
@@ -762,7 +950,9 @@ class MainWindow(FramelessWindow):
         if not report:
             return
         try:
-            if not self._streaming_assistant and self._ai_sidebar._current_assistant_bubble is None:
+            # 侧栏只有一个 QML 实现，没有「上一个气泡还开着就并进去」的兼容面：
+            # 工具行会挂到当前助手行；没有进行中的助手行就起一个空行承接。
+            if not self._streaming_assistant:
                 self._ai_sidebar.start_assistant_message("")
             self._ai_sidebar.add_tool_call(
                 tool_name="上下文压缩",
@@ -788,14 +978,9 @@ class MainWindow(FramelessWindow):
         if hasattr(self._ai_sidebar, "show_plan_approval"):
             self._ai_sidebar.show_plan_approval(on_decide)
         else:
-            from PySide6.QtWidgets import QMessageBox
-            box = QMessageBox(self)
-            box.setWindowTitle("执行计划已生成")
-            box.setText("计划模式：执行计划已生成，是否开始执行？")
-            execute_btn = box.addButton("▶ 执行计划", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("✎ 继续修改", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            on_decide(box.clickedButton() is execute_btn)
+            on_decide(ask(self, '执行计划已生成',
+                          '计划模式：执行计划已生成，是否开始执行？',
+                          ok_text='执行计划', cancel_text='继续修改'))
 
     @Slot(object)
     def _on_ai_history_loaded(self, messages: object):
@@ -959,28 +1144,33 @@ class MainWindow(FramelessWindow):
     @Slot(str, dict)
     def _on_ai_tool_called(self, tool_name: str, args: dict):
         """AI 调用工具 — 先完成流式消息，再显示工具调用"""
-        # 完成当前正在流式输出的助手消息
-        self._streaming_assistant = False
-        self._ai_sidebar.finalize_assistant()
+        # 整个槽是 Qt 直连槽：一旦抛异常会打断后续 token / 工具回执的处理，
+        # 表现为侧栏弹 Traceback 且工具行不再出现，所以整段兜住。
+        try:
+            # 完成当前正在流式输出的助手消息
+            self._streaming_assistant = False
+            self._ai_sidebar.finalize_assistant()
 
-        parts = []
-        for k, v in args.items():
-            if isinstance(v, str):
-                parts.append(f"{k}='{v}'")
-            else:
-                parts.append(f"{k}={v}")
-        args_str = ", ".join(parts) if parts else ""
-        print(f"[AI 工具] {tool_name}({args_str})")
-        # 使用新的工具调用展示块 API
-        if not self._streaming_assistant and self._ai_sidebar._current_assistant_bubble is None:
-            self._ai_sidebar.start_assistant_message("")
-        block = self._ai_sidebar.add_tool_call(
-            tool_name=tool_name, status="running", input_data=args_str
-        )
-        # 并行工具调用时 tool_called 全部先到、结果交错返回,
-        # 单一 _current_tool_block 会把结果写错行(表现为工具行永远 running)。
-        # 改为按工具名排队,结果按名字+顺序对号入座。
-        self._pending_tool_blocks.setdefault(tool_name, []).append(block)
+            parts = []
+            for k, v in args.items():
+                if isinstance(v, str):
+                    parts.append(f"{k}='{v}'")
+                else:
+                    parts.append(f"{k}={v}")
+            args_str = ", ".join(parts) if parts else ""
+            print(f"[AI 工具] {tool_name}({args_str})")
+            # 工具行挂到当前助手行；没有进行中的助手行就先起一个空行承接
+            if not self._streaming_assistant:
+                self._ai_sidebar.start_assistant_message("")
+            block = self._ai_sidebar.add_tool_call(
+                tool_name=tool_name, status="running", input_data=args_str
+            )
+            # 并行工具调用时 tool_called 全部先到、结果交错返回,
+            # 单一 _current_tool_block 会把结果写错行(表现为工具行永远 running)。
+            # 改为按工具名排队,结果按名字+顺序对号入座。
+            self._pending_tool_blocks.setdefault(tool_name, []).append(block)
+        except Exception as e:  # noqa: BLE001 - 槽异常不能冒到 Qt 事件循环
+            print(f"[MainWindow] 工具行渲染失败: {type(e).__name__}: {e}")
 
     @Slot(str, str)
     def _on_ai_tool_result(self, tool_name: str, result: str):

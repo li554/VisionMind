@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 VisionMind Agent 封装 — 将 CoreCoder 集成到 VisionMind
 
@@ -8,6 +8,7 @@ VisionMind Agent 封装 — 将 CoreCoder 集成到 VisionMind
 支持动态 tool 管理：根据当前界面自动暴露对应的 action 工具。
 """
 
+import os
 import threading
 import time
 import traceback
@@ -15,6 +16,15 @@ from typing import List, Optional
 
 from PySide6.QtCore import QObject, Signal, QThread, QCoreApplication
 from PySide6.QtWidgets import QApplication
+
+
+def _debug_print_enabled() -> bool:
+    """面向开发者的敏感调试打印（用户输入、工具参数、模型输出片段）默认关闭。
+
+    发布版设为 VISIONMIND_DEBUG=1 时才输出，避免用户输入/模型输出落入控制台日志。
+    """
+    return os.environ.get("VISIONMIND_DEBUG", "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 class LLMWorker(QThread):
@@ -45,6 +55,18 @@ class LLMWorker(QThread):
     def _stop_requested(self):
         """兼容旧读法（等价于停止事件是否已置位）。"""
         return self._stop_event.is_set()
+
+    def _emit_tool_result(self, name, result):
+        """CoreCoder 执行完一次工具调用后的统一回执出口。
+
+        回执必须由执行层发，而不能只靠给工具实例贴的 execute 包装：
+        工具集在轮次边界会被重建（每次都是新的 ActionTool 实例），
+        _tool_by_name 里还另有一批从未进过 agent.tools 的兜底实例，
+        这两类实例都没有包装，包装策略会让它们的工具行永远停在 running。
+        """
+        self.tool_result.emit(
+            str(name), result if isinstance(result, str) else str(result)
+        )
 
     def _set_tool_abort_event(self):
         """把"停止事件 + 本 worker"登记到各工具上，供 run_on_main 的等待侧感知。
@@ -91,6 +113,9 @@ class LLMWorker(QThread):
                     return wrapped
 
                 tool.execute = make_wrapper(tool_name, original_execute)
+                # 标记「该实例已自带包装」：CoreCoder 的回执回调据此跳过，
+                # 否则同一次调用会发两次回执。
+                tool._dsh_tool_wrapped = True
                 wrapped_tools.append((tool, original_execute))
             else:
                 # 非 ActionTool（如 GetStateTool）也有 result，需要拦截
@@ -119,6 +144,7 @@ class LLMWorker(QThread):
                         return wrapped
 
                     setattr(tool, 'execute', make_wrapper(tool_name, original_execute))
+                    tool._dsh_tool_wrapped = True
                     wrapped_tools.append((tool, original_execute))
 
         try:
@@ -130,12 +156,14 @@ class LLMWorker(QThread):
                 self.token_received.emit(token)
 
             def on_tool(name, args):
-                print(f"[LLMWorker] 工具调用: {name}({args})")
+                if _debug_print_enabled():
+                    print(f"[LLMWorker] 工具调用: {name}({args})")
                 if self.tool_manager:
                     self.tool_manager.touch_tool(name)
                 self.tool_called.emit(name, args)
 
-            print(f"[LLMWorker] 发送消息给 LLM: {self.user_input[:100]}...")
+            if _debug_print_enabled():
+                print(f"[LLMWorker] 发送消息给 LLM: {self.user_input[:100]}...")
 
             # 停止检查：若用户在 LLM 调用前已请求停止，直接退出
             if self._stop_requested:
@@ -150,8 +178,10 @@ class LLMWorker(QThread):
                 on_token=on_token,
                 on_tool=on_tool,
                 cancel_event=self._stop_event,
+                on_tool_result=self._emit_tool_result,
             )
-            print(f"[LLMWorker] LLM 回复: {result[:200]}...")
+            if _debug_print_enabled():
+                print(f"[LLMWorker] LLM 回复: {result[:200]}...")
 
             # 如果在 agent.chat 执行期间被停止，发出 stopped 信号而非 finished
             if self._stop_requested:
@@ -172,6 +202,8 @@ class LLMWorker(QThread):
             # 恢复原始 execute 方法
             for tool, orig in wrapped_tools:
                 tool.execute = orig
+                # 标记必须与实际包装态同步，否则下次执行会被误判「已发过回执」
+                tool._dsh_tool_wrapped = False
 
 
 class VisionMindAgent(QObject):
@@ -263,7 +295,7 @@ class VisionMindAgent(QObject):
         # Task 9: 初始化 TokenBudgetManager。
         # max_context 与 corecoder Agent 默认 128_000 对齐,避免按 32_000 过早
         # 触发消息压缩(压缩会额外调用 LLM 摘要引发卡顿,且曾注入中间 system)。
-        # system_prompt_token_limit 需大于 Prompt.md 基础提示词(约 2.3k tokens),
+        # system_prompt_token_limit 需大于 PLUGIN.md 基础提示词(约 2.3k tokens),
         # 否则 auto_inject 永远放不下任何插件知识段（曾导致 Agent 缺少
         # 「示例 → 一键标注」等链路知识而四处 search_tools/试错）。
         self._token_budget = TokenBudgetManager(max_context_tokens=128_000,
@@ -345,7 +377,8 @@ class VisionMindAgent(QObject):
             print(f"[VisionMindAgent] 启动意图分析子 Agent 失败: {e}")
 
         # 初始化动态 tool 管理器
-        self._tool_manager = DynamicToolManager(main_window)
+        self._tool_manager = DynamicToolManager(
+            main_window, action_confirmer=self._make_action_confirmer())
 
         # 获取初始 tool 列表
         tools = self._tool_manager.get_tools_for_context(core_tools=self._core_tools)
@@ -857,8 +890,8 @@ class VisionMindAgent(QObject):
     def _request_bash_approval(self, reason: str) -> bool:
         """工作线程调用：向 UI 发出 bash 解锁审批请求并阻塞等待用户决定。
 
-        经 bash_approval_requested 信号跨线程投递到主线程（AgentDialog
-        弹审批卡），用户点击允许/拒绝后经 respond 回调唤醒。超时 120s
+        经 bash_approval_requested 信号跨线程投递到主线程（侧栏弹审批卡），
+        用户点击允许/拒绝后经 respond 回调唤醒。超时 120s
         或用户点「停止」均视为拒绝。
         """
         import threading
@@ -881,11 +914,45 @@ class VisionMindAgent(QObject):
                 break
         return holder["ok"]
 
+    def _make_action_confirmer(self):
+        """破坏性 action 的执行确认器：复用现有审批卡，无明确批准一律拒绝。
+
+        没有主窗口/侧栏审批通道时直接返回 False（无头默认拒绝）；用户点拒绝、
+        超时(120s)或停止任务均视为未批准。显式环境变量
+        VISIONMIND_TEST_AUTO_CONFIRM_ACTIONS=1 仅供无头回归，不是模型可控输入；
+        模型也不能通过工具参数自行确认。
+        """
+
+        def confirm(request):
+            import os as _os
+
+            if _os.environ.get("VISIONMIND_TEST_AUTO_CONFIRM_ACTIONS") == "1":
+                return True
+            if self._main_window is None:
+                return False
+            sidebar = getattr(self._main_window, "_ai_sidebar", None)
+            if sidebar is None or not hasattr(sidebar, "request_tool_approval"):
+                return False
+            request = request or {}
+            action_name = str(request.get("action") or "")
+            desc = str(request.get("description") or "")[:300]
+            params_text = str(request.get("params") or {})
+            if len(params_text) > 400:
+                params_text = params_text[:400] + "…"
+            reason = (
+                "AI 请求执行破坏性动作 %s，该动作可能删除/清空/重置/覆盖数据，"
+                "需要明确确认后才会执行。\n%s\n参数: %s"
+                % (action_name, desc, params_text)
+            )
+            return self._request_tool_approval(action_name, reason)
+
+        return confirm
+
     def _request_tool_approval(self, tool_name: str, reason: str) -> bool:
         """工作线程调用：向 UI 发出高危工具解锁审批请求并阻塞等待用户决定。
 
-        经 tool_approval_requested 信号跨线程投递到主线程（AgentDialog
-        弹审批卡），用户点击允许/拒绝后经 respond 回调唤醒。超时 120s
+        经 tool_approval_requested 信号跨线程投递到主线程（侧栏弹审批卡），
+        用户点击允许/拒绝后经 respond 回调唤醒。超时 120s
         或用户点「停止」均视为拒绝。
         """
         import threading
@@ -916,6 +983,20 @@ class VisionMindAgent(QObject):
         from core.agent.tools.ask_user_tool import AskUserTool
 
         def requester(qlist):
+            import os as _os
+
+            if _os.environ.get("VISIONMIND_TEST_AUTO_ANSWER"):
+                # 自动化测试无人作答：按“每个问题选第一个选项”自动回灌，
+                # 避免 ask_user 永久阻塞把整条回归拖到超时。
+                auto = []
+                for item in qlist:
+                    options = item.get("options") or []
+                    selected = [options[0]] if options else []
+                    auto.append({"id": item.get("id", ""), "selected": selected,
+                                 "custom": "" if selected else "随便"})
+                print("    [VisionMindAgent] 测试模式自动应答 ask_user")
+                return auto
+
             ev = threading.Event()
             holder = {"answers": None}
 
@@ -999,12 +1080,18 @@ class VisionMindAgent(QObject):
         """在主线程上等待 worker 退出，同时继续处理事件（界面保持响应）。"""
         try:
             from PySide6.QtCore import QEventLoop
+            from core.common.builtin_actions import event_pump_enabled
             deadline = time.monotonic() + max(0.0, max_ms / 1000.0)
             while self._worker and self._worker.isRunning():
+                if not event_pump_enabled():
+                    # 关闭期不再泵事件：此时窗口与信号处理器可能已在析构，
+                    # 继续泵会让 Qt 派发到半销毁对象上。
+                    return not self._worker.isRunning()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     # 超时是真实结果：worker 可能仍卡在 LLM 网络调用里
                     return False
+                # crash-scan: ignore 上面已按 event_pump_enabled() 闸门提前返回
                 QApplication.processEvents(
                     QEventLoop.ProcessEventsFlag.AllEvents,
                     int(min(50, remaining * 1000)))
@@ -1127,7 +1214,7 @@ class VisionMindAgent(QObject):
         # 2. 保存调试扩展信息
         import json, os
         from core.agent.prompt_manager import PromptManager
-        from core.corecoder.session import SESSIONS_DIR
+        from core.corecoder.session import sessions_root
 
         # 读取已注入的知识段
         pm = PromptManager.instance()
@@ -1176,7 +1263,7 @@ class VisionMindAgent(QObject):
         }
 
         debug_path = os.path.join(
-            str(SESSIONS_DIR),
+            str(sessions_root()),
             f"_visionmind_{session_id}.json"
         )
         try:

@@ -1,16 +1,40 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 import os
 import shutil
 import cv2
 import numpy as np
 import json
+import logging
+import time
 from typing import List, Dict, Any, Optional
 from core.common.config import Config
 from core.common.settings import settings
+from core.common import breadcrumb
 from core.backend.utils import find_label_file
 from core.backend.formats import (
     load_annotations, save_annotations
 )
+from core.service.class_registry import ClassRegistry
+
+def _report(progress_callback, percent: int) -> None:
+    """进度回调容错：界面已关闭时回调可能抛异常，不能让它中断导入。"""
+    if not progress_callback:
+        return
+    try:
+        progress_callback(max(0, min(100, int(percent))))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _stage(stage_callback, text: str) -> None:
+    """阶段文字回调容错：进度条上的文字只是提示，出错不能中断导入。"""
+    if not stage_callback:
+        return
+    try:
+        stage_callback(str(text))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 class DatasetService:
     def __init__(self, output_root=None):
@@ -23,7 +47,7 @@ class DatasetService:
                 output_root = Config.OUTPUTS_DIR
         self.output_root = output_root
 
-    def import_and_normalize(self, source_dir: str, project_name: str = None, output_root: str = None, force=False, progress_callback=None):
+    def import_and_normalize(self, source_dir: str, project_name: str = None, output_root: str = None, force=False, progress_callback=None, stage_callback=None):
         """
         Imports a dataset from source_dir, copies it to outputs/<project_name>,
         and ensures a normalized structure with det/ and seg/ subfolders.
@@ -40,73 +64,90 @@ class DatasetService:
             # If it's a valid project, we might still want to proceed with importing more data
             pass
 
-        # 2. Scan for images
-        image_extensions = ('.jpg', '.png', '.jpeg', '.bmp')
-        image_files = []
-        for root_walk, dirs, files in os.walk(source_dir):
-            # # Skip output directory if it's inside source_dir
-            # if root in os.path.abspath(root_walk):
-            #     continue
-            for f in files:
-                if f.lower().endswith(image_extensions):
-                    image_files.append(os.path.join(root_walk, f))
+        # 2. 发现阶段：交给导入源注册表（内置 labelme_dir / yolo_dir / coco_json）
+        #    返回 (图片列表, {图: 标注或None}, {图: split}, 类别, 导入源 id)
+        _stage(stage_callback, "正在扫描图片…")
+        _t_discover = time.monotonic()
+        image_files, label_map, split_map, bundle_categories, importer_id = self._discover(source_dir)
+        breadcrumb.mark("import.phase", phase="discover",
+                        secs=round(time.monotonic() - _t_discover, 3))
+        _report(progress_callback, 1)  # 发现阶段完成
 
         if not image_files:
             return {"status": "error", "message": "未在选择的目录中找到图片。"}
 
-        # 3. Get class names from source AND merge with existing project categories
-        class_names = self._load_class_names(source_dir)
-        print(f"[DatasetImport] Loaded class names from source: {class_names}")
-
-        # 3.1 Merge with existing project categories if project already exists
+        # 3. 类别不再预先扫描标注：改成边导入边登记（ClassRegistry 只追加不重排）。
+        #    这里只读几个 O(1) 的小文件；旧路径会解析全部标注（VOC2012 的 1.7 万个
+        #    XML 实测 6.7s），进度条在那段时间停在 3% 不动，用户看到的就是卡死。
         existing_categories = self._load_existing_project_categories(project_output_dir)
-        if existing_categories:
-            print(f"[DatasetImport] Found existing project categories: {existing_categories}")
-            # Merge: existing categories first, then add new ones from source
-            merged_names = list(existing_categories)
-            for name in class_names:
-                if name not in merged_names:
-                    merged_names.append(name)
-            class_names = merged_names
-            print(f"[DatasetImport] Merged categories: {class_names}")
+        initial_names = list(existing_categories or [])
+        for name in list(bundle_categories or []) + self._load_class_names(source_dir):
+            if name not in initial_names:
+                initial_names.append(name)
+        registry = ClassRegistry(initial_names)
+        print(f"[DatasetImport] 初始类别 {len(registry)} 个: {registry.names()}")
+        _report(progress_callback, 2)  # 发现与类别初始化完成，立即进入逐图转换
+        _stage(stage_callback, "正在转换图片…")
 
         # 4. Process each image and track splits
         processed_count = 0
+        labeled_count = 0
         total_count = len(image_files)
         image_splits = {}
         all_found_ids = set()
 
+        last_stage_rev = registry.revision
+        last_stage_ts = 0.0
         for i, img_path in enumerate(image_files):
-            # Determine split (train/val/test)
-            split = self._determine_split(img_path, source_dir)
+            # Determine split (train/val/test)：导入源给出则用它的，否则按路径猜
+            split = split_map.get(img_path) or self._determine_split(img_path, source_dir)
 
-            # Find corresponding label
-            label_path = find_label_file(img_path)
-            if label_path:
-                print(f"[DatasetImport] Found label for {os.path.basename(img_path)}: {label_path}")
+            # Find corresponding label：导入源给出则用它的（含"确实没有标注"），否则自动查找
+            if img_path in label_map:
+                label_path = label_map[img_path]
             else:
-                print(f"[DatasetImport] No label found for {os.path.basename(img_path)}")
+                label_path = find_label_file(img_path)
+            # 逐图打日志在万级数据集上本身就是瓶颈（3 万行 stdout），改为每 200 张
+            # 汇总一条；单张明细降级到 DEBUG。
+            if label_path:
+                labeled_count += 1
+            if (i + 1) % 200 == 0:
+                print(f"[DatasetImport] 进度 {i + 1}/{total_count}（有标注 {labeled_count}，类别 {len(registry)}）")
 
             # Copy and convert (Now saves to flat structure)
             # Returns the final destination path of the image and found class IDs
-            dest_img_path, found_ids = self._process_single_image(img_path, label_path, project_output_dir, class_names, split)
+            dest_img_path, found_ids = self._process_single_image(
+                img_path, label_path, project_output_dir, registry, split)
 
             if found_ids:
                 all_found_ids.update(found_ids)
+
+            # 类别是边导入边长出来的：让它在进度条上可见，否则用户只看到数字在爬。
+            if registry.revision != last_stage_rev:
+                last_stage_rev = registry.revision
+                now = time.monotonic()
+                if now - last_stage_ts >= 0.3:
+                    last_stage_ts = now
+                    _stage(stage_callback, "已识别 %d 个类别：%s" % (
+                        len(registry), "、".join(registry.names()[-6:])))
 
             # Record split in memory
             if dest_img_path:
                 image_splits[dest_img_path] = split
                 processed_count += 1
 
-            # Update progress
-            if progress_callback:
-                progress_callback(int((i + 1) / total_count * 100))
+            if (i + 1) % 500 == 0:
+                breadcrumb.mark("import.progress", done=i + 1, total=total_count,
+                                classes=len(registry))
 
-        # If no class names were found initially, generate them from found IDs
-        if not class_names and all_found_ids:
-            max_id = max(all_found_ids)
-            class_names = [f"class_{i}" for i in range(max_id + 1)]
+            # 2-100%：第一张图处理完进度条就会动
+            _report(progress_callback, 2 + int((i + 1) / total_count * 98))
+
+
+        # 全程没识别出类别（例如纯图片数据集）：按出现过的 id 生成占位类别
+        if len(registry) == 0 and all_found_ids:
+            for cid in range(max(all_found_ids) + 1):
+                registry.add(f"class_{cid}")
 
         # 5. Save dataset_split.json
         split_path = os.path.join(project_output_dir, "dataset_split.json")
@@ -126,7 +167,10 @@ class DatasetService:
             print(f"Error saving dataset_split.json: {e}")
 
         # 6. Generate configuration files for both tasks
-        self._generate_configs(project_output_dir, class_names)
+        _stage(stage_callback, "正在写入配置…")
+        self._generate_configs(project_output_dir, registry.names())
+        breadcrumb.mark("import.phase", phase="config", classes=len(registry),
+                        processed=processed_count)
 
         return {
             "status": "success",
@@ -134,6 +178,46 @@ class DatasetService:
             "output_dir": project_output_dir,
             "project_name": project_name
         }
+
+    def _discover(self, source_dir: str):
+        """用导入源注册表发现数据集；无匹配或加载失败时回退到目录遍历。
+
+        返回值固定为五元组，回退分支的 label_map 只对图片键存在，
+        交给主循环的 `if img_path in label_map` 判断决定是否再用 find_label_file。
+        """
+        try:
+            from core.backend.importers import ensure_builtin_importers
+            from core.common.importers import importers
+            ensure_builtin_importers()
+            picked = importers.select(source_dir)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[DatasetImport] 导入源探测失败，回退内置扫描: {exc}")
+            picked = None
+
+        if picked is not None:
+            source, score = picked
+            try:
+                bundle = source.load(source_dir)
+                if len(bundle) > 0:
+                    print(f"[DatasetImport] 使用导入源 '{source.id}'（匹配度 {score}）：{len(bundle)} 张图片")
+                    label_map = {}
+                    split_map = {}
+                    for name, path in bundle.images.items():
+                        label_map[path] = bundle.label_of(name)
+                        split_map[path] = bundle.split_of(name)
+                    return (list(bundle.images.values()), label_map, split_map,
+                            list(bundle.categories or []), source.id)
+                print(f"[DatasetImport] 导入源 '{source.id}' 未发现可用数据，回退内置扫描")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[DatasetImport] 导入源 '{source.id}' 加载失败，回退内置扫描: {exc}")
+
+        image_extensions = ('.jpg', '.png', '.jpeg', '.bmp')
+        image_files = []
+        for root_walk, dirs, files in os.walk(source_dir):
+            for f in files:
+                if f.lower().endswith(image_extensions):
+                    image_files.append(os.path.join(root_walk, f))
+        return (image_files, {}, {}, [], "")
 
     def _load_class_names(self, source_dir: str) -> List[str]:
         # Search for classes.txt in various possible locations
@@ -163,17 +247,17 @@ class DatasetService:
                 with open(path, 'r', encoding='utf-8') as f:
                     return [line.strip() for line in f if line.strip()]
 
-        # Try to extract class names from annotation files (all formats)
-        class_names = self._extract_class_names_from_annotations(source_dir)
-        if class_names:
-            return class_names
-
+        # 不再回退到「解析全部标注提取类别」：VOC2012 的 17125 个 XML 实测 6.7s，
+        # 而这段发生在进度条动起来之前，用户看到的就是卡死。类别改由导入循环里的
+        # ClassRegistry 边导入边登记（见 _process_single_image）。
+        # _extract_class_names_from_annotations 保留给诊断与旧调用方，导入流程不再用它。
         return []
 
     def _load_existing_project_categories(self, project_dir: str) -> List[str]:
         """加载项目已存在的类别名称（用于合并导入）"""
         # 尝试从det或seg目录下的classes.txt加载
-        for task in ['det', 'seg']:
+        from core.common.task_registry import task_registry
+        for task in [t.id for t in task_registry.all()]:
             classes_path = os.path.join(project_dir, task, "classes.txt")
             if os.path.exists(classes_path):
                 try:
@@ -280,7 +364,12 @@ class DatasetService:
         if 'test' in rel_path: return 'test'
         return 'train'
 
-    def _process_single_image(self, img_path, label_path, project_dir, class_names, split="train"):
+    def _process_single_image(self, img_path, label_path, project_dir, registry, split="train"):
+        """复制图片，并把标注转成项目内的 labelme 格式。
+
+        类别在这里边导入边登记：遇到新名字就追加到 registry 末尾（已有 id 永不改变），
+        所以既不必预先扫描全部标注，也不会让先前写出的文件失效。
+        """
         img_name = os.path.basename(img_path)
         found_ids = []
 
@@ -331,32 +420,47 @@ class DatasetService:
             print(f"Error reading image {img_path}: {e}")
             return dest_path, []
 
-        result = load_annotations(label_path)
-        instances = result.get("annotations", [])
-        if not instances:
-            return dest_path, []
+        try:
+            result = load_annotations(label_path)
+            instances = result.get("annotations", [])
+            if not instances:
+                return dest_path, []
 
-        for inst in instances:
-            if 'label' not in inst and class_names and inst.get('class_id', 0) < len(class_names):
-                inst['label'] = class_names[inst['class_id']]
-            elif 'label' not in inst:
-                inst['label'] = f"class_{inst.get('class_id', 0)}"
-            if "class_id" not in inst:
-                inst["class_id"] = class_names.index(inst["label"])
+            for inst in instances:
+                label = inst.get("label")
+                if not label:
+                    # 只有 class_id 的老格式：按当前快照还原名字，越界则占位
+                    cid = inst.get("class_id", 0)
+                    try:
+                        cid = int(cid)
+                    except (TypeError, ValueError):
+                        cid = 0
+                    label = registry.name_of(cid) or f"class_{cid}"
+                    inst["label"] = label
+                # 用 add 而不是 list.index：源目录的 classes.txt 与标注对不上时，
+                # 旧写法 class_names.index(label) 会抛 ValueError（这里当时不在 try 内），
+                # 一张图的意外类别就能让整批导入中断。add 幂等，新名字自动登记。
+                inst["class_id"] = registry.add(inst["label"])
 
-        found_ids = [inst.get('class_id', 0) for inst in instances]
+            found_ids = [inst.get('class_id', 0) for inst in instances]
 
-        categories = [{"id": i, "name": name} for i, name in enumerate(class_names)]
-        save_data = {
-            "annotations": instances,
-            "image_info": {"filename": img_name, "width": w, "height": h},
-            "categories": categories
-        }
+            save_data = {
+                "annotations": instances,
+                "image_info": {"filename": img_name, "width": w, "height": h},
+                "categories": registry.snapshot(),
+            }
 
-        # 统一保存为labelme格式到annotations/目录
-        ann_dir = os.path.join(project_dir, "annotations")
-        os.makedirs(ann_dir, exist_ok=True)
-        save_annotations(save_data, os.path.join(ann_dir, f"{base_name}.json"), format_type="labelme")
+            # 统一保存为labelme格式到annotations/目录
+            ann_dir = os.path.join(project_dir, "annotations")
+            os.makedirs(ann_dir, exist_ok=True)
+            save_annotations(save_data, os.path.join(ann_dir, f"{base_name}.json"),
+                             format_type="labelme")
+        except Exception as e:  # noqa: BLE001
+            # 单张图出问题不能让整批导入中断：17125 张里丢一张好过全丢。
+            logging.warning("[DatasetImport] 转换失败，已跳过 %s: %s", img_path, e)
+            breadcrumb.mark("import.skip", image=os.path.basename(img_path),
+                            error=str(e)[:80])
+            return dest_path, found_ids
 
         return dest_path, found_ids
 

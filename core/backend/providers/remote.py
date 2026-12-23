@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """云端推理 provider（packaging-plan.md P6）
 
 - endpoint / token 解析自 model_store.cloud_endpoint()（环境变量优先、

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 get_state 工具 — 获取 VisionMind 当前状态快照
 
@@ -85,8 +85,16 @@ class GetStateTool(Tool):
                                 state["hidden_count"] = hidden_count
                                 state["visible_count"] = len(draw_area.annotations) - hidden_count
                                 state["drawing_mode"] = str(draw_area.mode)
-                                mode_names = {0: "edit", 1: "rect", 2: "polygon", 3: "sam", 4: "obb", 5: "roi", 6: "ai_rect"}
-                                state["drawing_mode_name"] = mode_names.get(draw_area.mode, "unknown")
+                                from core.common.drawing_modes import DrawingMode
+                                # 插件贡献的模式没有内置名字，优先查模式目录
+                                mode_name = None
+                                try:
+                                    from plugins.annotation import drawing_modes as _dm
+                                    spec = _dm.mode_by_value(None, draw_area.mode)
+                                    mode_name = spec.id if spec is not None else None
+                                except Exception:  # noqa: BLE001
+                                    mode_name = None
+                                state["drawing_mode_name"] = mode_name or DrawingMode.name_of(draw_area.mode)
                                 state["task_mode"] = getattr(draw_area, 'task_mode', '')
                                 # 像素是否已提交（与当前图同代次）。未提交时下面的
                                 # image_width/height 会被 session 清成 0，agent 若

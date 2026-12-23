@@ -1,0 +1,36 @@
+{
+    "id": "example_task",
+    "name": "示例：任务插件",
+    "version": "1.0.0",
+    "description": "只贡献任务能力、不带页面的插件示例（新增任务类型 + 校验器 + Agent 命令）",
+    "icon": "FLOW",
+    "order": 61,
+    "pluginApiVersion": 2,
+    "contributes": {
+        "taskTypes": [
+            {
+                "id": "cls_plugin",
+                "name": "图像分类（插件示例）",
+                "icon": "PEOPLE",
+                "order": 45,
+                "defaultExport": "coco",
+                "shapeKinds": ["rectangle"],
+                "annotatable": true,
+                "validator": "@validators.py:validate_cls",
+                "exporter": {
+                    "coco": "builtin"
+                }
+            }
+        ],
+        "commands": [
+            {
+                "name": "example_task.list_tasks",
+        "category": "示例",
+                "description": "列出已注册的任务类型（演示插件贡献的 Agent 命令）",
+                "target": "@actions.py:list_tasks",
+                "scope": "agent",
+                "read_only": true
+            }
+        ]
+    }
+}

@@ -1,0 +1,15 @@
+VisionMind
+Copyright (c) 2025-2026 VisionMind contributors
+
+VisionMind 自有源代码与插件代码采用 MIT License，完整文本见 LICENSE。
+
+本发行版包含或可选使用第三方软件、开源模型和模型权重。它们不适用 VisionMind 的 MIT
+许可，而遵循各自的上游许可；详见 THIRD_PARTY_NOTICES.md 与随附的许可文件。
+
+- Qt for Python (PySide6) / Qt 6：LGPL-3.0（另可选 GPLv3 或商业许可）
+- Meta Segment Anything / Segment Anything 2：Apache-2.0（官方可选依赖）
+- Meta Segment Anything 3：SAM License（官方可选依赖；权重不随应用分发）
+- SAM 1 / SAM 2 / SAM 3 权重：仅提供 Meta 官方链接，不随 VisionMind 安装包分发
+
+VisionMind 不包含 Ultralytics 运行时，也不分发 YOLO 系列或 SAM3 权重。
+Installing or downloading a third-party package or model does not change its license.

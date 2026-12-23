@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 SAHI 风格的后处理策略模块
 提供 NMS、NMM、GREEDYNMM 三种后处理算法

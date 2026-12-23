@@ -1,7 +1,7 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """首启动状态（packaging-plan.md P5）
 
-- 落盘：userdata/output/state/first_run.json（开发态为项目根 output/state/first_run.json）；
+- 落盘：userdata/outputs/states/first_run.json（开发态为项目根 outputs/states/first_run.json）；
 - 快速路径：is_first_run() 只做一次 os.path.exists（单次 stat），远低于 1s，
   向导弹出判断不得触发任何子进程或重 IO；
 - 环境摘要：优先读安装器写入的 env.json（§3 字段合同），缺失时由向导

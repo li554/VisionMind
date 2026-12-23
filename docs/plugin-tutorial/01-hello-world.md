@@ -14,7 +14,7 @@
 plugins/hello_demo/
 ├── plugin.json
 ├── plugin.py
-├── Prompt.md
+├── PLUGIN.md
 ├── __init__.py
 ├── services/
 │   ├── __init__.py
@@ -56,7 +56,7 @@ New-Item -ItemType Directory -Force plugins\hello_demo\interfaces
 四个 `__init__.py` 内容都只有一行许可证声明：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 ```
 
 ## 3. plugin.json：声明插件
@@ -79,7 +79,7 @@ New-Item -ItemType Directory -Force plugins\hello_demo\interfaces
 | 字段 | 说明 |
 |------|------|
 | `id` | 唯一标识，同时也是插件配置键、事件前缀的来源 |
-| `icon` | 图标名，`PluginContext` 会映射为 `FluentIcon`；未知名称使用默认图标 |
+| `icon` | 图标名（`core/common/icons.py` 的 `AppIcon` 名）；未知名称给空图标 |
 | `order` | 导航栏顺序，越小越靠前 |
 | `dependencies` | 依赖的插件 id；`dashboard` 提供项目服务，几乎所有业务插件都依赖它 |
 | `entry` | `文件:类名`，PluginManager 用 importlib 动态加载 |
@@ -105,7 +105,7 @@ New-Item -ItemType Directory -Force plugins\hello_demo\interfaces
 `plugins/hello_demo/services/hello_service.py`：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """HelloService — 最小领域服务示例。
 
 Service 层只做纯数据操作，不导入任何 Qt 组件。
@@ -166,7 +166,7 @@ if len(name) > 32:
 `plugins/hello_demo/interfaces/hello_interface.py`：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """HelloInterface — 最小界面示例。
 
 objectName 必须以 Interface 结尾：
@@ -174,7 +174,7 @@ register_interface 会据此生成 action 前缀（HelloInterface → hello）�
 """
 
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
-from qfluentwidgets import BodyLabel, FluentIcon, InfoBar, LineEdit, PrimaryPushButton
+from core.common.widgets.compat import BodyLabel, FIF, InfoBar, LineEdit, PrimaryPushButton
 
 from core.common.action_registry import action
 from core.common.widgets.base import Interface
@@ -201,7 +201,7 @@ class HelloInterface(Interface):
         self.name_edit.setFixedWidth(240)
         row.addWidget(self.name_edit)
 
-        self.run_btn = PrimaryPushButton(FluentIcon.PLAY, "运行示例 Action")
+        self.run_btn = PrimaryPushButton(FIF.PLAY, "运行示例 Action")
         self.run_btn.clicked.connect(lambda: self.say_ui())
         row.addWidget(self.run_btn)
         row.addStretch()
@@ -239,7 +239,7 @@ class HelloInterface(Interface):
 `plugins/hello_demo/plugin.py`：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 
@@ -279,9 +279,9 @@ hello.say       # service, scope=agent
 hello.say_ui    # interface, scope=ui
 ```
 
-## 7. Prompt.md：告诉 Agent 你是谁
+## 7. PLUGIN.md：告诉 Agent 你是谁
 
-`plugins/hello_demo/Prompt.md`：
+`plugins/hello_demo/PLUGIN.md`：
 
 ```markdown
 # hello_demo — Hello 示例
@@ -300,7 +300,7 @@ hello.say_ui    # interface, scope=ui
 2. **参数**：`name` 为空时使用 World，长度上限 32 个字符。
 ```
 
-Prompt.md 是插件级系统提示，PluginManager 加载插件时会自动读取并注入 Agent。
+PLUGIN.md 是插件级系统提示，PluginManager 加载插件时会自动读取并注入 Agent。
 复杂插件还应调用 `ctx.register_prompt_section(...)` 注册可按需检索的知识段，
 详见 [进阶教程](02-advanced-quality-plugin.md#8-promptmd-与提示词知识段)。
 
@@ -328,13 +328,13 @@ conda run -n sam3 python core/main.py
 
 ### 验证 3：自动化测试
 
-`config/test_plugin_tutorial.json` 里已经包含 hello 的断言。运行前必须先把
+`config/scenario_plugin_tutorial.json` 里已经包含 hello 的断言。运行前必须先把
 `quality` 和 `hello_demo` 都改为 `true` 并重启——两个教程插件默认关闭，
 否则测试会在第一个断言处明确提示“教程插件加载检查：quality 与 hello_demo 需已启用”，
 不会静默跳过。运行：
 
 ```powershell
-conda run -n sam3 python -u core/main.py --test test_plugin_tutorial.json
+conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 ```
 
 关键断言：
@@ -351,7 +351,7 @@ conda run -n sam3 python -u core/main.py --test test_plugin_tutorial.json
 `hello.say`；也可以用项目自带脚本做真实对话自测（需要已配置 AI Key）：
 
 ```powershell
-conda run -n sam3 python scripts/test_agent_action.py --name hello.say
+conda run -n sam3 python tests/tools/test_agent_action.py --name hello.say
 ```
 
 ## 9. 常见错误
@@ -369,6 +369,24 @@ conda run -n sam3 python scripts/test_agent_action.py --name hello.say
 
 1. 给 `hello.say` 增加 `lang` 参数（`zh/en`），用 `enum` 限制取值。
 2. 新增 `hello.say_ui` 的第二个按钮，读取当前项目名，调用 `hello.say(project_name)`。
-3. 把 `Prompt.md` 的规则改成“名字超过 32 字符时提示用户缩短”，观察 Agent 行为变化。
+3. 把 `PLUGIN.md` 的规则改成“名字超过 32 字符时提示用户缩短”，观察 Agent 行为变化。
+
+## 11. 从这个插件继续
+
+hello 插件只覆盖了 `pages` + `services`（服务里注册 `@action`）。插件协议当前是 13 类贡献点：
+`capabilities`、`modelRoles`、`uiGuide`、`pages`、`models`、`taskTypes`、`formats`、`commands`、
+`settings`、`services`、`importers`、`inferenceBackends`、`evaluators`，都可以省掉 `entry`
+只写在 `plugin.json` 的 `contributes` 里（见 [插件协议 v2：贡献点](../architecture/visionmind/03-contribution-points.md)）。
+
+三个立刻能用的能力：
+
+- **热重载**：改完 `plugin.py` 不必重启，配置页「插件管理」点「重新加载」或让 Agent 执行
+  `plugin.reload({"plugin_id": "hello_demo"})`；它会清 `sys.modules` 与 `__pycache__`，
+  并级联重载依赖它的插件。
+- **打包分发**：`python -m core.plugin_pack pack plugins/hello_demo -o dist/hello_demo.vm`，
+  再用配置页「安装插件…」或 `plugin.install` 安装；安装落在 `plugins/hello_demo`，
+  旧版本备份到 `plugins/.backup/hello_demo-<时间戳>`。
+- **录制回放**：内置 `plugins/testing`（左侧导航「自动化测试」）可以把你的点击录成
+  `config/scenario_hello_demo.json`，改完插件后选中该文件直接回放，产物在 `outputs/sessions`。
 
 完成后进入 [02 进阶：完整案例 quality](02-advanced-quality-plugin.md)。

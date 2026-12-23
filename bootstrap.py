@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """打包态启动引导（packaging-plan.md P1）
 
 执行链：VisionMind.exe -> base_python app\\bootstrap.py --userdata <path> -> core.main

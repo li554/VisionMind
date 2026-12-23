@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 
@@ -17,9 +17,8 @@ class DashboardPlugin(IPlugin):
 
     def on_load(self, ctx: PluginContext):
         from core.event_bus import StateType
-        from .interfaces.dashboard_interface import DashboardInterface
 
-        self.interface = DashboardInterface(ctx.project_service)
+        self.interface = self._create_interface(ctx)
         # 先注册 service，让 @action(scope="agent") 优先注册
         ctx.register_service(self.interface.dashboard_service, prefix="dashboard")
         ctx.register_interface(self.interface, "HOME", "项目大厅", order=1)
@@ -47,6 +46,12 @@ class DashboardPlugin(IPlugin):
     def on_unload(self, ctx: PluginContext):
         ctx.remove_interface(self.interface)
         self.interface = None
+
+    @staticmethod
+    def _create_interface(ctx):
+        """项目大厅只有 QML 一版：QWidget 版页面已移除。"""
+        from .interfaces.dashboard_qml_page import DashboardQmlPage
+        return DashboardQmlPage(ctx.project_service)
 
     def _navigate_to_annotation(self, ctx):
         """项目选中后切换到标注界面"""

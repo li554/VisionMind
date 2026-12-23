@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 PromptManager — 插件提示词段注册与注入管理
 
@@ -97,6 +97,34 @@ class PromptManager:
     def register_sections(self, sections: List[PromptSection]):
         for s in sections:
             self.register_section(s)
+
+    # ---- 注销（插件卸载 / 热重载） ----
+
+    def unregister_section(self, section_id: str) -> bool:
+        """移除单个提示词段；同时清掉它的注入记录，便于重载后再次注入。"""
+        with self._lock:
+            before = len(self._sections)
+            self._sections = [s for s in self._sections if s.section_id != section_id]
+            self._injected_lru.pop(section_id, None)
+            return len(self._sections) != before
+
+    def unregister_plugin(self, plugin_id: str) -> int:
+        """移除某个插件注册的全部提示词段（含其 domain 子段），返回移除条数。"""
+        if not plugin_id:
+            return 0
+        with self._lock:
+            kept: List[PromptSection] = []
+            removed = 0
+            for s in self._sections:
+                sid = s.section_id or ""
+                if s.plugin_id == plugin_id or sid == plugin_id or sid.startswith(plugin_id + "."):
+                    self._injected_lru.pop(sid, None)
+                    removed += 1
+                else:
+                    kept.append(s)
+            if removed:
+                self._sections = kept
+            return removed
 
     # ---- 查询 ----
 

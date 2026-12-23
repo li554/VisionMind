@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """模型路径解析器 - 从 core.json 读取模型路径配置，替代 config.py"""
 import json
 import os
@@ -116,8 +116,70 @@ def get_weights_dir() -> str:
     return abs_path
 
 
+def get_custom_models_value() -> dict:
+    """读取 core.json 中 custom_models 的原始值（dict）。
+
+    新格式为 {"instances": [...]}，旧格式按角色分组（{"interactive": [...]}）。
+    两种都原样返回，由调用方决定如何迁移。
+    """
+    _load_config()
+    value = _data.get("custom_models")
+    if not isinstance(value, dict):
+        files = _data.get("files", {})
+        value = files.get("custom_models")
+    return value if isinstance(value, dict) else {}
+
+
+def save_custom_models_value(value: dict) -> None:
+    """把 custom_models 的完整值写回 core.json（原子写，保留文件原有格式）。"""
+    _load_config()
+    path = _config_path()
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            full_data = json.load(f)
+    except Exception:
+        full_data = {}
+
+    if isinstance(full_data, list):
+        item = None
+        for it in full_data:
+            if isinstance(it, dict) and it.get("key") == "custom_models":
+                item = it
+                break
+        if item is None:
+            item = {"key": "custom_models", "title": "自定义模型", "type": "object",
+                    "value": {"instances": []}}
+            full_data.append(item)
+        item["value"] = value
+        files = _data.setdefault("files", {})
+        files["custom_models"] = value
+    else:
+        model_paths = full_data.setdefault("model_paths", {})
+        model_paths["custom_models"] = value
+        _data["custom_models"] = value
+
+    tmp = path + ".tmp"
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(full_data, f, indent=4, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def get_custom_models(role: str = "interactive") -> list:
-    """获取自定义模型列表"""
+    """获取某角色下的自定义模型实例（兼容旧签名，数据源已改为实例表）。"""
+    try:
+        from core.backend.model_instances import instance_store
+        out = []
+        for rec in instance_store.by_role(role):
+            item = dict(rec)
+            item["category"] = rec.get("type", "")
+            out.append(item)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _get_custom_models_legacy(role: str = "interactive") -> list:
+    """旧实现（按角色分组的 custom_models 键），仅供迁移排查。"""
     _load_config()
     custom = _data.get("custom_models", {})
     if not custom:
@@ -130,7 +192,13 @@ def get_custom_models(role: str = "interactive") -> list:
 
 
 def save_custom_models(role, models):
-    """保存自定义模型列表到 core.json，保持原文件格式不变（不破坏 schema 元数据）。"""
+    """已废弃：自定义模型统一由 instance_store 管理，保留空实现兼容旧调用点。"""
+    print("[CustomModel] save_custom_models 已废弃，请改用 instance_store.add/remove")
+    return None
+
+
+def _save_custom_models_legacy(role, models):
+    """旧实现：保存按角色分组的列表（仅迁移期保留，勿调用）。"""
     _load_config()
     _CONFIG_PATH = _config_path()
     try:

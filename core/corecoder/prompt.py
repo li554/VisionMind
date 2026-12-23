@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """System prompt - the instructions that turn an LLM into a coding agent."""
 
 import os

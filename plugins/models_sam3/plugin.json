@@ -1,0 +1,57 @@
+{
+  "id": "models_sam3",
+  "name": "模型：SAM3（示例/文本提示）",
+  "description": "Meta 官方 SAM 3 文本与框提示分割（可选插件；SAM License，不随软件分发权重）",
+  "order": 66,
+  "version": "1.0.0",
+  "icon": "ROBOT",
+  "loadPriority": 10,
+  "pluginApiVersion": 3,
+  "requires": [
+    "capability:models"
+  ],
+  "contributes": {
+    "models": [
+      {
+        "id": "sam3",
+        "name": "SAM3（示例/文本提示）",
+        "role": "example",
+        "roles": [
+          "example",
+          "text"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb"
+        ],
+        "category": "sam3",
+        "familyTokens": [
+          "sam3"
+        ],
+        "supportsReuse": false,
+        "class": "@model.py:SAM3Wrapper",
+        "imgSize": 1008,
+        "weightPathKey": "sam3_path",
+        "catalog": {
+          "name": "SAM 3（官方 PyTorch，文本 / 框提示）",
+          "category": "example",
+          "role": "example",
+          "description": "Meta 官方 SAM 3 模型，支持文本概念与框提示；官方代码/权重适用 SAM License（非开源），需单独安装官方 sam3 并完成 Hugging Face 授权。本软件不提供或分发权重。",
+          "files": [
+            {
+              "filename": "sam3.pt",
+              "target": "weights/sam3/sam3.pt",
+              "url": null,
+              "manual_hint": "需先访问 https://github.com/facebookresearch/sam3 安装官方包并在 https://huggingface.co/facebook/sam3 申请授权，下载官方 sam3.pt 后使用「指定本地路径」导入；适用 SAM License，不随本软件分发。"
+            }
+          ],
+          "requires": {
+            "module": "sam3",
+            "module_label": "官方 SAM 3"
+          }
+        }
+      }
+    ]
+  }
+}

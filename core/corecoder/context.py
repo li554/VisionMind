@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Multi-layer context compression.
 
 Claude Code uses a 4-layer strategy:

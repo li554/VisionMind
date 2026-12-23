@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 提示词管理工具 — 让 Agent 自主发现和注入知识段
 

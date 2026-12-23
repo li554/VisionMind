@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """标注贴合度检查工具 — 经典CV前景提取 + 贴合度指标（后端实现转发）
 
 算法实现已迁移至 core.backend.foreground_check，本模块仅为插件层兼容转发，

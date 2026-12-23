@@ -1,8 +1,8 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 系统提示词构建 — 动态生成 Agent 的系统提示词
 
-Prompt.md 已重写为轻量版，作为基础提示词直接读取（不再含 {tool_list} 占位符）。
+PLUGIN.md 已重写为轻量版，作为基础提示词直接读取（不再含 {tool_list} 占位符）。
 插件专属提示词通过 PromptManager 注册和注入。
 模块维护 _is_dirty 标记，供外部模块（PromptManager、DynamicToolManager）
 在工具/提示词变更时通知缓存失效。
@@ -27,13 +27,13 @@ def is_dirty() -> bool:
 
 
 def _get_prompt_md() -> str:
-    """读取 Prompt.md 模板内容"""
-    prompt_path = Path(__file__).parent.parent / "Prompt.md"
+    """读取 PLUGIN.md 模板内容（宿主基础提示词）"""
+    prompt_path = Path(__file__).parent.parent / "PLUGIN.md"
     return prompt_path.read_text(encoding="utf-8")
 
 
 def _get_agents_md() -> str:
-    """读取 Agent 基础提示词模板（core/Prompt.md）。"""
+    """读取 Agent 基础提示词模板（core/PLUGIN.md）。"""
     return _get_prompt_md()
 
 
@@ -68,11 +68,33 @@ def _build_capability_catalog() -> str:
         return ""
 
 
+def _build_ui_knowledge_rule() -> str:
+    """界面知识查询纪律（固定段）。
+
+    L4 知识问答实测：不写这段时，agent 面对“模型权重在哪管理 / 右栏快捷键是什么”
+    会直接凭印象编造页面名和工具，或回答“平台不支持”，即使 ui.* 工具里有答案。
+    这段把“先查再答”变成硬规则，且明确禁止编造。
+    """
+    return "\n".join([
+        "## 界面知识查询纪律（必须遵守）",
+        "",
+        "回答“某个功能在哪里 / 怎么打开 / 按钮叫什么 / 快捷键是什么 / 页面上有什么”这类界面问题：",
+        "",
+        "1. **先查工具，再回答**：用 `ui.search` 检索界面元素（可按 `kind=nav|button|shortcut|dialog|panel` 过滤）；"
+        "需要字段/控件清单时用 `ui.describe`（如 `ui.describe(\"dialog:添加自定义模型\")`）；"
+        "确认有哪些页面用 `ui.list(kind=\"nav\")`；快捷键清单用 `ui.list(kind=\"shortcut\")`。",
+        "2. **只依据工具返回作答**：页面名、按钮名、快捷键、入口位置都必须来自 `ui.*` / `action.*` 的返回文本；"
+        "不要凭印象给出没有出现在结果里的页面名、工具名或键位。",
+        "3. **查不到就说查不到**：检索结果里没有该元素时，直接说明“没有检索到，建议你在界面上确认”，不要编造答案。",
+        "4. **给可照做的路径**：回答带上入口路径与关键控件名，例如“左侧导航栏 → 底部第 2 项「模型管理」→ 点「下载全部缺失」”。",
+    ])
+
+
 def build_system_prompt(tools) -> str:
     """
     构建完整的系统提示词。
 
-    结构：Prompt.md 基础提示词 + 全量工具能力目录（渐进披露）+ 插件知识段。
+    结构：PLUGIN.md 基础提示词 + 全量工具能力目录（渐进披露）+ 插件知识段。
     能力目录是「Agent 找不到工具」问题的根本兜底：无论本轮 schema 暴露了哪些工具，
     模型始终能看到系统里全部可调用能力，并在需要时直接调用或 activate_tools。
 
@@ -86,7 +108,7 @@ def build_system_prompt(tools) -> str:
     from core.agent.prompt_manager import PromptManager
     plugin_prompt = PromptManager.instance().get_active_formatted()
 
-    parts = [base_prompt]
+    parts = [base_prompt, _build_ui_knowledge_rule()]
     if catalog:
         parts.append(catalog)
     if plugin_prompt:
@@ -112,7 +134,7 @@ def _build_category_overview(tools) -> str:
         ...
         使用 search_tools 查询具体工具名称和参数。
 
-    本函数暂不被 build_system_prompt 调用（Prompt.md 中已有静态分类概览），
+    本函数暂不被 build_system_prompt 调用（PLUGIN.md 中已有静态分类概览），
     保留供调试使用。
 
     Args:

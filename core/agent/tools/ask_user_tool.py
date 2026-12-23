@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ask_user 工具 — 向用户提问并阻塞等待回答(对齐 DSH tool-ask-user 语义)
 
 问题以卡片形式展示在对话侧栏;用户点选选项或输入自定义回答后,

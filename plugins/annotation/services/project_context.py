@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ProjectContext — 手动/自动服务共享的项目状态容器
 
 手动（ManualAnnotationService）与自动（AutoAnnotationService）领域服务

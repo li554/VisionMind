@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 标注服务工具函数 — 纯数据转换，不依赖类状态
 """

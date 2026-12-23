@@ -1,0 +1,52 @@
+name: CI
+
+# 免费公共 runner、无 GPU、最小组装依赖：静态烟测 + 纯逻辑单测 + 无头 QML 集成测试。
+# 真实模型推理 / Agent 回放需要权重与 GPU，不在本工作流中运行。
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: 静态烟测（编译 / SPDX / 治理默认）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 编译与许可静态检查
+        run: python tests/tools/ci_static_checks.py
+
+  unit-qml:
+    name: 无头单测（PySide6 + offscreen，不装 torch）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 最小系统库与依赖（不安装 torch / GPU 运行时）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 fonts-dejavu-core
+          python -m pip install --upgrade pip
+          python -m pip install "PySide6==6.10.2"
+      - name: 版本 / 诊断 / 日志分流单测
+        run: |
+          python tests/common/test_version_consistency.py
+          python tests/common/test_diagnostics.py
+          python tests/common/test_log_split.py
+      - name: QML 无头集成测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tests/plugin/test_about_dialog.py
+          python tests/plugin/test_first_run_wizard.py
+          python tests/plugin/test_qml_confirm.py

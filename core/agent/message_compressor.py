@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 消息历史压缩 — 在 token 预算超阈值时压缩旧消息
 

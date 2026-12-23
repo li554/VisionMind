@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 自定义卡片组件 - 使用纯色边界线避免圆角透明问题
 """
@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPainter, QColor
 from PySide6.QtWidgets import QFrame
 
-from qfluentwidgets.common.style_sheet import isDarkTheme
+from .widgets.theme_colors import is_dark
 
 
 class SolidCardWidget(QFrame):
@@ -70,7 +70,7 @@ class SolidCardWidget(QFrame):
         painter = QPainter(self)
         painter.setRenderHints(QPainter.Antialiasing)
 
-        if isDarkTheme():
+        if is_dark():
             # 暗色主题：使用硬编码颜色
             bgColor = QColor(37, 37, 37)
             borderColor = QColor(51, 51, 51)

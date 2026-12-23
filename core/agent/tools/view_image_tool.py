@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """view_image 工具 — agent 按需读图(机制 B)
 
 工具只返回文本标记 [IMG_VIEW: path, mode, ...]。

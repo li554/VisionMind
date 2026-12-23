@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Core agent loop.
 
 This is the heart of CoreCoder.  The pattern is simple:
@@ -59,7 +59,7 @@ class Agent:
         return [t.schema() for t in self.tools]
 
     def chat(self, user_input: str, on_token=None, on_tool=None,
-             cancel_event=None) -> str:
+             cancel_event=None, on_tool_result=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds.
 
         Args:
@@ -67,6 +67,11 @@ class Agent:
                 在每个 LLM 轮次开始前、每轮工具执行结束后检查，命中即抛
                 KeyboardInterrupt（已发放的 tool_calls 会先回填占位结果，
                 避免历史里出现「无回复的 tool_calls」污染下一次请求）。
+            on_tool_result: 可选回调 (tool_name, result_str)，每执行完一次
+                工具调用就触发一次，覆盖 unknown / 参数错误 / 异常 / 成功
+                四条路径。宿主应当依赖它拿回执，而不要只依赖包装
+                tool.execute：工具集在轮次边界会被重建，实例被替换后包装
+                随之失效，回执就会丢。
         """
         self.messages.append({"role": "user", "content": user_input})
         _raise_if_cancelled(cancel_event)
@@ -98,7 +103,7 @@ class Agent:
                     tc = resp.tool_calls[0]
                     if on_tool:
                         on_tool(tc.name, tc.arguments)
-                    result = self._exec_tool(tc)
+                    result = self._exec_tool(tc, on_tool_result)
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -106,7 +111,9 @@ class Agent:
                     })
                 else:
                     # parallel execution for multiple tool calls
-                    results = self._exec_tools_parallel(resp.tool_calls, on_tool)
+                    results = self._exec_tools_parallel(
+                        resp.tool_calls, on_tool, on_tool_result
+                    )
                     for tc, result in zip(resp.tool_calls, results):
                         self.messages.append({
                             "role": "tool",
@@ -136,23 +143,51 @@ class Agent:
     def _after_round(self):
         """每轮 LLM/tool 处理完成后回调,供宿主覆写。默认空实现。"""
 
-    def _exec_tool(self, tc) -> str:
-        """Execute a single tool call, returning the result string."""
+    def _exec_tool(self, tc, on_tool_result=None) -> str:
+        """Execute a single tool call, returning the result string.
+
+        on_tool_result 存在时，四条返回路径（unknown tool / 参数校验失败 /
+        执行异常 / 正常结果）都会触发一次回执回调，供宿主渲染工具行。
+        """
         tool = self._tool_by_name.get(tc.name)
         if tool is None:
-            return f"Error: unknown tool '{tc.name}'"
+            return self._finish_tool_call(
+                None, tc.name, f"Error: unknown tool '{tc.name}'", on_tool_result
+            )
         # validate arguments first so a TypeError raised *inside* the tool isn't
         # mislabelled as a bad-arguments error from the caller
         try:
             inspect.signature(tool.execute).bind(**tc.arguments)
         except TypeError as e:
-            return f"Error: bad arguments for {tc.name}: {e}"
+            return self._finish_tool_call(
+                tool, tc.name, f"Error: bad arguments for {tc.name}: {e}", on_tool_result
+            )
         try:
-            return tool.execute(**tc.arguments)
+            result = tool.execute(**tc.arguments)
         except Exception as e:
-            return f"Error executing {tc.name}: {e}"
+            return self._finish_tool_call(
+                tool, tc.name, f"Error executing {tc.name}: {e}", on_tool_result
+            )
+        return self._finish_tool_call(tool, tc.name, result, on_tool_result)
 
-    def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
+    def _finish_tool_call(self, tool, name, result, on_tool_result=None):
+        """补发一次工具回执并原样返回结果。
+
+        宿主自己包装过 execute 的实例带 _dsh_tool_wrapped 标记，它已经发过
+        回执，这里跳过以免同一次调用被记两次；未包装的实例（兜底索引里的
+        工具、轮次边界重建出来的新实例）由这里补上。
+        """
+        if on_tool_result is not None and not getattr(tool, "_dsh_tool_wrapped", False):
+            try:
+                on_tool_result(
+                    name, result if isinstance(result, str) else str(result)
+                )
+            except Exception as e:  # 回执回调自身的异常不能影响工具结果
+                print(f"[Agent] 工具回执回调异常: {e}")
+        return result
+
+    def _exec_tools_parallel(self, tool_calls, on_tool=None,
+                            on_tool_result=None) -> list[str]:
         """Execute tool calls, returning results in call order.
 
         分组策略:连续的只读工具并行执行(实际 action 实体经
@@ -166,7 +201,7 @@ class Agent:
             if on_tool:
                 on_tool(tc.name, tc.arguments)
             if not self._is_read_only_call(tc):
-                results[i] = self._exec_tool(tc)
+                results[i] = self._exec_tool(tc, on_tool_result)
                 i += 1
                 continue
             # 收集连续只读段
@@ -178,12 +213,14 @@ class Agent:
                 batch.append(tool_calls[j])
                 j += 1
             if len(batch) == 1:
-                results[i] = self._exec_tool(batch[0])
+                results[i] = self._exec_tool(batch[0], on_tool_result)
             else:
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(8, len(batch))
                 ) as pool:
-                    outs = list(pool.map(self._exec_tool, batch))
+                    outs = list(pool.map(
+                        lambda call: self._exec_tool(call, on_tool_result), batch
+                    ))
                 for k, out in enumerate(outs):
                     results[i + k] = out
             i = j

@@ -1,0 +1,3 @@
+module LucideIcons
+singleton Lucide 1.0 Lucide.qml
+LucideIcon 1.0 LucideIcon.qml

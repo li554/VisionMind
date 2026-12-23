@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """推理路由（packaging-plan.md P6）
 
 对外暴露与 core.backend.unified_inference.unified_inference 同签名的入口，
@@ -55,11 +55,14 @@ def _remote_provider() -> RemoteProvider:
 
 def unified_inference(support_images=None, support_infos=None, query_images=None,
                       texts=None, bboxes=None, points=None, labels=None,
-                      conf=0.5, model_type="sam3", rules=None, mode="reuse",
+                      conf=0.5, model_type=None, rules=None, mode="reuse",
                       verbose=True, refine=True, smooth=False,
                       smooth_epsilon=0.001, img_size=640, geom_label=None,
                       **kwargs):
     """统一推理路由入口（签名与本地实现一致，返回结构一致）。"""
+    if not model_type:
+        from core.backend.core import default_model_for
+        model_type = default_model_for("example")
     kind = route_decision(texts=texts, support_images=support_images,
                           bboxes=bboxes, points=points, labels=labels)
     if kind == "remote":

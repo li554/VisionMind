@@ -1,0 +1,63 @@
+{
+    "id": "testing",
+    "name": "自动化测试",
+    "version": "1.0.0",
+    "description": "自动化测试场景编辑与执行，支持录制操作生成流程并对流程回放",
+    "icon": "TEST",
+    "order": 11,
+    "loadPriority": 100,
+    "dependencies": [],
+    "entry": "plugin.py:TestingPlugin",
+    "contributes": {
+        "uiGuide": [
+            {
+                "id": "panel.testing_editor",
+                "kind": "panel",
+                "title": "自动化测试编辑器",
+                "description": "左栏动作库、中间步骤列表、右栏步骤参数；可新建/打开/保存流程、录制操作、回放流程",
+                "where": "导航「自动化测试」（order=11）",
+                "order": 20
+            },
+            {
+                "id": "button.testing_record",
+                "kind": "button",
+                "title": "开始录制 / 停止录制",
+                "description": "录制真实界面操作并生成流程文件 config/scenario_<场景名>.json，再点一次保存",
+                "where": "自动化测试页顶部工具栏",
+                "order": 21
+            },
+            {
+                "id": "button.testing_run",
+                "kind": "button",
+                "title": "运行 / 回放",
+                "description": "运行当前编辑的流程；每步的执行结果与返回值显示在右栏「运行结果」面板与底部日志抽屉",
+                "where": "自动化测试页顶部工具栏",
+                "order": 22
+            },
+            {
+                "id": "button.testing_run_step",
+                "kind": "button",
+                "title": "运行此步",
+                "description": "只执行右栏当前选中的这一步（Ctrl+Enter），不推进其它步骤；返回值显示在「运行结果」面板",
+                "where": "自动化测试页右栏步骤属性底部、或步骤行悬停工具栏 ▶",
+                "order": 23
+            },
+            {
+                "id": "panel.testing_result",
+                "kind": "panel",
+                "title": "运行结果",
+                "description": "显示上一步动作的返回值：状态、耗时、类型（dict(n)/list[n] 等）与格式化 JSON，可一键复制",
+                "where": "自动化测试页右栏步骤属性下方",
+                "order": 24
+            },
+            {
+                "id": "panel.testing_actions",
+                "kind": "panel",
+                "title": "动作库",
+                "description": "按分类分组列出全部 agent 动作，支持搜索动作名/描述/分类与展开收起；双击动作追加为步骤",
+                "where": "自动化测试页左栏",
+                "order": 25
+            }
+        ]
+    }
+}

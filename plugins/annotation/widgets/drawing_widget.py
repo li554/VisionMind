@@ -1,8 +1,11 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
+import importlib
+import logging
 import traceback
-from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QSize, QPoint, Slot
-from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QCursor, QPolygonF, QTransform, QImageReader
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QSize, QPoint, Slot, QTimer
+from PySide6.QtGui import (QPixmap, QImage, QPainter, QPen, QColor, QCursor, QPolygonF,
+                           QTransform, QImageReader, QPalette)
+from PySide6.QtWidgets import QApplication, QWidget
 from PySide6.QtCore import Qt
 import numpy as np
 import cv2
@@ -12,14 +15,20 @@ from core.common.action_registry import action
 from core.common.background_task import BackgroundTaskRunner
 from .image_decode_service import ImageDecodeService
 
-class DrawingMode:
-    EDIT = 0
-    RECT = 1
-    POLYGON = 2
-    SAM = 3  # AI 点工具 (智能分割点)
-    OBB = 4
-    ROI = 5
-    AI_RECT = 6  # AI 矩形框工具
+
+def _default_task_mode() -> str:
+    """画布初始任务类型：一律取任务注册表的默认任务，不在界面里写死任务名。"""
+    try:
+        from plugins.annotation.common.annotation_profile import default_task_id
+        return default_task_id() or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# 绘制模式的唯一定义在 core/common/drawing_modes.py（agent 工具与状态输出共用），
+# 这里只做重新导出，保持既有 from ...drawing_widget import DrawingMode 的用法。
+from core.common.drawing_modes import DrawingMode  # noqa: E402
+
 
 class DrawingWidget(QWidget):
     annotation_finished = Signal(list) # [x, y, w, h] or points
@@ -41,6 +50,7 @@ class DrawingWidget(QWidget):
     accept_secondary = Signal(int) # 主标注索引，用于接收副标注
     secondary_context_menu_requested = Signal(int, QPoint) # 副标注索引, global_pos
     enhance_toggled = Signal(bool) # 增强状态切换信号，参数为是否显示增强图
+    enhance_dependency_missing = Signal(str) # 增强图缺少可选依赖（libllie）时携带安装建议
 
     def __init__(self, service, parent=None):
         super().__init__(parent)
@@ -59,6 +69,15 @@ class DrawingWidget(QWidget):
         self._decoder.failed.connect(self._on_image_decode_failed,
                                     type=Qt.ConnectionType.QueuedConnection)
 
+        # 主题切换后必须主动重绘：画布是自绘控件（setAutoFillBackground 没开、
+        # 也不用样式表），换主题不会自动让它 repaint，结果浅色主题下仍留着
+        # 上一个主题的深色底。
+        try:
+            from core.common.theme_manager import theme_manager
+            theme_manager.theme_changed.connect(self._on_theme_changed)
+        except Exception:  # noqa: BLE001
+            pass
+
         # 增强图生成器：LibLLIE + numpy 是 CPU 密集操作，原先在 GUI 线程同步执行，
         # 每次切图提交都会冻结界面（审计 D17）。放到单独的线程上，结果带代次校验。
         self._enhancer_runner = BackgroundTaskRunner(parent=self, max_threads=1,
@@ -68,20 +87,28 @@ class DrawingWidget(QWidget):
         # View state
         self.zoom = 1.0  # 缩放级别
         self.pan_offset = QPointF(0, 0)  # 平移偏移
+        # 自适应：为 True 时画布尺寸变化会自动重新 fit（隐藏面板/拖动分隔条后不留空白）；
+        # 用户主动缩放或拖拽视图后置 False，尊重其手动定位。
+        self._auto_fit = True
         self.last_mouse_pos = QPointF(0, 0)
 
         # Drawing state
-        self.mode = DrawingMode.SAM  # 当前绘制模式
+        self.mode = DrawingMode.SAM  # 当前绘制模式（数值，来自 annotation.drawing_modes 目录）
+        self.mode_behavior = "sam"  # 当前模式的交互族（画布按族分派，见 drawing_modes.BEHAVIORS）
+        # 插件注册的新交互族 handler（annotation.drawing_behaviors）；内置族为 None。
+        self._behavior_handler = None
         self.rect_start = None
         self.rect_end = None
         self.current_poly = []  # 当前多边形顶点
+        # 当前未提交的绘制数据（关键点等）：labelme 约定用 points=[[x, y], ...]
+        self.current_annotation = {"points": []}
         self.obb_points = [] # For OBB drawing (3 points usually)
         self.sam_points = []  # SAM点击点列表
 
         # Display state
         self.show_bboxes = True  # 显示边界框
         self.show_labels = True  # 显示标签
-        self.task_mode = 'seg'  # 任务模式(seg/det)
+        self.task_mode = _default_task_mode()  # 任务类型 id（注册表驱动，历史默认 seg）
         self.ai_enabled = True  # AI辅助开关
         self.category_colors = {}  # 类别颜色映射
 
@@ -125,6 +152,11 @@ class DrawingWidget(QWidget):
 
         self.status_text = None
         self.status_color = QColor(200, 200, 200)
+        # 画布状态提示是临时的：超时自动清空，避免「弹一次就一直在画布上挂着」。
+        # 注意 set_status() 里的 OK/NG 是持久标记，不走这个定时器。
+        self._status_clear_timer = QTimer(self)
+        self._status_clear_timer.setSingleShot(True)
+        self._status_clear_timer.timeout.connect(self._clear_status_text)
         self.interactive = True # Whether to allow drawing/editing
 
         # 图像增强相关
@@ -132,7 +164,10 @@ class DrawingWidget(QWidget):
         self._show_enhanced = False  # 当前是否显示增强图
         self._enhance_requested = False  # 用户已请求增强，生成完成后自动切换显示
         self._enhancer_unavailable = False  # 增强器不可用（如缺少 libllie）时不再重试
+        self._libllie_ok = None  # libllie 探测结果缓存（None=未探测）
+        self._libllie_reason = ""  # 不可用原因，用于提示文案
         self._llie_enhancer = None  # LibLLIE增强器实例缓存
+        self._libllie_ok = None  # libllie 可用性探测缓存（None=未探测）
 
     @property
     def annotations(self):
@@ -263,6 +298,45 @@ class DrawingWidget(QWidget):
             return False
 
     @staticmethod
+    def _is_point_annotation(ann):
+        """是否是关键点标注：shape_type 为 point，或"零尺寸 bbox + points"。
+
+        关键点的 bbox 宽度/高度都是 0，若按矩形渲染会画成一个不可见的小点框，
+        所以 paintEvent 必须单独分支。
+        """
+        if not isinstance(ann, dict):
+            return False
+        if ann.get('shape_type') == 'point':
+            return True
+        pts = ann.get('points')
+        if not isinstance(pts, (list, tuple)) or not pts:
+            return False
+        raw_polys = ann.get('polygons')
+        if isinstance(raw_polys, (list, tuple)) and any(
+                DrawingWidget._is_polygon_like(p) for p in raw_polys):
+            return False
+        try:
+            _bx, _by, _bw, _bh = DrawingWidget._safe_bbox(ann)
+        except Exception:  # noqa: BLE001 - paintEvent 内绝不允许抛
+            return False
+        return _bw <= 0 and _bh <= 0
+
+    @staticmethod
+    def _annotation_points(ann):
+        """取关键点坐标 [[x, y], ...]；畸形数据返回空列表而不是抛异常。"""
+        out = []
+        pts = ann.get('points') if isinstance(ann, dict) else None
+        if not isinstance(pts, (list, tuple)):
+            return out
+        for pt in pts:
+            try:
+                if hasattr(pt, '__len__') and len(pt) >= 2:
+                    out.append((float(pt[0]), float(pt[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return out
+
+    @staticmethod
     def _safe_bbox(ann, default=(0.0, 0.0, 0.0, 0.0)):
         """取标注的 bbox 并保证返回 **4 个数值**（审计 D18）。
 
@@ -373,6 +447,8 @@ class DrawingWidget(QWidget):
                 widget_center_x - center_x * self.zoom,
                 widget_center_y - center_y * self.zoom
             )
+            # 聚焦到某条标注是明确指定的视图，尺寸变化时不要自动跳回整图
+            self._auto_fit = False
 
             self.update()
 
@@ -390,6 +466,25 @@ class DrawingWidget(QWidget):
         else:
             self.status_color = QColor(200, 200, 200)
         self.update()
+
+    def _set_status(self, status_text, timeout_ms=4000):
+        """设置临时状态提示，``timeout_ms`` 后自动清除。
+
+        画布右上角的状态文字是挂在画布上的，若不清空会一直显示；
+        所有内部临时提示（缺依赖、正在生成、失败原因等）都走这里。
+        """
+        self.status_text = status_text
+        if status_text:
+            self._status_clear_timer.start(max(500, int(timeout_ms)))
+        else:
+            self._status_clear_timer.stop()
+        self.update()
+
+    def _clear_status_text(self):
+        """清空临时状态提示（由 ``_status_clear_timer`` 触发）。"""
+        if self.status_text is not None:
+            self.status_text = None
+            self.update()
 
     @action("interact.toggle_enhance", description="切换原图/增强图显示。\n- 增强图使用 LibLLIE 模型对低光照图像进行自动增强\n- 需要先加载图像；首次切换会在**后台**生成增强图（较慢），完成后自动切换显示\n- 再次调用可切回原图", category="画布", scope="agent")
     def toggle_enhance(self):
@@ -411,11 +506,22 @@ class DrawingWidget(QWidget):
                 return True
             # 需要生成：**后台**执行，完成后自动切到增强显示。
             # 原先这里同步调用 LibLLIE + numpy，每次切图提交都会冻结 GUI（审计 D17）。
+            # libllie 是可选依赖：缺失时直接提示，不启动后台任务——否则后台线程
+            # 会抛 ModuleNotFoundError 堆栈，看起来像崩溃。
+            if not self._libllie_available():
+                reason = self._libllie_reason or (
+                    "增强图显示需要可选依赖 libllie（低光照增强），当前环境未安装。\n\n"
+                    "安装命令：pip install libllie\n"
+                    "未安装时不影响其它标注功能。")
+                # 只弹界面统一提示条，不在画布状态文字里重复提示（两处都会弹，
+                # 用户会以为是两个不同的问题）；每次点击都重新弹出。
+                self.enhance_dependency_missing.emit(reason)
+                return "错误: 缺少可选依赖 libllie，无法生成增强图（%s）" % reason.splitlines()[0]
             self._enhance_requested = True
             if not self._generate_enhanced_pixmap():
                 self._enhance_requested = False
                 return "错误: 增强图生成失败，请检查图像是否有效"
-            self.status_text = "正在生成增强图..."
+            self._set_status("正在生成增强图...")
             self.update()
             return "增强图正在后台生成，完成后自动切换显示"
 
@@ -440,10 +546,59 @@ class DrawingWidget(QWidget):
             out = np.clip(out, 0, 255).astype(np.uint8)
         return np.ascontiguousarray(out)
 
+    def _libllie_available(self) -> bool:
+        """可选依赖 libllie 是否真的可导入（结果缓存，避免每次切图重复探测）。
+
+        libllie 是「增强图」显示的可选依赖（见 requirements.txt 可选依赖段）。
+        只查 ``find_spec`` 不够：editable 安装（``__editable__*.pth``）在源码目录
+        被删除/移动后，find_spec 返回 None 而 dist-info 仍在，用户会看到
+        「装了却报缺库」。这里以真实 import 为准，并记录失败原因给提示文案用。
+        """
+        if self._libllie_ok is None:
+            self._libllie_ok = False
+            error = ""
+            try:
+                importlib.import_module("libllie")
+                self._libllie_ok = True
+            except Exception as exc:  # noqa: BLE001 - 任何导入失败都视为不可用
+                error = str(exc) or exc.__class__.__name__
+            if not self._libllie_ok:
+                self._libllie_reason = self._describe_missing_libllie(error)
+        return self._libllie_ok
+
+    @staticmethod
+    def _describe_missing_libllie(error: str) -> str:
+        """把 libllie 导入失败翻译成用户能照做的提示（区分未安装/安装损坏）。"""
+        base = "增强图显示需要可选依赖 libllie（低光照增强），当前环境不可用。"
+        try:
+            import importlib.metadata as _metadata
+            dist = _metadata.distribution("libllie")
+        except Exception:  # noqa: BLE001 - 没有安装记录 = 单纯未安装
+            return base + "\n\n安装命令：pip install libllie\n未安装时不影响其它标注功能。"
+        # 有安装记录但导入失败：多半是 editable 安装指向的源码目录已不存在
+        detail = "已检测到 libllie 的安装记录，但包无法导入（%s）。" % (error or "未知原因")
+        try:
+            import json
+            direct = dist.read_text("direct_url.json") or ""
+            if direct:
+                url = str(json.loads(direct).get("url", ""))
+                if url.startswith("file:///"):
+                    detail += "\n安装来源：%s" % url[8:].replace("/", "\\")
+        except Exception:  # noqa: BLE001
+            pass
+        return (base + "\n\n" + detail
+                + "\n这通常是 editable 安装指向的源码目录已不存在；"
+                + "可先执行 pip uninstall libllie 清理残留，再按源码目录重新安装。")
+
     def _ensure_enhancer(self):
         """延迟创建增强器（只会在增强工作线程里被调用，单线程串行）。"""
         if self._llie_enhancer is None:
-            from libllie.traditional.algorithms import LLIEnhancer
+            try:
+                from libllie.traditional.algorithms import LLIEnhancer
+            except Exception as exc:  # noqa: BLE001
+                # 兜底：入口已拦截，这里只防「装了但导入损坏」的竞态。
+                reason = self._libllie_reason or str(exc)
+                raise RuntimeError(reason) from exc
             self._llie_enhancer = LLIEnhancer.create_enhancer('clahe', output_type='numpy')
         return self._llie_enhancer
 
@@ -472,7 +627,7 @@ class DrawingWidget(QWidget):
         if session is None or not session.is_committed or session.image is None:
             self._enhanced_pixmap = None
             return False
-        if getattr(self, "_enhancer_unavailable", False):
+        if getattr(self, "_enhancer_unavailable", False) or not self._libllie_available():
             return False
         request = {"generation": session.generation, "path": session.path}
         runner = self._enhancer_runner
@@ -487,6 +642,7 @@ class DrawingWidget(QWidget):
                                                  request["path"]),
             on_result=self._on_enhance_ready,
             on_error=self._on_enhance_failed,
+            quiet=True,
         )
         if not started:
             self._pending_enhance_request = request
@@ -508,8 +664,7 @@ class DrawingWidget(QWidget):
                 if self._enhance_requested:
                     self._show_enhanced = True
                     self.enhance_toggled.emit(True)
-                self.status_text = None
-                self.update()
+                self._set_status(None)
         finally:
             self._drain_pending_enhance_request()
 
@@ -520,8 +675,7 @@ class DrawingWidget(QWidget):
             self._enhancer_unavailable = True
             print("[DrawingWidget] 增强器不可用，本次会话内不再尝试")
         self._enhance_requested = False
-        self.status_text = None
-        self.update()
+        self._set_status(None)
         self._drain_pending_enhance_request()
 
     def _drain_pending_enhance_request(self):
@@ -556,6 +710,7 @@ class DrawingWidget(QWidget):
         self.rect_start = None
         self.rect_end = None
         self.current_poly = []
+        self.current_annotation = {"points": []}
         self.obb_points = []
         self.sam_points = []
         self.dragging_annotation = None
@@ -600,6 +755,7 @@ class DrawingWidget(QWidget):
         # 增强图线程池也必须在关闭前排空（它同样会持有 numpy/QImage 内存）
         if not self._enhancer_runner.drain(timeout_ms):
             print(f"[DrawingWidget] 增强线程未在 {timeout_ms}ms 内排空")
+            ok = False
         return ok
 
     def wait_io_idle(self, timeout_ms=3000):
@@ -626,7 +782,7 @@ class DrawingWidget(QWidget):
 
         # 清掉全部瞬时交互状态：切图后它们指向的是**上一张图**的标注下标与坐标
         self._reset_transient_drag_state()
-        self.status_text = None
+        self._set_status(None)
 
         # 切换图片时清除增强缓存（保留增强状态，新图加载后自动生成增强图）
         self._enhanced_pixmap = None
@@ -662,7 +818,7 @@ class DrawingWidget(QWidget):
             return
         self.sam_points = []
         self.current_poly = []
-        self.status_text = None
+        self._set_status(None)
         # 增强了就保持增强：_enhance_requested 表示用户已请求，跨切图继续生成
         if self._show_enhanced or self._enhance_requested:
             self._generate_enhanced_pixmap()
@@ -726,7 +882,7 @@ class DrawingWidget(QWidget):
             if session is not None:
                 session.clear()
             self._reset_transient_drag_state()
-            self.status_text = None
+            self._set_status(None)
             self._enhanced_pixmap = None
             if self._show_enhanced:
                 self._show_enhanced = False
@@ -735,25 +891,47 @@ class DrawingWidget(QWidget):
         finally:
             self._is_clearing = False
 
+    def _apply_fit_view(self) -> bool:
+        """按当前画布尺寸把图像缩放并居中（自适应）。无图或尺寸无效返回 False。"""
+        if not self.image or not self.pixmap:
+            return False
+        win_w, win_h = self.width(), self.height()
+        img_w, img_h = self.original_image_size.width(), self.original_image_size.height()
+        if img_w <= 0 or img_h <= 0:
+            return False
+        if win_w <= 0 or win_h <= 0:
+            self.zoom = 1.0
+        else:
+            self.zoom = max(0.01, min(win_w / img_w, win_h / img_h) * 0.9)
+        self.pan_offset = QPointF(
+            (win_w - img_w * self.zoom) / 2,
+            (win_h - img_h * self.zoom) / 2
+        )
+        self.update()
+        return True
+
     @action("interact.reset_view", description="重置画布视图，使图像完整居中显示。\n- 恢复默认缩放比例，图像居中适配画布大小\n- 需要先加载图像\n- 也可用于取消标注聚焦状态", category="画布", scope="agent")
     def reset_view(self):
         if not self.image or not self.pixmap:
             return "错误: 没有加载图像，无法重置视图"
-        win_w, win_h = self.width(), self.height()
         img_w, img_h = self.original_image_size.width(), self.original_image_size.height()
 
         if img_w <= 0 or img_h <= 0:
             return "错误: 图像尺寸无效"
 
-        if win_w <= 0 or win_h <= 0:
-            self.zoom = 1.0
-        else:
-            self.zoom = max(0.01, min(win_w / img_w, win_h / img_h) * 0.9)
+        self._apply_fit_view()
+        # 恢复自适应：之后画布尺寸变化（隐藏面板、拖动分隔条、窗口缩放）会重新适配
+        self._auto_fit = True
 
-        self.pan_offset = QPointF(
-            (win_w - img_w * self.zoom) / 2,
-            (win_h - img_h * self.zoom) / 2
-        )
+    def resizeEvent(self, event):
+        """画布尺寸变化时按比例重新适配图像。
+
+        侧栏隐藏后画布会变宽，若不在这里重算 fit，图像仍压在旧位置，右侧就是一片空白
+        （用户反馈的“隐藏面板后画布没有自适应扩展”）。
+        """
+        super().resizeEvent(event)
+        if getattr(self, "_auto_fit", False) and self._apply_fit_view():
+            return
         self.update()
 
     def get_transform(self):
@@ -777,32 +955,85 @@ class DrawingWidget(QWidget):
     def from_image_coords(self, p):
         return self.get_transform().map(QPointF(p))
 
-    @action("interact.set_drawing_mode", description="切换画布绘制模式。\n- mode 可选值：\n  - rect: 手动绘制矩形框\n  - polygon: 手动绘制多边形（配合 add_polygon_vertex / close_polygon）\n  - obb: 旋转框（带角度矩形）\n  - roi: 设置感兴趣区域\n  - ai_rect: AI辅助矩形检测\n  - sam: 智能分割（配合 add_sam_point / confirm_sam_annotation）\n  - edit: 编辑模式（选中/修改已有标注）\n- 切换后立即生效\n- 大部分绘制操作要求先切换到对应模式", category="画布", params={"mode": "str"}, scope="agent")
+    @action("interact.set_drawing_mode", description="切换画布绘制模式。\n- mode 可选值：\n  - rect: 手动绘制矩形框\n  - polygon: 手动绘制多边形（配合 add_polygon_vertex / close_polygon）\n  - obb: 旋转框（带角度矩形）\n  - roi: 设置感兴趣区域\n  - ai_rect: AI辅助矩形检测\n  - sam: 智能分割（配合 add_sam_point / confirm_sam_annotation）\n  - point: 关键点标注（点击添加点，配合 add_keypoint / commit_keypoints）\\n  - edit: 编辑模式（选中/修改已有标注）\n- 切换后立即生效\n- 大部分绘制操作要求先切换到对应模式", category="画布", params={"mode": "str"}, scope="agent")
     def set_mode(self, mode):
+        """切换绘制模式：接受模式 id（小写）或模式数值。
+
+        模式目录来自 `annotation.drawing_modes` 扩展点，插件贡献的新模式
+        只要复用一个交互族（behavior），画布就能按族执行既有绘制逻辑。
+        """
+        from plugins.annotation import drawing_modes as annotation_modes
+        from plugins.annotation import behaviors as annotation_behaviors
         if isinstance(mode, str):
-            mode_map = {
-                'edit': DrawingMode.EDIT, 'rect': DrawingMode.RECT,
-                'polygon': DrawingMode.POLYGON, 'sam': DrawingMode.SAM,
-                'obb': DrawingMode.OBB, 'roi': DrawingMode.ROI,
-                'ai_rect': DrawingMode.AI_RECT,
-            }
-            mapped = mode_map.get(mode.lower())
-            if mapped is None:
-                return "错误: 不支持的模式 '%s'，可选值: %s" % (mode, ', '.join(mode_map.keys()))
-            mode = mapped
+            spec = annotation_modes.mode(None, mode.strip().lower())
+            if spec is None:
+                ids = ", ".join(annotation_modes.mode_ids(None))
+                return "错误: 不支持的模式 '%s'，可选值: %s" % (mode, ids)
+            mode = spec.value
+        try:
+            mode = int(mode)
+        except (TypeError, ValueError):
+            return "错误: 不支持的模式 '%s'" % mode
         self.mode = mode
-        if mode in [DrawingMode.RECT, DrawingMode.POLYGON, DrawingMode.OBB]:
+        self.mode_behavior = annotation_modes.behavior_of(mode)
+        self._sync_behavior_handler(annotation_behaviors)
+        if self.mode_behavior in ("rect", "polygon", "obb", "point"):
             self.last_drawing_mode = mode
-        if mode == DrawingMode.EDIT:
+        if self.mode_behavior == "edit":
             self.setCursor(Qt.ArrowCursor)
-        elif mode == DrawingMode.SAM:
+        elif self.mode_behavior == "sam":
             self.setCursor(Qt.PointingHandCursor)
         else:
             self.setCursor(Qt.CrossCursor)
         self.mode_changed.emit(mode)
         self.update()
+        spec = annotation_modes.mode_by_value(None, mode)
         return {"status": "success", "message": "绘制模式已切换",
-                "mode": mode.name.lower() if hasattr(mode, 'name') else str(mode)}
+                "mode": spec.id if spec is not None else str(mode)}
+
+    def _sync_behavior_handler(self, annotation_behaviors):
+        """按当前交互族切换插件 handler：旧 handler 收 on_leave，新 handler 收 on_enter。"""
+        if self._behavior_handler is not None:
+            try:
+                self._behavior_handler.on_leave(self)
+            except Exception:  # noqa: BLE001
+                logging.exception("交互族 %s.on_leave 失败", self.mode_behavior)
+            self._behavior_handler = None
+        handler = annotation_behaviors.handler(None, self.mode_behavior)
+        if handler is not None:
+            try:
+                handler.on_enter(self)
+            except Exception:  # noqa: BLE001
+                logging.exception("交互族 %s.on_enter 失败", self.mode_behavior)
+                handler = None
+        self._behavior_handler = handler
+
+    def _dispatch_behavior(self, method, *args):
+        """把一次画布事件交给插件注册的交互族；返回 True 表示事件已被接管。"""
+        handler = self._behavior_handler
+        if handler is None:
+            return False
+        fn = getattr(handler, method, None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(self, *args))
+        except Exception:  # noqa: BLE001
+            logging.exception("交互族 %s.%s 失败", self.mode_behavior, method)
+            return False
+
+    def commit_shape(self, shape, category=""):
+        """插件交互提交一条标注：走标注服务，由它统一刷新、保存与发事件。"""
+        service = self._service
+        if service is None:
+            return {"status": "error", "message": "当前没有标注服务"}
+        if self.current_image_path is None:
+            return {"status": "error", "message": "当前没有加载图像"}
+        payload = dict(shape or {})
+        if category:
+            payload.setdefault("label", category)
+        self.annotation_modify_started.emit()
+        return service.add_annotation(payload)
 
     def zoom_to_roi(self):
         """Zooms and pans the view to fit the persistent ROI."""
@@ -824,6 +1055,8 @@ class DrawingWidget(QWidget):
             win_w / 2 - (px + pw / 2) * self.zoom,
             win_h / 2 - (py + ph / 2) * self.zoom
         )
+        # ROI 聚焦是明确指定的视图，窗口/画布尺寸变化时不要跳回整图
+        self._auto_fit = False
         self.update()
 
     def toggle_roi_zoom(self):
@@ -856,6 +1089,34 @@ class DrawingWidget(QWidget):
         else:
             self.zoom_to_roi()
 
+    @staticmethod
+    def _canvas_background() -> QColor:
+        """画布底色：深色 #1a1a1a、浅色 #eef1f5，跟随界面主题。
+
+        首选 ThemeManager（它是主题状态的唯一来源；注意不能用 app.palette()
+        判断 —— 界面靠样式表着色，深色主题下 palette.Window 可能仍是 #efefef）。
+        只有在取不到 ThemeManager 时才退回调色板亮度。
+        """
+        try:
+            from core.common.theme_manager import is_dark
+            dark = bool(is_dark())
+        except Exception:  # noqa: BLE001
+            dark = True
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    color = app.palette().color(QPalette.ColorRole.Window)
+                    if color.isValid():
+                        dark = ((color.red() * 299 + color.green() * 587
+                                 + color.blue() * 114) / 1000.0) < 128.0
+            except Exception:  # noqa: BLE001
+                pass
+        return QColor(26, 26, 26) if dark else QColor(238, 241, 245)
+
+    def _on_theme_changed(self, *_args):
+        """主题切换后重绘：自绘控件没有样式表，不会自动刷新底色。"""
+        self.update()
+
     def paintEvent(self, event):
         # 如果正在清理，直接返回，避免访问无效数据
         if self._is_clearing:
@@ -865,11 +1126,15 @@ class DrawingWidget(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
 
+        # 画布底色跟随界面主题：深色 #1a1a1a、浅色 #eef1f5。
+        # 之前写死深灰，浅色主题下整块画布是黑的（空画布、图片外区域都露这块底）。
+        canvas_bg = self._canvas_background()
+        painter.fillRect(self.rect(), canvas_bg)
+
         if not self.pixmap:
-            # 空画布填充与界面/侧栏背景同色（#1a1a1a），保证无接缝色差
-            painter.fillRect(self.rect(), QColor(26, 26, 26))
             if self._decoder.is_busy():
-                painter.setPen(Qt.GlobalColor.white)
+                painter.setPen(Qt.GlobalColor.white if canvas_bg.lightness() < 128
+                               else QColor(32, 36, 42))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "正在加载超大图像...")
             return
 
@@ -913,6 +1178,29 @@ class DrawingWidget(QWidget):
                     edge_color = QColor(base_color.red(), base_color.green(), base_color.blue(), 200)
                     fill_color = QColor(base_color.red(), base_color.green(), base_color.blue(), fill_alpha)
 
+                # 关键点标注：画"圆点 + 十字"，不画 bbox/多边形（其 bbox 是零尺寸）
+                if self._is_point_annotation(ann):
+                    pts = self._annotation_points(ann)
+                    if pts:
+                        radius = (6 if is_selected_or_hover else 4) / safe_zoom
+                        painter.setBrush(QColor(255, 255, 0) if is_selected_or_hover else base_color)
+                        painter.setPen(QPen(edge_color, 1.5 / safe_zoom))
+                        for px_, py_ in pts:
+                            qp = QPointF(px_, py_)
+                            painter.drawEllipse(qp, radius, radius)
+                            painter.drawLine(QPointF(qp.x() - radius * 1.8, qp.y()),
+                                             QPointF(qp.x() + radius * 1.8, qp.y()))
+                            painter.drawLine(QPointF(qp.x(), qp.y() - radius * 1.8),
+                                             QPointF(qp.x(), qp.y() + radius * 1.8))
+                        if self.show_labels:
+                            painter.save()
+                            painter.translate(pts[0][0] + 6 / safe_zoom, pts[0][1] - 6 / safe_zoom)
+                            painter.scale(1 / safe_zoom, 1 / safe_zoom)
+                            painter.setPen(QPen(edge_color, 1))
+                            painter.drawText(QPointF(0, 0), label_name)
+                            painter.restore()
+                    continue
+
                 # Draw Polygons (Masks or OBB) - based on annotation content, not global task_mode
                 # rectangle类型优先使用bbox渲染，即使有polygons数据也不画多边形
                 # `any(len(p) >= 3 ...)` 对畸形元素（如 polygons=[1.0, 2.0] 或 [None]）会抛
@@ -939,7 +1227,7 @@ class DrawingWidget(QWidget):
 
                                     # Enhanced vertices display when selected/hovered or mouse is near
                                     is_point_hover = (self.hover_point == (i, poly_idx, pt_idx)) or (self.dragging_point == (i, poly_idx, pt_idx))
-                                    if self.interactive and (is_selected_or_hover or self.mode == DrawingMode.EDIT or is_point_hover):
+                                    if self.interactive and (is_selected_or_hover or self.mode_behavior == "edit" or is_point_hover):
                                         painter.save()
                                         # Larger and brighter if hovering near this specific point
                                         if is_point_hover:
@@ -973,7 +1261,7 @@ class DrawingWidget(QWidget):
                 painter.drawRect(QRectF(bx, by, bw, bh))
 
                 # Draw Bbox Corners if selected or hovered or mouse is near corner
-                if self.interactive and (is_selected_or_hover or self.mode == DrawingMode.EDIT or (self.hover_point and self.hover_point[0] == i and self.hover_point[1] == -1) or (self.dragging_point and self.dragging_point[0] == i and self.dragging_point[1] == -1)):
+                if self.interactive and (is_selected_or_hover or self.mode_behavior == "edit" or (self.hover_point and self.hover_point[0] == i and self.hover_point[1] == -1) or (self.dragging_point and self.dragging_point[0] == i and self.dragging_point[1] == -1)):
                     corners = [(bx, by), (bx+bw, by), (bx+bw, by+bh), (bx, by+bh)]
                     for pt_idx, (px, py) in enumerate(corners):
                         is_point_hover = (self.hover_point == (i, -1, pt_idx)) or (self.dragging_point == (i, -1, pt_idx))
@@ -1134,7 +1422,7 @@ class DrawingWidget(QWidget):
                     painter.restore()
 
         # 3. Draw SAM points and temporary mask
-        if self.mode == DrawingMode.SAM and self.sam_points:
+        if self.mode_behavior == "sam" and self.sam_points:
             # We can draw something special for the active SAM session if needed
             # But currently they are already in self.annotations as a "preview"
             pass
@@ -1162,21 +1450,32 @@ class DrawingWidget(QWidget):
             painter.drawText(QPointF(px, py - 5 / safe_zoom), "ACTIVE ROI")
 
         # 5. Draw Current Drawing (Rect or Poly or ROI)
-        if self.mode == DrawingMode.ROI:
+        if self.mode_behavior == "roi":
             painter.setPen(QPen(QColor(255, 165, 0), 2 / safe_zoom)) # Orange for ROI
             painter.setBrush(QColor(255, 165, 0, 50))
         else:
             painter.setPen(QPen(QColor(0, 255, 255), 2 / safe_zoom)) # Cyan for others
             painter.setBrush(QColor(0, 255, 255, 50))
 
-        if self.mode in [DrawingMode.RECT, DrawingMode.AI_RECT, DrawingMode.ROI] and self.rect_start and self.rect_end:
+        if self.mode_behavior in ("rect", "ai_rect", "roi") and self.rect_start and self.rect_end:
             r = QRectF(self.rect_start, self.rect_end).normalized()
             # AI_RECT 模式使用不同的颜色
-            if self.mode == DrawingMode.AI_RECT:
+            if self.mode_behavior == "ai_rect":
                 painter.setPen(QPen(QColor(0, 200, 255), 2 / safe_zoom))  # 亮蓝色
                 painter.setBrush(QColor(0, 200, 255, 30))
             painter.drawRect(r)
-        elif self.mode == DrawingMode.POLYGON and self.current_poly:
+        elif self.mode_behavior == "point" and self.current_annotation.get("points"):
+            # 当前正在点选的关键点
+            painter.setPen(QPen(QColor(255, 255, 0), 1.5 / safe_zoom))
+            painter.setBrush(QColor(255, 255, 0))
+            for px_, py_ in self._annotation_points(self.current_annotation):
+                qp = QPointF(px_, py_)
+                painter.drawEllipse(qp, 4 / safe_zoom, 4 / safe_zoom)
+                painter.drawLine(QPointF(qp.x() - 7 / safe_zoom, qp.y()),
+                                 QPointF(qp.x() + 7 / safe_zoom, qp.y()))
+                painter.drawLine(QPointF(qp.x(), qp.y() - 7 / safe_zoom),
+                                 QPointF(qp.x(), qp.y() + 7 / safe_zoom))
+        elif self.mode_behavior == "polygon" and self.current_poly:
             qpoly = QPolygonF()
             for pt in self.current_poly:
                 qpoly.append(pt)
@@ -1195,7 +1494,7 @@ class DrawingWidget(QWidget):
                     painter.setPen(QPen(QColor(0, 255, 255), 1 / safe_zoom))
                     radius = 3 / safe_zoom
                     painter.drawEllipse(pt, radius, radius)
-        elif self.mode == DrawingMode.OBB and self.obb_points:
+        elif self.mode_behavior == "obb" and self.obb_points:
             # Draw OBB preview
             painter.setPen(QPen(QColor(0, 255, 255), 2 / safe_zoom))
             painter.setBrush(QColor(0, 255, 255, 50))
@@ -1319,6 +1618,13 @@ class DrawingWidget(QWidget):
             painter.drawLine(0, local_pos.y(), self.width(), local_pos.y())
             painter.drawLine(local_pos.x(), 0, local_pos.x(), self.height())
 
+        # 6. 插件交互族的预览绘制（内置族没有 handler，这里是直通）
+        if self._behavior_handler is not None:
+            try:
+                self._behavior_handler.paint(self, painter)
+            except Exception:  # noqa: BLE001
+                logging.exception("交互族 %s.paint 失败", self.mode_behavior)
+
     def wheelEvent(self, event):
         # 未提交（无图或在途解码）时不改 zoom/pan：否则会被随后的提交静默覆盖，
         # 用户表现为"滚轮没反应"但状态已被污染
@@ -1333,6 +1639,8 @@ class DrawingWidget(QWidget):
         factor = 1.1 if angle > 0 else 0.9
         self.zoom *= factor
         self.zoom = max(0.1, min(self.zoom, 50.0))
+        # 用户手动缩放了，就不再让 resizeEvent 自动 fit（否则会跳回“整图适配”）
+        self._auto_fit = False
 
         # Adjust pan to keep mouse over same image spot
         new_image_pos = self.to_image_coords(mouse_pos)
@@ -1343,6 +1651,10 @@ class DrawingWidget(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event):
+        # 插件注册的交互族优先处理；返回 True 表示它接管了本次双击。
+        mouse_pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        if self._dispatch_behavior("on_double_click", event, self.to_image_coords(mouse_pos)):
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if self.hover_index != -1:
                 self.annotation_double_clicked.emit(self.hover_index)
@@ -1366,7 +1678,7 @@ class DrawingWidget(QWidget):
                 return
 
         # 1. Highest Priority: SAM confirmation if points exist
-        if self.mode == DrawingMode.SAM and self.sam_points:
+        if self.mode_behavior == "sam" and self.sam_points:
             self.confirm_sam_annotation()  # 通过 @action 方法执行并录制
             return
 
@@ -1487,6 +1799,9 @@ class DrawingWidget(QWidget):
         mouse_pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
         self.last_mouse_pos = QPointF(mouse_pos)
         img_pos = self.to_image_coords(mouse_pos)
+        # 插件注册的交互族优先处理；返回 True 表示它接管了本次按下。
+        if self._dispatch_behavior("on_press", event, img_pos):
+            return
         # 如果点击在图片外部，直接忽略
         if img_pos is None:
             return
@@ -1535,7 +1850,7 @@ class DrawingWidget(QWidget):
                 return
 
             # 2. Handle Mode-specific creation
-            if self.mode == DrawingMode.SAM:
+            if self.mode_behavior == "sam":
                 if img_pos:
                     # Filter points outside ROI
                     if not self.is_inside_roi(img_pos):
@@ -1545,16 +1860,24 @@ class DrawingWidget(QWidget):
                     positive = not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
                     self.add_sam_point(img_pos.x(), img_pos.y(), positive)
 
-            elif self.mode in [DrawingMode.RECT, DrawingMode.AI_RECT, DrawingMode.ROI]:
+            elif self.mode_behavior in ("rect", "ai_rect", "roi"):
                 if img_pos:
                     # Filter rectangle start outside ROI (only for RECT/AI_RECT mode, ROI mode is to define ROI)
-                    if self.mode in [DrawingMode.RECT, DrawingMode.AI_RECT] and not self.is_inside_roi(img_pos):
+                    if self.mode_behavior in ("rect", "ai_rect") and not self.is_inside_roi(img_pos):
                         return
 
                     self.rect_start = img_pos
                     self.rect_end = img_pos
 
-            elif self.mode == DrawingMode.POLYGON:
+            elif self.mode_behavior == "point":
+                if img_pos:
+                    # 关键点同样受 ROI 约束
+                    if not self.is_inside_roi(img_pos):
+                        return
+                    # 只在按下时追加一个点：拖拽（move/release）不产生新点
+                    self.add_keypoint(img_pos.x(), img_pos.y())
+
+            elif self.mode_behavior == "polygon":
                 if img_pos:
                     # Filter polygon points outside ROI
                     if not self.is_inside_roi(img_pos):
@@ -1578,7 +1901,7 @@ class DrawingWidget(QWidget):
                     else:
                         self.add_polygon_vertex(img_pos.x(), img_pos.y())
 
-            elif self.mode == DrawingMode.OBB:
+            elif self.mode_behavior == "obb":
                 if img_pos:
                     if len(self.obb_points) == 0:
                         self.obb_points.append(img_pos)
@@ -1612,7 +1935,7 @@ class DrawingWidget(QWidget):
                         self.obb_points = []
                     self.update()
 
-            elif self.mode == DrawingMode.EDIT:
+            elif self.mode_behavior == "edit":
                 self.select_annotation_at(img_pos.x(), img_pos.y())
                 hit_index = self.selected_index
                 if hit_index != -1:
@@ -2032,6 +2355,11 @@ class DrawingWidget(QWidget):
         # 发送鼠标位置信号
         self.mouse_pos_changed.emit(img_pos)
 
+        # 插件注册的交互族优先处理；返回 True 表示它接管了本次移动。
+        if self._dispatch_behavior("on_move", event, img_pos):
+            self.last_mouse_pos = curr_pos
+            return
+
         # Handle batch selection (Ctrl+drag)
         if self.batch_selecting and img_pos:
             self.batch_selection_end = img_pos
@@ -2053,6 +2381,7 @@ class DrawingWidget(QWidget):
             # 右键/中键拖动始终允许画布平移
             delta = curr_pos - self.last_mouse_pos
             self.pan_offset += delta
+            self._auto_fit = False
             self.last_mouse_pos = curr_pos
             self.update()
             return
@@ -2134,12 +2463,12 @@ class DrawingWidget(QWidget):
                         self.hover_index = i
                         break
 
-                if self.mode == DrawingMode.EDIT or self.hover_point:
+                if self.mode_behavior == "edit" or self.hover_point:
                     self.setCursor(Qt.ArrowCursor if self.hover_index == -1 else Qt.PointingHandCursor)
 
         # 3. Handle Polygon Snapping and Cursor
         self.is_near_first_point = False
-        if self.mode == DrawingMode.POLYGON and not self.hover_point:
+        if self.mode_behavior == "polygon" and not self.hover_point:
             if len(self.current_poly) > 2:
                 p1 = self.from_image_coords(self.current_poly[0])
                 dist = (curr_pos - p1).manhattanLength()
@@ -2156,19 +2485,20 @@ class DrawingWidget(QWidget):
                 else:
                     self.setCursor(Qt.CrossCursor)
 
-        if self.mode == DrawingMode.OBB and not self.hover_point:
+        if self.mode_behavior == "obb" and not self.hover_point:
             self.setCursor(Qt.CrossCursor)
             self.update()
 
         # 4. Handle Panning
         if event.buttons() & Qt.MouseButton.RightButton:
-            if not ((self.mode == DrawingMode.EDIT or self.mode == DrawingMode.SAM) and self.hover_index != -1):
+            if not ((self.mode_behavior in ("edit", "sam")) and self.hover_index != -1):
                 delta = curr_pos - self.last_mouse_pos
                 self.pan_offset += delta
+                self._auto_fit = False
 
         # 5. Handle Rect/ROI Drawing
         elif event.buttons() & Qt.MouseButton.LeftButton:
-            if self.mode in [DrawingMode.RECT, DrawingMode.AI_RECT, DrawingMode.ROI] and self.rect_start:
+            if self.mode_behavior in ("rect", "ai_rect", "roi") and self.rect_start:
                 self.rect_end = img_pos
 
         self.last_mouse_pos = curr_pos
@@ -2183,6 +2513,12 @@ class DrawingWidget(QWidget):
         if not self.interactive:
             if event.button() == Qt.MouseButton.MiddleButton:
                 self.setCursor(Qt.CrossCursor)
+            return
+
+        # 插件注册的交互族优先处理；返回 True 表示它接管了本次释放。
+        mouse_pos = event.position().toPoint() if hasattr(event, 'position') else event.pos()
+        img_pos = self.to_image_coords(mouse_pos)
+        if self._dispatch_behavior("on_release", event, img_pos):
             return
 
         if event.button() == Qt.MouseButton.RightButton:
@@ -2231,13 +2567,13 @@ class DrawingWidget(QWidget):
                 # Annotation was dragged
                 self.dragging_annotation = -1
                 self.annotation_modified.emit()
-            elif self.mode in [DrawingMode.RECT, DrawingMode.AI_RECT, DrawingMode.ROI] and self.rect_start and self.rect_end:
+            elif self.mode_behavior in ("rect", "ai_rect", "roi") and self.rect_start and self.rect_end:
                 r = QRectF(self.rect_start, self.rect_end).normalized()
                 # 最小矩形框尺寸阈值为1像素
                 if r.width() > 1 and r.height() > 1:
                     # 保留浮点数精度，实现亚像素级别的标注
                     bbox = [r.x(), r.y(), r.width(), r.height()]
-                    if self.mode == DrawingMode.ROI:
+                    if self.mode_behavior == "roi":
                         self.persistent_roi = [round(v) for v in bbox]
                         self.roi_selected.emit(self.persistent_roi)
                     else:
@@ -2248,21 +2584,21 @@ class DrawingWidget(QWidget):
                     from core.common.action_recorder import ActionRecorder
                     recorder = ActionRecorder.instance()
                     if recorder.is_recording:
-                        if self.mode == DrawingMode.ROI:
-                            recorder.record_raw_step({
-                                "action": "input.mouse",
-                                "op": "drag",
-                                "x1": int(self.rect_start.x()), "y1": int(self.rect_start.y()),
-                                "x2": int(self.rect_end.x()), "y2": int(self.rect_end.y()),
-                                "description": "拖拽画ROI区域"
-                            })
-                        else:
-                            recorder.record_raw_step({
-                                "action": "draw_rect",
-                                "x": int(r.x()), "y": int(r.y()),
-                                "w": int(r.width()), "h": int(r.height()),
-                                "description": "拖拽画矩形"
-                            })
+                        # 矩形/矩形AI：录成注册动作 manual.draw_rect（图像坐标 + 宽高）。
+                        # 旧实现录裸名 draw_rect 且不带 label，回放要靠短名别名猜动作，
+                        # 参数也可能缺类别；这里直接对齐 manual.draw_rect 的契约。
+                        recorder.record_raw_step({
+                            "action": "manual.draw_rect",
+                            "params": {
+                                "x": int(r.x()),
+                                "y": int(r.y()),
+                                "w": max(1, int(r.width())),
+                                "h": max(1, int(r.height())),
+                            },
+                            "description": "拖拽画矩形",
+                        })
+                        # ROI 拖拽不录制：ROI 是推理范围（视图/模式依赖），回放时
+                        # zoom/pan/绘制模式都可能不同，录下来的拖拽无法稳定复现。
 
                     # Auto switch to EDIT mode
                     self.set_mode(DrawingMode.EDIT)
@@ -2275,6 +2611,9 @@ class DrawingWidget(QWidget):
         # 交互闸门：未提交时不处理快捷键。否则 Backspace 会拿 stale 的 hover_point
         # 去删另一张图/另一个标注的顶点（审计 D7），下标还可能越界。
         if not self._interaction_ready():
+            return
+        # 插件注册的交互族优先处理；返回 True 表示它接管了本次按键。
+        if self._dispatch_behavior("on_key", event):
             return
         if event.key() == Qt.Key.Key_Escape:
             self.current_poly = []
@@ -2294,19 +2633,19 @@ class DrawingWidget(QWidget):
                         self.hover_point = None
                         return
             # Original backspace behavior for polygon drawing
-            if self.mode == DrawingMode.POLYGON and self.current_poly:
+            if self.mode_behavior == "polygon" and self.current_poly:
                 self.current_poly.pop()
                 self.update()
-            elif self.mode == DrawingMode.SAM and self.sam_points:
+            elif self.mode_behavior == "sam" and self.sam_points:
                 self.sam_points.pop()
                 self.sam_point_added.emit(self.sam_points, -1) # -1 indicates removal
                 self.update()
         elif event.key() == Qt.Key.Key_W:
             # Enable drawing mode
-            if self.mode == DrawingMode.EDIT:
+            if self.mode_behavior == "edit":
                 self.set_mode(self.last_drawing_mode)
         elif event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
-            if self.mode == DrawingMode.SAM:
+            if self.mode_behavior == "sam":
                 # Commit SAM session
                 if hasattr(self.parent(), '_sam_active'):
                     self.parent()._sam_active = False
@@ -2316,7 +2655,10 @@ class DrawingWidget(QWidget):
                 self.set_mode(DrawingMode.EDIT)
                 return
 
-            if self.mode == DrawingMode.POLYGON and len(self.current_poly) > 2:
+            if self.mode_behavior == "point":
+                return self.commit_keypoints()
+
+            if self.mode_behavior == "polygon" and len(self.current_poly) > 2:
                 # Convert poly to annotation - 保留浮点数精度
                 pts = [[p.x(), p.y()] for p in self.current_poly]
                 self.annotation_finished.emit(pts)
@@ -2342,6 +2684,7 @@ class DrawingWidget(QWidget):
         if old_img_pos and new_img_pos:
             delta = (new_img_pos - old_img_pos) * self.zoom
             self.pan_offset += delta
+        self._auto_fit = False
         self.update()
         return {"status": "success", "message": "画布已缩放", "zoom": round(self.zoom, 4)}
 
@@ -2349,7 +2692,7 @@ class DrawingWidget(QWidget):
     def add_sam_point(self, x: float, y: float, positive: bool = True):
         if not self._interaction_ready():
             return "错误: 图像尚未加载完成（像素未提交），此时按旧图分辨率校验坐标会落成错标"
-        if self.mode != DrawingMode.SAM:
+        if self.mode_behavior != "sam":
             return "错误: 当前不是 SAM 模式，请先调用 set_drawing_mode('sam') 切换模式"
         image_w = self.original_image_size.width()
         image_h = self.original_image_size.height()
@@ -2361,10 +2704,46 @@ class DrawingWidget(QWidget):
         self.update()
 
     @action("interact.add_polygon_vertex", description="添加多边形顶点。\n- x, y 为图像坐标（像素值）\n- 必须先通过 set_drawing_mode('polygon') 切换到多边形模式\n- 每次调用添加一个顶点，连续调用可勾勒多边形轮廓\n- 添加至少3个顶点后调用 close_polygon() 闭合", category="画布", params={"x": "float", "y": "float"}, scope="agent")
+    def add_keypoint(self, x: float, y: float):
+        """追加一个关键点到 self.current_annotation["points"]（labelme 约定 [[x, y]]）。"""
+        if self.mode_behavior != "point":
+            return "错误: 当前不是关键点模式"
+        try:
+            fx, fy = float(x), float(y)
+        except (TypeError, ValueError):
+            return "错误: 关键点坐标非法"
+        points = self.current_annotation.get("points")
+        if not isinstance(points, list):
+            points = []
+        points.append([fx, fy])
+        self.current_annotation["points"] = points
+        self.update()
+        return {"status": "success", "message": "已添加关键点", "points": points}
+
+    @action("interact.commit_keypoints", description="提交关键点模式中累积的所有点，生成 point 标注。\n- 先用 set_drawing_mode('point') 切到关键点模式，再用 add_keypoint(x, y) 逐点添加\n- 提交后自动切回编辑模式，可用 save_current() 保存", category="画布", scope="agent")
+    def commit_keypoints(self):
+        """把累积的关键点一次性提交为标注（labelme 的 shape_type=point）。"""
+        if self.mode_behavior != "point":
+            return "错误: 当前不是关键点模式"
+        raw = self.current_annotation.get("points") or []
+        pts = []
+        for p in raw:
+            try:
+                pts.append([float(p[0]), float(p[1])])
+            except (TypeError, ValueError, IndexError):
+                continue
+        if not pts:
+            return "错误: 还没有添加关键点"
+        self.annotation_finished.emit(pts)
+        self.current_annotation = {"points": []}
+        self.set_mode(DrawingMode.EDIT)
+        self.update()
+        return {"status": "success", "message": "已提交 %d 个关键点" % len(pts), "points": pts}
+
     def add_polygon_vertex(self, x: float, y: float):
         if not self._interaction_ready():
             return "错误: 图像尚未加载完成（像素未提交），此时按旧图分辨率校验坐标会落成错标"
-        if self.mode != DrawingMode.POLYGON:
+        if self.mode_behavior != "polygon":
             return "错误: 当前不是多边形模式，请先调用 set_drawing_mode('polygon') 切换模式"
         image_w = self.original_image_size.width()
         image_h = self.original_image_size.height()
@@ -2386,7 +2765,7 @@ class DrawingWidget(QWidget):
 
     @action("interact.confirm_sam_annotation", description="确认当前 SAM 分割预览结果，生成最终标注。\n- 调用前必须已通过 add_sam_point() 添加了至少一个样本点\n- 调用后不可再添加样本点\n- 确认后可用 refine_single_annotation() 精修边缘\n- 确认后调用 save_current() 保存", category="画布", scope="agent")
     def confirm_sam_annotation(self):
-        if self.mode != DrawingMode.SAM:
+        if self.mode_behavior != "sam":
             return "错误: 当前不是 SAM 模式"
         if not self.sam_points:
             return "错误: 没有 SAM 样本点，请先调用 add_sam_point() 添加"

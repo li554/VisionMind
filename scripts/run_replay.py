@@ -6,7 +6,7 @@
 场景集，复用现有 TestEngine 一次跑完。
 
 用法:
-    python scripts/run_replay.py                 # 生成汇总 config（默认 outputs/replay_all.json）
+    python scripts/run_replay.py                 # 生成汇总 config（默认 outputs/sessions/replay_all.json）
     python scripts/run_replay.py --list          # 仅列出纳入的回放文件
     python scripts/run_replay.py --run           # 生成后直接在当前 sam3 环境运行
     python scripts/run_replay.py --out PATH      # 自定义输出路径
@@ -21,7 +21,7 @@ import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(ROOT, "config")
-DEFAULT_OUT = os.path.join(ROOT, "outputs", "replay_all.json")
+DEFAULT_OUT = os.path.join(ROOT, "outputs", "sessions", "replay_all.json")
 
 # 判断某份配置是否属于「真实对话」（含 agent.* 指令）
 _AGENT_RE = re.compile(r'"action"\s*:\s*"(?:agent|remote_agent)\.')
@@ -33,7 +33,7 @@ def collect_replay_files():
     """返回纳入回放汇总的配置文件路径列表（不含 agent 步骤）。"""
     files = []
     for fn in sorted(os.listdir(CONFIG_DIR)):
-        if not (fn.startswith("test_") and fn.endswith(".json")):
+        if not (fn.startswith(("test_", "scenario_")) and fn.endswith(".json")):
             continue
         path = os.path.join(CONFIG_DIR, fn)
         try:

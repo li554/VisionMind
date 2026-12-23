@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 标注插件对话框类
 
@@ -14,16 +14,18 @@ from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QFileDialog,
                              QDialog, QWidget, QLabel, QTabWidget,
                              QListWidgetItem, QPushButton)
-from qfluentwidgets import (PrimaryPushButton, PushButton, TransparentToolButton,
-                            SubtitleLabel, CaptionLabel, BodyLabel, LineEdit,
-                            FluentIcon as FIF, IconWidget,
-                            InfoBar, ListWidget, CheckBox, MessageBox,
-                            MessageBoxBase, ComboBox)
+from core.common.widgets.compat import (BodyLabel, CaptionLabel, CheckBox, ComboBox,
+                                        IconWidget, InfoBar, LineEdit, ListWidget,
+                                        MessageBox, MessageBoxBase, PrimaryPushButton,
+                                        PushButton, SubtitleLabel,
+                                        TransparentToolButton)
+from .ui_state import FIF
 
 from core.common.widgets.base import BaseDialog, ProgressDialog
 from core.backend.path_resolver import get_custom_models, save_custom_models
-from core.backend.core import ModelFactory
 from core.common.settings import settings
+from core.common.widgets.theme_colors import (border, brand, err, faint,
+                                             hover_bg, soft_bg, sub)
 
 
 class CategorySelectionDialog(BaseDialog):
@@ -120,30 +122,56 @@ class AddCustomModelDialog(BaseDialog):
         layout.addWidget(title_label)
 
         desc_label = CaptionLabel("配置自定义模型的参数，添加到可用模型列表")
-        desc_label.setStyleSheet("color: rgba(255, 255, 255, 0.5); font-size: 12px; background: transparent;")
+        desc_label.setStyleSheet("color: %s; font-size: 12px; background: transparent;" % faint())
         layout.addWidget(desc_label)
 
-        if model_role == "interactive":
-            categories = ModelFactory.get_interactive_categories()
-        elif model_role == "refine":
-            categories = ModelFactory.get_refine_categories()
-        elif model_role == "plain":
-            categories = ModelFactory.get_plain_categories()
-        else:
-            categories = ModelFactory.get_auto_categories()
+        from core.backend.model_instances import roles_of, tasks_of, type_entry
+        from core.backend.models.registry import get_registry
 
-        category_label = CaptionLabel("模型类别")
-        category_label.setStyleSheet("font-size: 12px; color: rgba(255, 255, 255, 0.7); background: transparent;")
-        layout.addWidget(category_label)
-        self.category_combo = ComboBox()
-        self.category_combo.addItems(categories)
-        if categories:
-            self.category_combo.setCurrentIndex(0)
-        self.category_combo.setFixedHeight(34)
-        layout.addWidget(self.category_combo)
+        self._role_label = {}
+        all_roles = ["interactive", "example", "refine", "plain"]
+        try:
+            from core import model_api
+            specs = model_api.list_roles()
+            self._role_label = {s.id: s.label for s in specs}
+            all_roles = [s.id for s in specs]
+        except Exception:  # noqa: BLE001
+            pass
+
+        def _role_text(rid):
+            return self._role_label.get(rid, rid)
+
+        self._types = sorted(get_registry().keys())
+
+        type_label = CaptionLabel("模型类型")
+        type_label.setStyleSheet("font-size: 12px; color: %s; background: transparent;" % sub())
+        layout.addWidget(type_label)
+        self.type_combo = ComboBox()
+        for tid in self._types:
+            info = type_entry(tid) or {}
+            roles = "/".join(_role_text(r) for r in roles_of(info)) or "未声明角色"
+            tasks = ",".join(tasks_of(info)) or "全部任务"
+            self.type_combo.addItem(f"{tid}（{roles}｜{tasks}）", userData=tid)
+        if self._types:
+            prefer = 0
+            for idx, tid in enumerate(self._types):
+                if model_role in roles_of(type_entry(tid) or {}):
+                    prefer = idx
+                    break
+            self.type_combo.setCurrentIndex(prefer)
+        self.type_combo.setFixedHeight(34)
+        layout.addWidget(self.type_combo)
+
+        # 类型完全由模型插件贡献：models_* 全被禁用时下拉为空，此时直接禁用
+        # "确定"，否则用户只能撞上一句"未知的模型类型"。
+        self.empty_hint = None
+        if not self._types:
+            self.empty_hint = CaptionLabel("未发现可用模型类型，请先在插件管理中启用 models_* 模型插件")
+            self.empty_hint.setStyleSheet("color: %s; font-size: 12px; background: transparent;" % err())
+            layout.addWidget(self.empty_hint)
 
         name_label = CaptionLabel("模型名称")
-        name_label.setStyleSheet("font-size: 12px; color: rgba(255, 255, 255, 0.7); background: transparent;")
+        name_label.setStyleSheet("font-size: 12px; color: %s; background: transparent;" % sub())
         layout.addWidget(name_label)
         self.name_edit = LineEdit()
         self.name_edit.setPlaceholderText("输入模型名称，不可与已有模型重名")
@@ -151,7 +179,7 @@ class AddCustomModelDialog(BaseDialog):
         layout.addWidget(self.name_edit)
 
         path_label = CaptionLabel("权重文件路径")
-        path_label.setStyleSheet("font-size: 12px; color: rgba(255, 255, 255, 0.7); background: transparent;")
+        path_label.setStyleSheet("font-size: 12px; color: %s; background: transparent;" % sub())
         layout.addWidget(path_label)
         path_layout = QHBoxLayout()
         path_layout.setSpacing(8)
@@ -166,6 +194,47 @@ class AddCustomModelDialog(BaseDialog):
         path_layout.addWidget(self.browse_btn)
         layout.addLayout(path_layout)
 
+        pick_label = CaptionLabel("角色与任务（不勾选 = 继承类型声明）")
+        pick_label.setStyleSheet("font-size: 12px; color: %s; background: transparent;" % sub())
+        layout.addWidget(pick_label)
+        picks = QHBoxLayout()
+        picks.setSpacing(24)
+
+        roles_col = QVBoxLayout()
+        roles_col.setSpacing(4)
+        roles_col.addWidget(CaptionLabel("角色"))
+        self.role_checks = {}
+        for rid in all_roles:
+            cb = CheckBox(_role_text(rid))
+            self.role_checks[rid] = cb
+            roles_col.addWidget(cb)
+        roles_col.addStretch(1)
+
+        tasks_col = QVBoxLayout()
+        tasks_col.setSpacing(4)
+        tasks_col.addWidget(CaptionLabel("任务"))
+        self.task_checks = {}
+        try:
+            from core.common.task_registry import task_registry
+            for t in task_registry.all():
+                if not getattr(t, "annotatable", True):
+                    continue
+                cb = CheckBox(getattr(t, "name", None) or t.id)
+                self.task_checks[t.id] = cb
+                tasks_col.addWidget(cb)
+        except Exception:  # noqa: BLE001
+            pass
+        tasks_col.addStretch(1)
+
+        picks.addLayout(roles_col)
+        picks.addLayout(tasks_col)
+        layout.addLayout(picks)
+
+        self.inherit_btn = PushButton("恢复继承（清空勾选）")
+        self.inherit_btn.setFixedHeight(28)
+        self.inherit_btn.clicked.connect(self._clear_picks)
+        layout.addWidget(self.inherit_btn)
+
         layout.addStretch(1)
 
         btn_layout = QHBoxLayout()
@@ -178,6 +247,7 @@ class AddCustomModelDialog(BaseDialog):
         self.ok_btn.setFixedSize(80, 36)
         self.ok_btn.setStyleSheet("font-size: 13px;")
         self.ok_btn.clicked.connect(self._on_accept)
+        self.ok_btn.setEnabled(bool(self._types))
         btn_layout.addWidget(self.cancel_btn)
         btn_layout.addWidget(self.ok_btn)
         layout.addLayout(btn_layout)
@@ -190,50 +260,39 @@ class AddCustomModelDialog(BaseDialog):
         if path:
             self.path_edit.setText(path)
 
+    def _clear_picks(self):
+        for cb in list(self.role_checks.values()) + list(self.task_checks.values()):
+            cb.setChecked(False)
+
     def _on_accept(self):
         name = self.name_edit.text().strip()
-        category = self.category_combo.currentText()
         weight_path = self.path_edit.text().strip()
+        type_id = self.type_combo.currentData() if self._types else ""
 
         if not name:
             InfoBar.warning("提示", "模型名称不能为空", parent=self)
             return
-
-        all_models = (ModelFactory.get_interactive_models() +
-                      ModelFactory.get_auto_models() +
-                      ModelFactory.get_plain_models() +
-                      ModelFactory.get_refine_models())
-        if name in all_models:
-            InfoBar.warning("提示", f"模型名称 '{name}' 已存在，请使用其他名称", parent=self)
+        if not type_id:
+            InfoBar.warning("提示", "请先选择模型类型（需启用 models_* 插件）", parent=self)
             return
 
+        from ..services.model_provider import models
+        if name in models.all_ids():
+            InfoBar.warning("提示", f"模型名称 '{name}' 已存在，请使用其他名称", parent=self)
+            return
         if not weight_path or not os.path.exists(weight_path):
             InfoBar.warning("提示", "权重文件路径无效或文件不存在", parent=self)
             return
 
-        # 家族归属校验：名字暴露的家族与所选类别角色不同才拦下（角色相同时
-        # 允许改名类别，如 sam 与 sam_onnx 都是交互式）。
-        # 典型场景：在「交互模型」里添加 sam3_ftt.pt —— SAM3 是示例/文本提示
-        # 推理模型（role=auto），不是交互式点选模型。
-        hint_category = ModelFactory.category_for_model_name(name)
-        hint_role = ModelFactory.role_for_category(hint_category) if hint_category else None
-        selected_role = ModelFactory.role_for_category(category)
-        if (hint_category and hint_category != category
-                and hint_role and selected_role and hint_role != selected_role):
-            role_labels = {"interactive": "交互模型", "auto": "示例模型",
-                           "plain": "普通模型", "refine": "细化模型"}
-            InfoBar.warning(
-                "模型归属不匹配",
-                f"「{name}」属于 {hint_category} 家族（应作为"
-                f"{role_labels.get(hint_role, hint_role or '对应角色')}添加），"
-                f"与当前所选类别 {category} 不符。请切换到正确的模型管理页面再添加。",
-                parent=self)
-            return
-
+        roles = [rid for rid, cb in self.role_checks.items() if cb.isChecked()]
+        tasks = [tid for tid, cb in self.task_checks.items() if cb.isChecked()]
         self.result_data = {
             "name": name,
-            "category": category,
+            "type": type_id,
+            "category": type_id,
             "weight_path": weight_path,
+            "roles": roles,
+            "tasks": tasks,
         }
         self.accept()
 
@@ -242,8 +301,7 @@ class ModelSelectionDialog(BaseDialog):
     def __init__(self, model_role: str = "auto", parent=None):
         super().__init__(parent)
         self.model_role = model_role
-        role_titles = {"interactive": "管理交互模型", "auto": "管理示例模型", "plain": "管理普通模型", "refine": "管理细化模型"}
-        self.setWindowTitle(role_titles.get(model_role, "管理模型"))
+        self.setWindowTitle("管理%s" % self._role_label(model_role))
         self.setMinimumSize(560, 520)
         self._selected_model = None
 
@@ -255,15 +313,9 @@ class ModelSelectionDialog(BaseDialog):
         title_label.setStyleSheet("font-size: 16px; font-weight: 600; background: transparent;")
         layout.addWidget(title_label)
 
-        role_descs = {
-            "interactive": "选择要在菜单中显示的模型，或管理自定义模型",
-            "auto": "选择要在菜单中显示的示例模型，或管理自定义模型",
-            "plain": "选择要在菜单中显示的普通模型，或管理自定义模型",
-            "refine": "选择要在菜单中显示的细化模型，或管理自定义模型",
-        }
-        desc_text = role_descs.get(model_role, "选择要在菜单中显示的模型")
+        desc_text = "选择要在菜单中显示的%s，或管理自定义模型" % self._role_label(model_role)
         desc_label = CaptionLabel(desc_text)
-        desc_label.setStyleSheet("color: rgba(255, 255, 255, 0.5); font-size: 12px; background: transparent;")
+        desc_label.setStyleSheet("color: %s; font-size: 12px; background: transparent;" % faint())
         layout.addWidget(desc_label)
 
         self.tab_widget = QTabWidget()
@@ -277,17 +329,17 @@ class ModelSelectionDialog(BaseDialog):
                 padding: 8px 16px;
                 margin: 0 2px;
                 border-bottom: 2px solid transparent;
-                color: rgba(255, 255, 255, 0.6);
+                color: %s;
                 font-size: 13px;
             }
             QTabBar::tab:selected {
-                color: #0078d4;
-                border-bottom: 2px solid #0078d4;
+                color: %s;
+                border-bottom: 2px solid %s;
             }
             QTabBar::tab:hover {
-                color: rgba(255, 255, 255, 0.9);
+                color: %s;
             }
-        """)
+        """ % (faint(), brand(), brand(), sub()))
 
         builtin_tab = QWidget()
         builtin_layout = QVBoxLayout(builtin_tab)
@@ -304,7 +356,7 @@ class ModelSelectionDialog(BaseDialog):
         builtin_toolbar.addStretch(1)
 
         count_label = CaptionLabel()
-        count_label.setStyleSheet("color: rgba(255, 255, 255, 0.4); font-size: 11px; background: transparent;")
+        count_label.setStyleSheet("color: %s; font-size: 11px; background: transparent;" % faint())
         self._builtin_count_label = count_label
         builtin_toolbar.addWidget(count_label)
         builtin_layout.addLayout(builtin_toolbar)
@@ -322,9 +374,9 @@ class ModelSelectionDialog(BaseDialog):
                 background: rgba(0, 120, 212, 0.15);
             }
             QListWidget::item:hover {
-                background: rgba(255, 255, 255, 0.05);
+                background: %s;
             }
-        """)
+        """ % (hover_bg()))
         builtin_layout.addWidget(self.builtin_list)
 
         self.tab_widget.addTab(builtin_tab, "内置模型")
@@ -376,22 +428,66 @@ class ModelSelectionDialog(BaseDialog):
         self._refresh_builtin_list()
         self._refresh_custom_list()
 
+    @staticmethod
+    def _role_label(role: str) -> str:
+        """角色显示名统一取注册表（插件新增角色也不会漏）。"""
+        try:
+            from core import model_api
+            return model_api.role_label(role)
+        except Exception:  # noqa: BLE001
+            return role or "模型"
+
+    def _role_settings_key(self) -> str:
+        """角色白名单设置键（RoleSpec.enabledKey 优先，历史键名回退）。"""
+        try:
+            from core import model_api
+            return model_api.role_enabled_key(self.model_role)
+        except Exception:  # noqa: BLE001
+            return "enabled_%s_models" % (self.model_role or "auto")
+
+    def _rebuild_parent_menu(self):
+        """模型列表变化后重建父界面菜单（内置四类与插件角色都覆盖）。"""
+        parent = self.parent()
+        if parent is None:
+            return
+        fn = getattr(parent, "_rebuild_model_menu_for_role", None)
+        if callable(fn):
+            fn(self.model_role)
+            return
+        from core.backend.models.registry import canonical_role
+
+        rid = canonical_role(self.model_role or "")
+        rebuild_map = {
+            "interactive": "_rebuild_interactive_model_menu",
+            "example": "_rebuild_auto_model_menu",
+            "plain": "_rebuild_plain_model_menu",
+            "refine": "_rebuild_refine_model_menu",
+        }
+        method = rebuild_map.get(rid) or rebuild_map.get((self.model_role or "").strip())
+        if method and hasattr(parent, method):
+            getattr(parent, method)()
+        elif hasattr(parent, "_rebuild_role_model_menu"):
+            parent._rebuild_role_model_menu(rid)
+
     def _refresh_builtin_list(self):
         self.builtin_list.clear()
-        if self.model_role == "interactive":
-            all_models = ModelFactory.get_interactive_models()
-        elif self.model_role == "refine":
-            all_models = ModelFactory.get_refine_models()
-        elif self.model_role == "plain":
-            all_models = ModelFactory.get_plain_models()
-        else:
-            all_models = ModelFactory.get_auto_models()
-        builtin = [m for m in all_models if m not in ModelFactory._custom_weight_paths]
+        from ..services.model_provider import models
+        all_models = models.list_ids(self.model_role)
+        # 远端服务器的模型也会出现在 list_ids 里，但它们不是「内置型号」，
+        # 不能进这一页（勾选后会写进白名单，服务器下线就变成过期 id，
+        # 反过来把内置模型全过滤掉）。远端模型在页面下方单独列出。
+        local_models = [m for m in all_models if not models.remote_of([m])]
+        builtin = models.builtin_of(local_models)
 
-        settings_key_map = {"interactive": "enabled_interactive_models", "refine": "enabled_refine_models", "plain": "enabled_plain_models", "auto": "enabled_auto_models"}
-        settings_key = settings_key_map.get(self.model_role, "enabled_auto_models")
+        settings_key = self._role_settings_key()
         enabled = settings.get(settings_key, None)
-        if enabled is None:
+        if enabled is not None:
+            if isinstance(enabled, str):
+                enabled = [enabled]
+            wanted = set(str(x) for x in enabled if str(x).strip())
+            kept = [m for m in builtin if m in wanted]
+            enabled = kept or builtin[:]
+        else:
             enabled = builtin[:]
 
         enabled_count = len([m for m in builtin if m in enabled])
@@ -441,7 +537,7 @@ class ModelSelectionDialog(BaseDialog):
             info_layout.addWidget(name_label)
 
             type_label = CaptionLabel("内置模型")
-            type_label.setStyleSheet("color: rgba(255, 255, 255, 0.4); font-size: 11px; background: transparent;")
+            type_label.setStyleSheet("color: %s; font-size: 11px; background: transparent;" % faint())
             info_layout.addWidget(type_label)
 
             h_layout.addLayout(info_layout, 1)
@@ -471,7 +567,12 @@ class ModelSelectionDialog(BaseDialog):
         self.custom_list.addItem(add_item)
         self.custom_list.setItemWidget(add_item, add_container)
 
-        custom_models = get_custom_models(self.model_role)
+        from core.backend.model_instances import instance_store
+        custom_models = []
+        for rec in instance_store.by_role(self.model_role):
+            item = dict(rec)
+            item["category"] = rec.get("type", "")
+            custom_models.append(item)
         for i, info in enumerate(custom_models):
             item = QListWidgetItem()
             container = QWidget()
@@ -504,7 +605,7 @@ class ModelSelectionDialog(BaseDialog):
             info_layout.addWidget(name_label)
 
             category_label = CaptionLabel(info['category'])
-            category_label.setStyleSheet("color: rgba(255, 255, 255, 0.4); font-size: 11px; background: transparent;")
+            category_label.setStyleSheet("color: %s; font-size: 11px; background: transparent;" % faint())
             info_layout.addWidget(category_label)
 
             h_layout.addLayout(info_layout, 1)
@@ -514,11 +615,11 @@ class ModelSelectionDialog(BaseDialog):
             del_btn.setToolTip("删除该模型")
             del_btn.setVisible(False)  # 悬浮该行时显示
             del_btn.setStyleSheet("""
-                TransparentToolButton {
+                QToolButton {
                     border-radius: 4px;
                     background: transparent;
                 }
-                TransparentToolButton:hover {
+                QToolButton:hover {
                     background: rgba(255, 80, 80, 0.15);
                 }
             """)
@@ -539,10 +640,10 @@ class ModelSelectionDialog(BaseDialog):
         button.setMinimumHeight(44)
         button.setStyleSheet("""
             QPushButton {
-                background: rgba(255, 255, 255, 0.03);
-                border: 1px dashed rgba(255, 255, 255, 0.22);
+                background: %s;
+                border: 1px dashed %s;
                 border-radius: 8px;
-                color: rgba(255, 255, 255, 0.55);
+                color: %s;
                 font-size: 13px;
                 padding: 8px;
             }
@@ -554,7 +655,7 @@ class ModelSelectionDialog(BaseDialog):
             QPushButton:pressed {
                 background: rgba(0, 120, 212, 0.18);
             }
-        """)
+        """ % (soft_bg(), border(), faint()))
         button.clicked.connect(self._on_add_custom)
         return button
 
@@ -621,10 +722,13 @@ class ModelSelectionDialog(BaseDialog):
             item = self.builtin_list.item(i)
             data = item.data(Qt.ItemDataRole.UserRole)
             if data.get("enabled", True):
-                enabled.append(data["name"])
+                name = data["name"]
+                # 只保存内置型号，远端模型不写进白名单（否则服务器下线后
+                # 白名单全是过期 id，内置模型会被过滤光）。
+                if ":" not in name:
+                    enabled.append(name)
 
-        settings_key_map = {"interactive": "enabled_interactive_models", "refine": "enabled_refine_models", "plain": "enabled_plain_models", "auto": "enabled_auto_models"}
-        settings_key = settings_key_map.get(self.model_role, "enabled_auto_models")
+        settings_key = self._role_settings_key()
         settings.set(settings_key, enabled)
 
         rebuild_map = {
@@ -644,36 +748,28 @@ class ModelSelectionDialog(BaseDialog):
         if dialog.exec_() == QDialog.DialogCode.Accepted and dialog.result_data:
             data = dialog.result_data
 
-            ModelFactory.register_custom_model(data["name"], data["category"], data["weight_path"], role=self.model_role)
-
-            models = get_custom_models(self.model_role)
-            models.append(data)
-            save_custom_models(self.model_role, models)
+            from core.backend.model_instances import instance_store
+            ok, message = instance_store.add(
+                data["name"], data.get("type") or data.get("category", ""),
+                data["weight_path"], roles=data.get("roles") or [],
+                tasks=data.get("tasks") or [])
+            if not ok:
+                InfoBar.warning("添加失败", message, parent=self)
+                return
 
             self._refresh_custom_list()
 
-            rebuild_map = {
-                "interactive": "_rebuild_interactive_model_menu",
-                "auto": "_rebuild_auto_model_menu",
-                "plain": "_rebuild_plain_model_menu",
-                "refine": "_rebuild_refine_model_menu",
-            }
-            rebuild_method = rebuild_map.get(self.model_role)
-            if rebuild_method and hasattr(self.parent(), rebuild_method):
-                getattr(self.parent(), rebuild_method)()
+            self._rebuild_parent_menu()
 
             InfoBar.success("成功", f"已添加自定义模型: {data['name']}", parent=self)
 
     def _on_delete_custom_at(self, index):
-        models = get_custom_models(self.model_role)
+        from core.backend.model_instances import instance_store
+        models = instance_store.by_role(self.model_role)
         if index >= len(models):
             return
         info = models[index]
-
-        ModelFactory.unregister_custom_model(info["name"], role=self.model_role)
-
-        models = [m for m in models if m["name"] != info["name"]]
-        save_custom_models(self.model_role, models)
+        instance_store.remove(info["name"])
 
         self._refresh_custom_list()
 

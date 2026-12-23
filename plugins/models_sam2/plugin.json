@@ -1,0 +1,173 @@
+{
+  "id": "models_sam2",
+  "name": "模型：SAM2（PyTorch / ONNX）",
+  "description": "Meta 官方 SAM 2.1 交互式分割（官方推理，不打包权重）与 ONNX 编解码器模型",
+  "order": 64,
+  "version": "1.0.0",
+  "icon": "ROBOT",
+  "loadPriority": 10,
+  "pluginApiVersion": 3,
+  "requires": [
+    "capability:models"
+  ],
+  "contributes": {
+    "models": [
+      {
+        "id": "sam2_b",
+        "name": "SAM2 ViT-B",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb"
+        ],
+        "category": "sam2",
+        "familyTokens": [
+          "sam2"
+        ],
+        "class": "@sam2.py:SAM2Wrapper",
+        "imgSize": 640,
+        "weightPathKey": "sam2_b_path",
+        "catalog": {
+          "name": "SAM 2.1 Base+（官方 PyTorch）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "Meta 官方 SAM 2.1 Hiera Base+ 模型（Apache-2.0），需安装官方 sam2 包；权重从 Meta 官方链接下载，不随软件分发。",
+          "files": [
+            {
+              "filename": "sam2.1_hiera_base_plus.pt",
+              "target": "weights/sam2/sam2.1_hiera_base_plus.pt",
+              "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt",
+              "size_bytes": 323606802
+            }
+          ],
+          "requires": {
+            "module": "sam2",
+            "module_label": "官方 SAM 2"
+          }
+        }
+      },
+      {
+        "id": "sam2_l",
+        "name": "SAM2 ViT-L",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb"
+        ],
+        "category": "sam2",
+        "familyTokens": [
+          "sam2"
+        ],
+        "class": "@sam2.py:SAM2Wrapper",
+        "imgSize": 640,
+        "weightPathKey": "sam2_l_path",
+        "catalog": {
+          "name": "SAM 2.1 Large（官方 PyTorch）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "Meta 官方 SAM 2.1 Hiera Large 模型（Apache-2.0），需安装官方 sam2 包；权重从 Meta 官方链接下载，不随软件分发。",
+          "files": [
+            {
+              "filename": "sam2.1_hiera_large.pt",
+              "target": "weights/sam2/sam2.1_hiera_large.pt",
+              "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt",
+              "size_bytes": 898083611
+            }
+          ],
+          "requires": {
+            "module": "sam2",
+            "module_label": "官方 SAM 2"
+          }
+        }
+      },
+      {
+        "id": "sam2_onnx_b",
+        "name": "SAM2 ONNX ViT-B",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb"
+        ],
+        "category": "sam2_onnx",
+        "familyTokens": [
+          "sam2_onnx"
+        ],
+        "class": "@sam2_onnx.py:SAM2ONNXWrapper",
+        "imgSize": 1024,
+        "weightPathKey": "sam2_onnx_b_encoder_path,sam2_onnx_b_decoder_path",
+        "catalog": {
+          "name": "SAM 2.1 Base+（ONNX）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "SAM 2.1 Base+ 的 ONNX 版，视频/图像分割的均衡选择。",
+          "files": [
+            {
+              "filename": "sam2.1_hiera_base_plus.encoder.onnx",
+              "target": "weights/sam2/onnx/sam2.1_hiera_base_plus.encoder.onnx",
+              "url": "https://github.com/CVHub520/X-AnyLabeling/releases/download/v2.5.0/sam2.1_hiera_base_plus.encoder.onnx",
+              "size_bytes": 339781223
+            },
+            {
+              "filename": "sam2.1_hiera_base_plus.decoder.onnx",
+              "target": "weights/sam2/onnx/sam2.1_hiera_base_plus.decoder.onnx",
+              "url": "https://github.com/CVHub520/X-AnyLabeling/releases/download/v2.5.0/sam2.1_hiera_base_plus.decoder.onnx",
+              "size_bytes": 20640886
+            }
+          ]
+        }
+      },
+      {
+        "id": "sam2_onnx_l",
+        "name": "SAM2 ONNX ViT-L",
+        "role": "interactive",
+        "roles": [
+          "interactive"
+        ],
+        "tasks": [
+          "det",
+          "seg",
+          "obb"
+        ],
+        "category": "sam2_onnx",
+        "familyTokens": [
+          "sam2_onnx"
+        ],
+        "class": "@sam2_onnx.py:SAM2ONNXWrapper",
+        "imgSize": 1024,
+        "weightPathKey": "sam2_onnx_l_encoder_path,sam2_onnx_l_decoder_path",
+        "catalog": {
+          "name": "SAM 2.1 Large（ONNX）",
+          "category": "interactive",
+          "role": "interactive",
+          "description": "SAM 2.1 Large 的 ONNX 版（约 0.9 GB，精度最高）。",
+          "files": [
+            {
+              "filename": "sam2.1_hiera_large.encoder.onnx",
+              "target": "weights/sam2/onnx/sam2.1_hiera_large.encoder.onnx",
+              "url": "https://github.com/CVHub520/X-AnyLabeling/releases/download/v2.5.0/sam2.1_hiera_large.encoder.onnx",
+              "size_bytes": 889361980
+            },
+            {
+              "filename": "sam2.1_hiera_large.decoder.onnx",
+              "target": "weights/sam2/onnx/sam2.1_hiera_large.decoder.onnx",
+              "url": "https://github.com/CVHub520/X-AnyLabeling/releases/download/v2.5.0/sam2.1_hiera_large.decoder.onnx",
+              "size_bytes": 20640910
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

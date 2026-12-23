@@ -7,7 +7,7 @@
   → 参数定义与校验
   → 事件发布与事件驱动刷新
   → 配置页 / 配置卡片
-  → Prompt.md 加载为知识段 + 手写知识段 + 按需注入
+  → PLUGIN.md 加载为知识段 + 手写知识段 + 按需注入
   → 工具化后被 Agent 调用
 ```
 
@@ -45,7 +45,7 @@
 ```text
 plugins/quality/...                  # 插件本体（本文逐文件给出）
 core/plugins.json                    # 把 "quality" 改为 true（教程插件默认 false）
-config/test_plugin_tutorial.json     # 自动化测试配置（本文 10.2 给出完整内容）
+config/scenario_plugin_tutorial.json     # 自动化测试配置（本文 10.2 给出完整内容）
 ```
 
 ## 1. 场景与指标
@@ -66,7 +66,7 @@ verdict：score < 60 → fail；60-80 → warn；≥ 80 → pass
 ```
 
 > 局限：纯色、低对比度图片的 Laplacian 方差天然偏低，可能被判为“模糊”。
-> 这是统计方法的固有局限，案例在 Prompt.md 与 `quality.metrics` 知识段里都写明：
+> 这是统计方法的固有局限，案例在 PLUGIN.md 与 `quality.metrics` 知识段里都写明：
 > Agent 不得据此建议删除图片。
 
 ## 2. 文件清单
@@ -75,7 +75,7 @@ verdict：score < 60 → fail；60-80 → warn；≥ 80 → pass
 plugins/quality/
 ├── plugin.json                 # 元信息
 ├── plugin.py                   # 注册入口 + 事件订阅
-├── Prompt.md                   # 插件级提示词（加载与注入机制见第 8 节）
+├── PLUGIN.md                   # 插件级提示词（加载与注入机制见第 8 节）
 ├── config.json                 # 配置页 schema + 默认值
 ├── __init__.py
 ├── services/
@@ -83,14 +83,17 @@ plugins/quality/
 │   └── quality_service.py      # 纯数据：指标计算、报告、事件发布
 └── interfaces/
     ├── __init__.py
-    ├── quality_interface.py    # 界面 + QThread + _ui 包装
-    └── settings_card.py        # 自定义配置卡片
+    └── quality_interface.py    # 界面 + QThread + _ui 包装（本文示例写法）
 ```
+
+> 本文示例用 QWidget 写界面，方便逐行讲解。项目里的图像质检插件已改成 QML 页
+> （`plugins/quality/interfaces/quality_qml_page.py` + `quality_actions.py`），
+> 控件名来自 `core/common/widgets/compat.py`；界面层怎么写不影响 service 与 action 的约定。
 
 三个 `__init__.py` 内容可以完全相同，也可以留空：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 ```
 
 ### 2.1 创建目录
@@ -102,7 +105,7 @@ New-Item -ItemType Directory -Force plugins\quality\interfaces
 ```
 
 然后按上面的树创建三个 `__init__.py`、`plugin.json`、`plugin.py`、
-`Prompt.md`、`config.json`。后文的每个代码块都标明了目标文件路径。
+`PLUGIN.md`、`config.json`。后文的每个代码块都标明了目标文件路径。
 
 ### 2.2 plugin.json 完整内容
 
@@ -127,7 +130,7 @@ New-Item -ItemType Directory -Force plugins\quality\interfaces
 | `name` | 是 | 插件列表/配置页显示名，也是加载日志里的名字 | `图像质检` |
 | `version` | 是 | 插件版本，便于排查加载的是哪一版 | `1.0.0` |
 | `description` | 否 | 插件说明，显示在插件列表 | 纯 CPU 图像质量检查 |
-| `icon` | 否 | 插件列表用的 `FluentIcon` 名称；导航栏图标以 `register_interface` 的参数为准 | `SEARCH` |
+| `icon` | 否 | 插件列表用的图标名（`core/common/icons.py` 的 `AppIcon`）；导航栏图标以 `register_interface` 的参数为准 | `SEARCH` |
 | `order` | 否 | **插件列表**排序，越小越靠前；导航栏顺序由 `register_interface(order=...)` 决定 | `4` |
 | `dependencies` | 否 | 依赖插件 id；`dashboard` 提供项目服务 | `["dashboard"]` |
 | `entry` | 是 | `文件名:类名`，PluginManager 动态导入 | `plugin.py:QualityPlugin` |
@@ -214,8 +217,8 @@ Agent 直接调用 `quality.scan_project` 时，走的是同一条 service 路�
 
 ## 4. config.json：配置页 schema
 
-`plugins/quality/config.json` 顶层是字段数组。`ConfigInterface` 启动时读取它，
-自动生成「系统配置 → 插件配置 → 图像质检」页面：
+`plugins/quality/config.json` 顶层是字段数组。设置页（QML，`core/view/config_qml_page.py`）
+启动时读取它，自动生成「系统配置 → 插件配置 → 图像质检」页面：
 
 ```json
 [
@@ -340,27 +343,15 @@ Agent 直接调用 `quality.scan_project` 时，走的是同一条 service 路�
 - `PluginConfig.get()` 读的是 `value`，`value` 不存在时用 `default`；
 - 想恢复默认：把 `value` 改回与 `default` 相同，或删掉 `value` 字段。
 
-### 4.4 配置页对 float 的限制
+### 4.4 float 字段的编辑
 
-当前 `ConfigInterface` 生成插件配置页时，`float` 字段用的是整数 `SpinBox`，
-内部按 ×100 缩放显示。这意味着：
+设置页（QML）对 `float` 字段用浮点输入框，`min`/`max` 直接就是小数边界：
 
-- `int` 字段（`min_width` / `min_height` / `max_images`）在配置页编辑完全正常；
-- `float` 字段（模糊阈值、亮度上下限）在配置页可能出现显示值与实际值不一致，
-  不适合做精细调整。
+- `int` 字段（`min_width` / `min_height` / `max_images`）与 `float` 字段（模糊阈值、亮度上下限）
+  都按原值显示与保存，`80.0` 就显示为 `80.0`；
+- 修改即写回 `plugins/quality/config.json` 的 `value`，需要批量调整时也可以直接编辑文件。
 
-要精确修改浮点阈值，直接编辑 `plugins/quality/config.json` 的 `value`；
-如果需要在界面上精细调节，参考第 9 节的 `QualitySettingsCard`（`DoubleSpinBox`，
-按 1.0 步进），把它放进自己的插件页面——当前 core 不会自动挂载配置卡片。
 无论用哪种方式，service 读取都不受影响：`get_thresholds()` 每次都重新 `load()`。
-
-启动日志会显示配置页已挂载：
-
-```text
-[ConfigInterface] Loaded schema from PluginConfig: 6 items
-[ConfigInterface] Loading config for quality: 6 settings
-[ConfigInterface] Added page for quality
-```
 
 Service 侧用 `PluginConfig` 读取，并且**每次扫描都重新 `load()`**，
 所以配置页保存后无需重启插件：
@@ -370,9 +361,11 @@ self._config.load()
 blur = float(self._config.get("blur_threshold", 80.0))
 ```
 
-> `PluginContext.register_config_card` 是保留的扩展钩子，但当前版本的
-> `ConfigInterface` 实际使用 `config.json` schema 生成配置页。案例两者都提供：
-> `config.json` 是生效路径，`settings_card.py` 展示如何写一个可复用配置卡片。
+> 插件设置统一由 `config.json` 的 schema 生成「图像质检 配置」一页。
+> 自定义配置卡片（`register_config_card`）只用于 schema 表达不了的界面，
+> 本插件**没有注册**它：同一批设置注册两套界面会出现两个页面，且手写页
+> 往往只覆盖少数几项。只有 schema 表达不了的界面（例如远程服务器列表）才用
+> `PluginContext.register_config_card`。
 
 ## 5. Service 层完整代码
 
@@ -382,12 +375,12 @@ blur = float(self._config.get("blur_threshold", 80.0))
 > 用于兼容中文/空格路径，不需要自己实现；`PluginConfig`、`action` 同样来自 core。
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """QualityService — 图像质检纯数据服务。
 
 职责边界：
 - 只做图像读取、指标计算、报告聚合与事件发布；
-- 不导入任何 Qt / qfluentwidgets 组件，可以被 Agent 直接调用；
+- 不导入任何 Qt 组件，可以被 Agent 直接调用；
 - 阈值来自插件目录下的 config.json（由系统配置页写入）。
 """
 
@@ -731,10 +724,10 @@ self._publish_report(report)
 
 ## 6. Interface 层完整代码
 
-`plugins/quality/interfaces/quality_interface.py`：
+`plugins/quality/interfaces/quality_interface.py`（示例写法；项目内已改为 QML 页）：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """QualityInterface — 图像质检界面与 UI 包装 action。
 
 分层约定：
@@ -751,10 +744,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from core.common.widgets.compat import (
     CaptionLabel,
     ComboBox,
-    FluentIcon,
+    FIF,
     InfoBar,
     ListWidget,
     PrimaryPushButton,
@@ -877,11 +870,11 @@ class QualityInterface(Interface):
         self.project_combo.currentIndexChanged.connect(self._on_project_combo_changed)
         header.addWidget(self.project_combo)
 
-        self.scan_btn = PrimaryPushButton(FluentIcon.SEARCH, "扫描项目")
+        self.scan_btn = PrimaryPushButton(FIF.SEARCH, "扫描项目")
         self.scan_btn.clicked.connect(lambda: self.scan_project_ui())
         header.addWidget(self.scan_btn)
 
-        self.check_btn = PushButton(FluentIcon.PHOTO, "检查单张图片")
+        self.check_btn = PushButton(FIF.PHOTO, "检查单张图片")
         self.check_btn.clicked.connect(lambda: self.check_image_ui())
         header.addWidget(self.check_btn)
         layout.addLayout(header)
@@ -1202,7 +1195,7 @@ def on_scan_completed(self, report):
 `plugins/quality/plugin.py`：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.plugin_manager import IPlugin, PluginContext
 
 
@@ -1221,10 +1214,9 @@ class QualityPlugin(IPlugin):
 
     def on_load(self, ctx: PluginContext):
         from core.event_bus import StateType
-        from .interfaces.quality_interface import QualityInterface
-        from .interfaces.settings_card import QualitySettingsCard
+        from .interfaces.quality_qml_page import QualityQmlPage
 
-        self.interface = QualityInterface(ctx.project_service)
+        self.interface = QualityQmlPage(ctx.project_service)
         # service 发布 quality.scan_completed 需要事件总线
         self.interface.quality_service.set_event_bus(ctx.event_bus)
 
@@ -1279,8 +1271,8 @@ class QualityPlugin(IPlugin):
         # 3. 注册界面：自动注册 scope="ui" 的 action，并挂到导航栏
         ctx.register_interface(self.interface, "SEARCH", "图像质检", order=4)
 
-        # 4. 配置卡片（同时存在 config.json schema 驱动的系统配置页）
-        ctx.register_config_card("图像质检设置", QualitySettingsCard, order=30)
+        # 4. 插件设置由 config.json 的 schema 自动生成配置页，
+        #    不再注册手写卡片，避免同一批阈值出现两个页面
 
         # 5. 统一状态事件订阅（事件驱动刷新）
         self._handlers = {
@@ -1315,7 +1307,7 @@ class QualityPlugin(IPlugin):
 register_service        → 先占住 quality.* 的 agent action
 register_prompt_section → 再注册质量指标知识段
 register_interface      → 自动注册 ui action + 导航页 + 自动提示词段
-register_config_card    → 配置卡片
+（配置页由 config.json 生成） → 无需注册卡片
 register_state_handlers → 订阅项目/扫描事件
 ```
 
@@ -1333,13 +1325,13 @@ register_state_handlers → 订阅项目/扫描事件
 - `remove_interface`：移除导航页；
 - 置空引用，便于 GC。
 
-## 8. Prompt.md 与提示词知识段
+## 8. PLUGIN.md 与提示词知识段
 
 先看本案例的提示词文件。它会在插件加载时自动注册为知识段（`AGENTS.md` 优先、
-`Prompt.md` 回退，代码证据见 8.1）；此外 `plugin.py` 还用
+`PLUGIN.md` 回退，代码证据见 8.1）；此外 `plugin.py` 还用
 `register_prompt_section` 手写了两段更细的知识段。
 
-`plugins/quality/Prompt.md`：
+`plugins/quality/PLUGIN.md`：
 
 ````markdown
 # quality — 图像质检插件
@@ -1410,81 +1402,81 @@ verdict: score < 60 → fail；60 ≤ score < 80 → warn；score ≥ 80 → pas
 ### 8.1 运行时到底读哪个文件（代码证据）
 
 先给结论：**插件加载时会读取插件目录的提示词文件——`AGENTS.md` 优先，
-没有则读 `Prompt.md`**，读到的内容注册为 `section_id=<plugin_id>` 的知识段。
+没有则读 `PLUGIN.md`**，读到的内容注册为 `section_id=<plugin_id>` 的知识段。
 这不是推断，可以直接在代码里核对：
 
 | 行为 | 代码位置 | 实际读取的文件 |
 |------|----------|----------------|
-| 读取 core 基础提示词 | `core/agent/system_prompt.py:29-37` | 固定 `core/Prompt.md` |
-| 插件加载后注册提示词知识段 | `core/plugin_manager.py:545-571` | `AGENTS.md` 优先，回退 `Prompt.md` |
+| 读取 core 基础提示词 | `core/agent/system_prompt.py:29-37` | 固定 `core/PLUGIN.md` |
+| 插件加载后注册提示词知识段 | `core/plugin_manager.py:545-571` | `AGENTS.md` 优先，回退 `PLUGIN.md` |
 | 按 `@action` 描述自动聚合知识段 | `core/plugin_manager.py:138-232` | 不读文件，读 action 元数据 |
 | 构建系统提示词 | `core/agent/system_prompt.py:40-59` | 拼接 `PromptManager.get_active_formatted()` |
 
 关键代码（`core/plugin_manager.py:545-551`）：
 
 ```python
-# 加载插件提示词知识段：优先 AGENTS.md，其次 Prompt.md（插件约定载体）
+# 加载插件提示词知识段：优先 AGENTS.md，其次 PLUGIN.md（插件约定载体）
 prompt_file = ""
-for fname in ("AGENTS.md", "Prompt.md"):
+for fname in ("AGENTS.md", "PLUGIN.md"):
     cand = os.path.join(folder_path, fname)
     if os.path.exists(cand):
         prompt_file = cand
         break
 ```
 
-文件名写死在代码里，没有配置项；**兼容的文件名是 `AGENTS.md` 和 `Prompt.md`
+文件名写死在代码里，没有配置项；**兼容的文件名是 `AGENTS.md` 和 `PLUGIN.md`
 两个，按此顺序取第一个存在的**。注册时 `priority=4`、`category="guide"`、
 关键词为 `["knowledge", <plugin_id>, <显示名>]`——显示名通常是中文
 （如“手动标注”），使中文对话能命中 `auto_inject`。
 
-> 历史背景：修复前这里只检查 `AGENTS.md`，导致仓库中 5 个插件的 `Prompt.md`
-> 全部处于“写了但不加载”的死状态（插件目录里只有 `Prompt.md`，没有
+> 历史背景：修复前这里只检查 `AGENTS.md`，导致仓库中 5 个插件的 `PLUGIN.md`
+> 全部处于“写了但不加载”的死状态（插件目录里只有 `PLUGIN.md`，没有
 > `AGENTS.md`）。修复即上面这段回退逻辑。如果你的环境里插件提示词完全
 > 不生效，先核对 `core/plugin_manager.py` 是否包含这段代码。
 
 当前仓库插件目录的实际分布（修复后全部会加载）：
 
-| 插件 | `Prompt.md` | `AGENTS.md` | 运行时读到的 |
+| 插件 | `PLUGIN.md` | `AGENTS.md` | 运行时读到的 |
 |------|-------------|-------------|--------------|
-| annotation | 有 | 无 | `Prompt.md` |
-| dashboard | 有 | 无 | `Prompt.md` |
-| hello_demo | 有 | 无 | `Prompt.md` |
-| quality | 有 | 无 | `Prompt.md` |
-| version | 有 | 无 | `Prompt.md` |
+| annotation | 有 | 无 | `PLUGIN.md` |
+| dashboard | 有 | 无 | `PLUGIN.md` |
+| hello_demo | 有 | 无 | `PLUGIN.md` |
+| quality | 有 | 无 | `PLUGIN.md` |
+| version | 有 | 无 | `PLUGIN.md` |
 
 运行时实测的 section 列表（给 `PromptManager.register_section` 包一层打印、
 跑一次 10.2 的 `--test` 得到，可自行复现）：
 
 ```text
 dashboard.dashboard  dashboard   ← action 描述聚合（len=436）
-dashboard            项目大厅     ← Prompt.md（len=370, kw=[knowledge, dashboard, 项目大厅]）
+dashboard            项目大厅     ← PLUGIN.md（len=370, kw=[knowledge, dashboard, 项目大厅]）
 annotation.manual / annotate / resource / batch / interact / edit
                      …           ← action 描述聚合（6 段）
-annotation           手动标注     ← Prompt.md（len=2646, kw=[knowledge, annotation, 手动标注]）
+annotation           手动标注     ← PLUGIN.md（len=2646, kw=[knowledge, annotation, 手动标注]）
 hello.hello          hello       ← action 描述聚合
-hello_demo           Hello 示例   ← Prompt.md（len=198）
+hello_demo           Hello 示例   ← PLUGIN.md（len=198）
 quality.quality / quality.metrics ← plugin.py 手写 register_prompt_section
-quality              图像质检     ← Prompt.md（len=1841, kw=[knowledge, quality, 图像质检]）
+quality              图像质检     ← PLUGIN.md（len=1841, kw=[knowledge, quality, 图像质检]）
 version.version / version.resource ← action 描述聚合
-version              版本管理     ← Prompt.md（len=408）
+version              版本管理     ← PLUGIN.md（len=408）
 ```
 
-四条通道各有来源：`Prompt.md` 自动注册段、`@action` 描述自动聚合段、
-`register_prompt_section` 手写段、`core/Prompt.md` 全局基础提示词。
+四条通道各有来源：`PLUGIN.md` 自动注册段、`@action` 描述自动聚合段、
+`register_prompt_section` 手写段、`core/PLUGIN.md` 全局基础提示词。
 
 #### 加载 ≠ 注入
 
-`Prompt.md` 被注册只是“进了知识库”，每轮对话还要过 `auto_inject` 的门槛
+`PLUGIN.md` 被注册只是“进了知识库”，每轮对话还要过 `auto_inject` 的门槛
 （`core/agent/prompt_manager.py:330-398`）：
 
 - 评分 = 场景匹配（+2）+ 每个命中关键词（+1），再乘 category 权重和
   `priority`；**score 必须 > 0 才可能被注入**；
-- 由 `core/agent/visionmind_agent.py:619` 每轮用户输入调用，最多注入 3 段；
+- 由 `core/agent/visionmind_agent.py` 每轮用户输入调用，最多注入 3 段；
 - 注入后受 token 预算约束，超限时按 LRU 淘汰。
 
 所以判断“提示词是否生效”分两步：先看上面的 section 列表里有没有它
 （加载），再看对话日志里的 `[VisionMindAgent] 自动注入知识段: [...]`
-（注入）。用户输入需要命中关键词——`Prompt.md` 段的关键词含插件显示名
+（注入）。用户输入需要命中关键词——`PLUGIN.md` 段的关键词含插件显示名
 （中文），因此“帮我标注一下”这类对话能命中 annotation 段；如果提示词
 希望在特定场景必被注入，应改用 `register_prompt_section` 显式声明
 `keywords` / `scenes` / `priority`（见 8.2，本案例的 `quality.quality`
@@ -1492,7 +1484,7 @@ version              版本管理     ← Prompt.md（len=408）
 
 #### 两种文件同时存在时
 
-- 只读第一个存在的：`AGENTS.md` 优先，`Prompt.md` 回退；**不合并**；
+- 只读第一个存在的：`AGENTS.md` 优先，`PLUGIN.md` 回退；**不合并**；
 - 注册参数完全相同：`section_id=<plugin_id>`、`priority=4`、`category="guide"`；
 - 在 `on_load` **之后**注册（`plugin_manager.py:542` → `545`）：
   若插件在 `on_load` 里已注册了同 ID 的段，按 `PromptManager.register_section`
@@ -1504,8 +1496,8 @@ version              版本管理     ← Prompt.md（len=408）
 
 | 载体 | 何时生效 | 适合写什么 |
 |------|----------|------------|
-| `Prompt.md` | 插件加载时自动注册（无 `AGENTS.md` 时）；按关键词/场景注入 | 角色设定、行为红线、整体工作流 |
-| `AGENTS.md` | 与 `Prompt.md` 同机制，但优先级更高（存在则取代） | 同上，适合用 `AGENTS.md` 约定的环境 |
+| `PLUGIN.md` | 插件加载时自动注册（无 `AGENTS.md` 时）；按关键词/场景注入 | 角色设定、行为红线、整体工作流 |
+| `AGENTS.md` | 与 `PLUGIN.md` 同机制，但优先级更高（存在则取代） | 同上，适合用 `AGENTS.md` 约定的环境 |
 | `register_prompt_section` | 代码显式注册；关键词/场景/优先级可控 | 指标公式、参数细节、返回格式、示例 |
 | `@action` 的 `description` | 注册界面时自动聚合；按关键词/场景注入 | 单个工具的使用说明和前置条件 |
 
@@ -1548,26 +1540,26 @@ ctx.register_prompt_section(
 
 ## 9. 配置卡片
 
-`plugins/quality/interfaces/settings_card.py`：
+下面是一份自定义配置卡片示例（示例写法；项目内已随 QWidget 设置页一起删除）：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
-"""配置卡片示例。
+# SPDX-License-Identifier: MIT
+"""配置卡片示例（当前未注册）。
 
-说明：当前版本的「系统配置 → 插件配置」页面由 ConfigInterface 读取
-plugins/quality/config.json 的 schema 自动生成；register_config_card 是
-PluginContext 保留的扩展钩子。本卡片同时提供一套可直接复用的自定义
-配置控件，便于宿主版本接入或后续扩展。
+说明：插件的配置页面统一由设置页（QML）读取 plugins/quality/config.json
+的 schema 自动生成（设置 → 插件管理 → 图像质检 配置）；register_config_card
+只用于 schema 表达不了的自定义界面（例如远程服务器列表）。本卡片保留为
+「怎么写自定义配置页」的示例，不再注册，否则同一批阈值会出现两个页面。
 """
 
 import os
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QGridLayout, QVBoxLayout
-from qfluentwidgets import (
+from core.common.widgets.compat import (
     CaptionLabel,
     DoubleSpinBox,
-    FluentIcon,
+    FIF,
     PushButton,
     SpinBox,
     StrongBodyLabel,
@@ -1630,7 +1622,7 @@ class QualitySettingsCard(SimpleCardWidget):
 
         layout.addLayout(grid)
 
-        self.save_btn = PushButton(FluentIcon.SAVE, "保存")
+        self.save_btn = PushButton(FIF.SAVE, "保存")
         self.save_btn.clicked.connect(lambda: self.save_settings())
         layout.addWidget(self.save_btn)
 
@@ -1668,13 +1660,13 @@ QualityService.get_thresholds() 每次 scan 前 load()
 
 ### 9.2 为什么还要 `config.json`
 
-`register_config_card` 只是收集卡片类，当前 `ConfigInterface` 并未消费它；
-真正生成「系统配置 → 插件配置」页面的是 `config.json` 的字段数组。
+「设置 → 插件管理 → 图像质检 配置」页面由 `config.json` 的字段数组自动生成；
+`register_config_card` 只用于 schema 表达不了的自定义界面，本插件没有注册卡片。
 因此：
 
 - 至少要提供一种 schema：`config.json`（本案例）、`config_schema.json`
   或 `config.py` 里的 `CONFIG_SCHEMA`；三者都没有时配置页不会出现该插件；
-- `settings_card.py` 是可选的扩展示例，适合未来宿主版本接入或复杂交互配置。
+- 自定义配置卡片只用于 schema 表达不了的界面（例如远程服务器列表），本插件没有注册，不产生页面。
 
 ## 10. 运行与验证
 
@@ -1690,17 +1682,15 @@ conda run -n sam3 python core/main.py
 [ActionRegistry] 注册 3 个 action 来自 QualityService: ['quality.check_image', 'quality.scan_project', 'quality.get_last_report']
 [ActionRegistry] 注册 3 个 action 来自 QualityInterface: ['quality.refresh_projects', 'quality.scan_project_ui', 'quality.check_image_ui']
 [PluginManager] 插件 quality (图像质检) 加载成功
-[ConfigInterface] Added page for quality
 ```
 
 以上是**启用后**的日志。若还没把 `quality` 改成 `true`，这里只会看到
-`[PluginManager] 插件 quality 已禁用，跳过`，并且不会有 `Added page for quality`
-（配置页也不会出现「图像质检 配置」条目）。
+`[PluginManager] 插件 quality 已禁用，跳过`，设置页里也不会出现「图像质检」的配置条目。
 
 ### 10.2 自动化测试
 
-测试配置放在 `config/` 下（项目约定：只放 `test_*.json`，文件名以 `test_` 开头）。
-本案例的文件是 `config/test_plugin_tutorial.json`，完整内容：
+测试配置放在 `config/` 下（项目约定：只放 `scenario_*.json`，文件名以 `scenario_` 开头）。
+本案例的文件是 `config/scenario_plugin_tutorial.json`，完整内容：
 
 > **运行前必读**：两个教程插件（`quality`、`hello_demo`）在 `core/plugins.json` 中默认
 > `false`。本测试依赖它们已加载，请先都改为 `true` 并重启软件；否则第一个断言会直接
@@ -1794,16 +1784,16 @@ conda run -n sam3 python core/main.py
 运行：
 
 ```powershell
-conda run -n sam3 python -u core/main.py --test test_plugin_tutorial.json
+conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 ```
 
-> `--test` 只接受**文件名**或**绝对路径**。传 `config\test_plugin_tutorial.json`
-> 会被拼成 `config/config/test_plugin_tutorial.json` 而报“配置文件不存在”。
+> `--test` 只接受**文件名**或**绝对路径**。传 `config/scenario_plugin_tutorial.json`
+> 会被拼成 `config/config/scenario_plugin_tutorial.json` 而报“配置文件不存在”。
 
 实测输出（10 步全部通过；前提是两个教程插件都已启用）：
 
 ```text
-[TestRunner] 已加载测试配置: ...\config\test_plugin_tutorial.json
+[TestRunner] 已加载测试配置: ...\config/scenario_plugin_tutorial.json
 ...
     [Assert OK] 图像质检界面应已加载
     [Assert OK] Hello 示例界面应已加载
@@ -1830,7 +1820,7 @@ conda run -n sam3 python -u core/main.py --test test_plugin_tutorial.json
 
 上面的配置引用了 `hello_demo`，没做 [01-hello-world.md](01-hello-world.md) 时会失败。
 前提仍是 `quality` 已改为 `true` 并重启。只装了 `quality` 时，
-用下面这份替换 `config/test_plugin_tutorial.json`：
+用下面这份替换 `config/scenario_plugin_tutorial.json`：
 
 ```json
 {
@@ -1890,7 +1880,7 @@ Copy-Item 你的图片\*.jpg projects\demo\images\
 不启动界面也能验证 service。把下面内容保存为 `scripts/verify_quality.py`：
 
 ```python
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """用 3 张合成图离线验证 QualityService，不启动 Qt。"""
 
 import os
@@ -2039,15 +2029,15 @@ Agent 选择工具主要看 `description` 和参数 schema，描述含糊会导�
 
 ```powershell
 # 列出当前可被 Agent 调用的 action（无 GUI 时只能列出内置 action）
-conda run -n sam3 python scripts/test_agent_action.py --list
+conda run -n sam3 python tests/tools/test_agent_action.py --list
 
 # 真实对话自测（需已配置 AI Key）
-conda run -n sam3 python scripts/test_agent_action.py --name quality.scan_project
-conda run -n sam3 python scripts/test_agent_action.py --name quality.check_image --hint
+conda run -n sam3 python tests/tools/test_agent_action.py --name quality.scan_project
+conda run -n sam3 python tests/tools/test_agent_action.py --name quality.check_image --hint
 ```
 
-`scripts/test_agent_action.py` 是项目自带脚本，无需自己创建。
-它会把一个 `agent.test_action` 场景写入临时文件 `config/test_agent_action_auto.json`，
+`tests/tools/test_agent_action.py` 是项目自带脚本，无需自己创建。
+它会把一个 `agent.test_action` 场景写入临时文件 `config/scenario_agent_action_auto.json`，
 再交给 `core/main.py --test` 在真实软件窗口里跑一遍对话。
 
 常用参数：
@@ -2122,8 +2112,8 @@ conda run -n sam3 python scripts/test_agent_action.py --name quality.check_image
 | 报 `QThread: Destroyed while thread is still running` | 线程未 quit / 引用被提前释放 | `finished/error → quit`，`finished → deleteLater` |
 | Agent 调用后界面不刷新 | service 没注入 event_bus | `set_event_bus(ctx.event_bus)` |
 | 事件重复触发 | 同一 handler 注册多次 | 重载时先 `unregister_state_handlers` |
-| 写了 `Prompt.md` 但 Agent 不遵守 | 已加载但当轮没被注入：`auto_inject` 要求关键词/场景命中（score>0） | 给关键词补上中文显示名，或改用 `register_prompt_section` 声明 `keywords`/`scenes` |
-| 插件提示词完全不出现 | 环境里的 `core/plugin_manager.py` 只读 `AGENTS.md`（旧版） | 核对是否含 `("AGENTS.md", "Prompt.md")` 回退逻辑（8.1） |
+| 写了 `PLUGIN.md` 但 Agent 不遵守 | 已加载但当轮没被注入：`auto_inject` 要求关键词/场景命中（score>0） | 给关键词补上中文显示名，或改用 `register_prompt_section` 声明 `keywords`/`scenes` |
+| 插件提示词完全不出现 | 环境里的 `core/plugin_manager.py` 只读 `AGENTS.md`（旧版） | 核对是否含 `("AGENTS.md", "PLUGIN.md")` 回退逻辑（8.1） |
 | 手写知识段被自动生成的英文段顶掉 | `register_interface` 的自动聚合先注册了同名 ID | 把 `register_prompt_section` 放到 `register_interface` 之前 |
 | `quality.scan_project` 不在工具表 | 写成了 `scope="ui"` 或 service 未注册 | service + `scope="agent"` |
 | 中文路径读图失败 | 直接用 `cv2.imread` | 用 `imread_unicode` |
@@ -2145,5 +2135,22 @@ conda run -n sam3 python scripts/test_agent_action.py --name quality.check_image
 5. **取消扫描**：worker 增加 `cancel()`，每张图检查前判断标志位；
    注意取消后仍要走 `quit()` 和清理。
 
-完成后可以对照 [插件开发指南技能](../../.agents/skills/插件开发指南/SKILL.md)
+## 14. 用 testing 插件沉淀回归用例
+
+`plugins/testing` 是内置插件（`order=11`，默认启用），左侧导航「自动化测试」。它读写的
+就是本文 10.2 节用的 `config/scenario_*.json`，所以手写配置和可视化编辑可以混用：
+
+1. 打开「自动化测试」→ 点「录制」，在质检页点一次「扫描项目」，点「停止」，即得到
+   `config/scenario_quality_record.json`；
+2. 中间步骤列表里补一个 `assert`（例如判断结果表行数大于 0），右侧属性面板填期望值，
+   保存成 `config/scenario_quality.json`；
+3. 选中该文件点「回放」直接运行；也可以继续用
+   `python core/main.py --test scenario_quality.json` 在 CI 里跑。
+
+面板分工：左侧动作工具箱按 `ActionRegistry` 分类列出可用 action，中间是步骤列表，右侧是
+选中步骤的属性。配方（recipe）可保存、导入导出，适合把一组常用步骤复用到多个测试文件。
+录制/回放的报告在 `outputs/sessions`，日志在 `outputs/logs`；需要临时项目目录时放
+`external/tmp/`（例如 `external/tmp/flowtests/projects`），不要污染 `config/` 与项目目录。
+
+完成后可以对照 [插件开发指南技能](../../.agents/skills/visionmind-plugin-guide/SKILL.md)
 检查是否覆盖了项目约定。

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 操作录制器 — 拦截 ActionRegistry.call() 记录用户操作
 
@@ -19,6 +19,9 @@ class ActionRecorder(QObject):
     step_recorded = Signal(str, dict)  # action_name, step
 
     _instance: Optional['ActionRecorder'] = None
+
+    # 单步回放等待上限：录制时按真实间隔记录，但回放不应原样重放几分钟的停顿
+    MAX_WAIT_AFTER_MS = 5000
 
     # 不需要录制的 action 前缀/名称
     RECORD_SKIP_PREFIXES = (
@@ -133,7 +136,7 @@ class ActionRecorder(QObject):
             "description": f"录制: {action_name}",
             "params": record_params if record_params else {},
             "timestamp": round(now, 3),
-            "wait_after": max(elapsed_ms, 100),
+            "wait_after": max(100, min(elapsed_ms, self.MAX_WAIT_AFTER_MS)),
         }
 
         self._steps.append(step)
@@ -161,7 +164,7 @@ class ActionRecorder(QObject):
             "description": description or f"录制: {action_name}",
             "params": params or {},
             "timestamp": round(now, 3),
-            "wait_after": max(elapsed_ms, 100),
+            "wait_after": max(100, min(elapsed_ms, self.MAX_WAIT_AFTER_MS)),
         }
         if expected_result:
             step["expected_result"] = expected_result
@@ -177,7 +180,7 @@ class ActionRecorder(QObject):
         elapsed_ms = int((now - self._last_step_time) * 1000) if self._last_step_time else 0
         self._last_step_time = now
         if "wait_after" not in step:
-            step["wait_after"] = max(elapsed_ms, 100)
+            step["wait_after"] = max(100, min(elapsed_ms, self.MAX_WAIT_AFTER_MS))
         if "timestamp" not in step:
             step["timestamp"] = round(now, 3)
         self._steps.append(step)
@@ -194,16 +197,38 @@ class ActionRecorder(QObject):
             "on_complete": {"action": "print_result", "message": f"{self._scenario_name} 完成"}
         }
 
+    # 允许参数为空的动作（回放不依赖参数）
+    ALLOW_EMPTY_PARAMS = {
+        "manual.clear_annotations", "manual.get_state", "manual.get_annotations",
+        "manual.save_current", "interact.reset_view", "nav.switch_to",
+        "print_result", "close_app",
+    }
+
+    def _check_empty_params(self, scenario: dict) -> int:
+        """保存前自检：参数为空、且后一步不是 dialog.op 补值的步骤会告警。"""
+        steps = scenario.get("steps") or []
+        warned = 0
+        for i, step in enumerate(steps):
+            action = step.get("action", "")
+            params = step.get("params") or {}
+            if params or action in self.ALLOW_EMPTY_PARAMS or action.startswith("dialog."):
+                continue
+            nxt = steps[i + 1] if i + 1 < len(steps) else {}
+            if str(nxt.get("action", "")).startswith("dialog."):
+                continue
+            print(f"[ActionRecorder] 警告：第 {i + 1} 步 {action} 参数为空，且其后没有 dialog.op 补值，回放可能失败")
+            warned += 1
+        return warned
+
     def save_to_file(self, file_path: str, scenario: dict = None):
         """保存为 test_*.json"""
         if scenario is None:
             scenario = self._build_scenario()
+        self._check_empty_params(scenario)
+        from core.common.test_engine import default_settings
         config = {
             "test_scenarios": [scenario],
-            "settings": {
-                "default_wait_after_action": 200,
-                "fail_on_error": False
-            }
+            "settings": default_settings()
         }
         with open(file_path, 'w', encoding='utf-8') as f:
             json.dump(config, f, ensure_ascii=False, indent=4)

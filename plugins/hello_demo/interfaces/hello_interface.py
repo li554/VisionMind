@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """HelloInterface — 最小界面示例。
 
 objectName 必须以 Interface 结尾：
@@ -6,7 +6,8 @@ register_interface 会据此生成 action 前缀（HelloInterface → hello）�
 """
 
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
-from qfluentwidgets import BodyLabel, FluentIcon, InfoBar, LineEdit, PrimaryPushButton
+from core.common.widgets.compat import (
+    FIF as FluentIcon, BodyLabel, InfoBar, LineEdit, PrimaryPushButton)
 
 from core.common.action_registry import action
 from core.common.widgets.base import Interface

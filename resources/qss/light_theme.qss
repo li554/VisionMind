@@ -6,8 +6,14 @@ QWidget {
 }
 
 /* 主窗口背景 - VSCode 风格浅色 */
-#MainWindowCentral, #NavigationBar, #CustomStatusBar {
-    background-color: #f8f8f8 !important;
+/* MainWindowCentral 必须透明：它铺满整个窗口，若自己刷一层不透明底色，
+   会把 FramelessWindow paintEvent 画的圆角顶角填成直角（角上出现尖刺）。 */
+#NavigationBar, #CustomStatusBar {
+    background-color: #f3f4f6 !important;  /* 与 QML 色板 Tokens.bg 一致 */
+}
+#MainWindowCentral {
+    background-color: transparent;
+    border: none;
 }
 
 #stackedWidget, #stackedWidget > QWidget {
@@ -15,12 +21,12 @@ QWidget {
 }
 
 /* 侧边栏与状态栏边框 */
-#CustomStatusBar { border-top: 1px solid #e0e0e0; }
+#CustomStatusBar { border-top: 1px solid #e5e5e5; }
 
 /* 标题栏下方与导航栏右侧的分隔线 */
 #TitleBarSeparator, #NavBarSeparator {
-    color: #e0e0e0;
-    background-color: #e0e0e0;
+    color: #e5e5e5;
+    background-color: #e5e5e5;
     border: none;
 }
 
@@ -33,8 +39,14 @@ QWidget {
 .AutoAnnotationInterface, .GenerationInterface, .TrainingInterface,
 .InferenceInterface, .KachiInterface, .UnsupervisedTrainingInterface, .FlowInterface,
 QScrollArea, QScrollArea > QWidget, QScrollArea #qt_scrollarea_viewport,
-#DashboardScroll, #VersionSettingsScroll, #AnnotationCanvasContainer, #KachiResultLabel {
+#DashboardScroll, #VersionSettingsScroll, #KachiResultLabel {
     background-color: #fafafc !important;
+}
+
+/* 画布容器单独一节：颜色必须与 DrawingWidget._canvas_background() 的浅色底
+   (#eef1f5) 完全一致，否则工具栏那一横条比画布亮一档，看着像没对齐。 */
+#AnnotationCanvasContainer {
+    background-color: #eef1f5 !important;
 }
 
 /* ============================================================================
@@ -110,47 +122,47 @@ SolidCardWidget:hover, SimpleSolidCardWidget:hover {
 }
 
 /* 标签文字 - 使用深灰色 */
-StrongBodyLabel { color: #1d1d1f; font-weight: 600; }
-SubtitleLabel, .InterfaceTitle, .ProjectTitle { color: #000000; font-weight: bold; }
-CaptionLabel, .ProjectSubtitle, .VersionInfoLabel, #AnnotationIndexLabel,
+StrongBodyLabel, .StrongBodyLabel { color: #1d1d1f; font-weight: 600; }
+SubtitleLabel, .SubtitleLabel, .DialogTitle, .InterfaceTitle, .ProjectTitle { color: #000000; font-weight: bold; }
+CaptionLabel, .CaptionLabel, .ProjectSubtitle, .VersionInfoLabel, #AnnotationIndexLabel,
 #AnnotationDirLabel, .VersionStatTitle, #TrainingMetricsLabel { color: #6e6e73; }
 
 /* 按钮 */
-PrimaryPushButton { background-color: #2563eb; color: #ffffff; border-radius: 8px; }
+PrimaryPushButton, QPushButton[primary="true"] { background-color: #2563eb; color: #ffffff; border-radius: 8px; }
 PrimaryPushButton:hover { background-color: #1d4ed8; }
-PushButton {
+PushButton, QPushButton {
     background-color: #ffffff;
     color: #1d1d1f;
     border: 1px solid #d1d1d6;
     border-radius: 8px;
 }
-PushButton:hover {
+PushButton:hover, QPushButton:hover {
     background-color: #f2f2f7;
     border: 1px solid #2563eb;
 }
 
 /* 图标按钮（ToolButton）：默认纯透明无边框，仅悬浮/按下/选中时显示背景 */
-ToolButton {
+ToolButton, QToolButton {
     background-color: transparent;
     color: #1d1d1f;
     border: none;
     border-radius: 6px;
     padding: 2px;
 }
-ToolButton:hover { background-color: rgba(0, 0, 0, 0.06); }
-ToolButton:pressed { background-color: rgba(0, 0, 0, 0.1); }
-ToolButton:checked { background-color: rgba(0, 122, 255, 0.12); color: #007aff; }
-ToolButton:disabled { color: rgba(0, 0, 0, 0.25); }
+ToolButton:hover, QToolButton:hover { background-color: rgba(0, 0, 0, 0.06); }
+ToolButton:pressed, QToolButton:pressed { background-color: rgba(0, 0, 0, 0.1); }
+ToolButton:checked, QToolButton:checked { background-color: rgba(0, 122, 255, 0.12); color: #007aff; }
+ToolButton:disabled, QToolButton:disabled { color: rgba(0, 0, 0, 0.25); }
 
 /* 输入框 */
-TextEdit, LineEdit, ComboBox, SpinBox, DoubleSpinBox {
+TextEdit, QTextEdit, LineEdit, QLineEdit, ComboBox, QComboBox, SpinBox, QSpinBox, DoubleSpinBox, QDoubleSpinBox {
     background-color: #ffffff;
     border: 1px solid #d1d1d6;
     color: #1d1d1f;
     border-radius: 8px;
     padding: 4px 8px;
 }
-TextEdit:focus, LineEdit:focus, ComboBox:focus, SpinBox:focus, DoubleSpinBox:focus {
+TextEdit:focus, QTextEdit:focus, LineEdit:focus, QLineEdit:focus, ComboBox:focus, QComboBox:focus, SpinBox:focus, QSpinBox:focus, DoubleSpinBox:focus, QDoubleSpinBox:focus {
     border: 1px solid #2563eb;
     background-color: #ffffff;
 }
@@ -204,6 +216,33 @@ TextEdit:focus, LineEdit:focus, ComboBox:focus, SpinBox:focus, DoubleSpinBox:foc
     color: #000000;
 }
 #AnnotationMenuBar QMenu::separator {
+    height: 1px;
+    background: #d0d0d0;
+    margin: 4px 8px;
+}
+
+/* 全局菜单兜底：画布右键等原生 QMenu 没有菜单栏那样显式的容器样式，
+   不写死颜色时在 Windows 深色系统下会「深底黑字」。 */
+QMenu {
+    background: #ffffff;
+    border: 1px solid #d0d0d0;
+    border-radius: 6px;
+    padding: 4px 0px;
+}
+QMenu::item {
+    padding: 5px 24px;
+    color: #333333;
+    border-radius: 4px;
+    margin: 1px 4px;
+}
+QMenu::item:selected {
+    background: #e8e8e8;
+    color: #000000;
+}
+QMenu::item:disabled {
+    color: #9a9a9a;
+}
+QMenu::separator {
     height: 1px;
     background: #d0d0d0;
     margin: 4px 8px;
@@ -500,9 +539,7 @@ SmartParameterDialog QGroupBox::title {
    8. 无边框窗口 & 导航栏 - 亮色主题
    ============================================================================ */
 #MainWindowCentral {
-    background-color: #f8f8f8;
-    border-top-left-radius: 9px;
-    border-top-right-radius: 9px;
+    background-color: transparent;
 }
 
 #NavigationBar {

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 意图分析状态胶囊 — 嵌入标题栏菜单栏中央
 
@@ -8,11 +8,12 @@
 - 卡片头部提供意图分析开关
 """
 
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import QPointF, Qt, Signal, QTimer
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QToolButton, QWidget,
 )
-from qfluentwidgets import SwitchButton
+from core.common.widgets.compat import SwitchButton
 
 from core.common.theme_manager import theme_manager
 
@@ -34,6 +35,78 @@ class _Pill(QFrame):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+
+class _PinDot(QWidget):
+    """固定状态指示（替代 emoji 图钉）。
+
+    未固定画空心圆环，已固定画实心圆 + 外环；尺寸随构造参数缩放，
+    胶囊里用 14px 的那只只做指示（鼠标事件穿透给胶囊本身）。
+    """
+
+    clicked = Signal()
+
+    def __init__(self, parent=None, size: int = 24):
+        super().__init__(parent)
+        self._active = False
+        self._hover = False
+        self._size = int(size)
+        self.setFixedSize(self._size, self._size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_active(self, active: bool):
+        self._active = bool(active)
+        self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        from core.common.widgets.theme_colors import palette
+        colors = palette() or {}
+        brand = QColor(str(colors.get("brand") or "#2563eb"))
+        sub = QColor(str(colors.get("sub") or "#4a4a4a"))
+        edge = brand if (self._active or self._hover) else sub
+
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            unit = max(0.5, min(self.width(), self.height()) / 24.0)
+            radius = 4.5 * unit
+            if self._active:
+                painter.setPen(QPen(brand, 1.4 * unit))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), radius + 3.0 * unit,
+                                    radius + 3.0 * unit)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(brand))
+                painter.drawEllipse(QPointF(cx, cy), radius, radius)
+            else:
+                painter.setPen(QPen(edge, 1.5 * unit))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        finally:
+            painter.end()
 
 
 class IntentSuggestionItem(QFrame):
@@ -90,7 +163,7 @@ class IntentFloatWidget(QFrame):
     enabled_toggled = Signal(bool)          # 开关切换
     geometry_changed = Signal()             # 尺寸变化（供外部重新定位卡片）
 
-    CARD_WIDTH = 340
+    CARD_WIDTH = 360
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -146,9 +219,9 @@ class IntentFloatWidget(QFrame):
         p.setContentsMargins(12, 0, 12, 0)
         p.setSpacing(8)
 
-        self._pin_icon = QLabel("📌")
-        self._pin_icon.setObjectName("IntentPillPin")
-        self._pin_icon.setFixedWidth(14)
+        self._pin_icon = _PinDot(self._pill, size=14)
+        self._pin_icon.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._pin_icon.hide()
         p.addWidget(self._pin_icon)
 
@@ -179,14 +252,15 @@ class IntentFloatWidget(QFrame):
         # 卡片头部
         header = QFrame()
         header.setObjectName("IntentCardHeader")
-        header.setFixedHeight(50)
+        header.setFixedHeight(52)
         h = QHBoxLayout(header)
-        h.setContentsMargins(12, 0, 10, 0)
+        h.setContentsMargins(14, 0, 12, 0)
         h.setSpacing(8)
 
-        self._card_icon = QLabel("🤖")
+        # 与标题栏的「AI」按钮同一语言：文字徽标，不用 emoji
+        self._card_icon = QLabel("AI")
         self._card_icon.setObjectName("IntentCardIcon")
-        self._card_icon.setFixedSize(28, 28)
+        self._card_icon.setFixedSize(26, 26)
         self._card_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         h.addWidget(self._card_icon)
 
@@ -195,14 +269,18 @@ class IntentFloatWidget(QFrame):
         self._card_title = QLabel("意图分析")
         self._card_title.setObjectName("IntentCardTitle")
         title_box.addWidget(self._card_title)
-        self._card_sub = QLabel("基于最近操作自动判断")
+        self._card_sub = QLabel("自动识别当前操作")
         self._card_sub.setObjectName("IntentCardSub")
         title_box.addWidget(self._card_sub)
         h.addLayout(title_box)
         h.addStretch()
 
+        # 开关行：左侧文字标签 + 滑块 + 右侧「开/关」状态，光有勾选框看不出含义
+        self._switch_label = QLabel("自动分析")
+        self._switch_label.setObjectName("IntentSwitchLabel")
+        h.addWidget(self._switch_label)
+
         self._switch = SwitchButton()
-        self._switch.setFixedSize(44, 22)
         self._switch.setOnText("")
         self._switch.setOffText("")
         self._switch.setChecked(True)
@@ -210,11 +288,13 @@ class IntentFloatWidget(QFrame):
         self._switch.checkedChanged.connect(self._on_switch_changed)
         h.addWidget(self._switch)
 
-        self._pin_btn = QToolButton()
-        self._pin_btn.setText("📌")
-        self._pin_btn.setObjectName("IntentCardBtn")
-        self._pin_btn.setFixedSize(26, 26)
-        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch_state = QLabel("开")
+        self._switch_state.setObjectName("IntentSwitchState")
+        self._switch_state.setFixedWidth(14)
+        self._switch_state.setProperty("on", True)
+        h.addWidget(self._switch_state)
+
+        self._pin_btn = _PinDot(size=24)
         self._pin_btn.setToolTip("固定/取消固定")
         self._pin_btn.clicked.connect(self.toggle_pin)
         h.addWidget(self._pin_btn)
@@ -223,8 +303,8 @@ class IntentFloatWidget(QFrame):
         # 卡片主体
         body = QWidget()
         b = QVBoxLayout(body)
-        b.setContentsMargins(12, 10, 12, 10)
-        b.setSpacing(8)
+        b.setContentsMargins(12, 12, 12, 10)
+        b.setSpacing(10)
 
         self._desc_label = QLabel("")
         self._desc_label.setObjectName("IntentCardDesc")
@@ -234,13 +314,14 @@ class IntentFloatWidget(QFrame):
         self._section_label = QLabel("执行建议")
         self._section_label.setObjectName("IntentSectionLabel")
         b.addWidget(self._section_label)
+        b.addWidget(self._hline())
 
         self._suggestions_box = QWidget()
         self._suggestions_layout = QVBoxLayout(self._suggestions_box)
         self._suggestions_layout.setContentsMargins(0, 0, 0, 0)
-        self._suggestions_layout.setSpacing(6)
+        self._suggestions_layout.setSpacing(8)
 
-        self._empty_label = QLabel("暂无新建议，继续操作试试")
+        self._empty_label = QLabel("暂无新建议\n继续操作，这里会出现可执行建议")
         self._empty_label.setObjectName("IntentEmptyHint")
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_label.setWordWrap(True)
@@ -252,7 +333,7 @@ class IntentFloatWidget(QFrame):
         # 卡片底部
         footer = QFrame()
         footer.setObjectName("IntentCardFooter")
-        footer.setFixedHeight(30)
+        footer.setFixedHeight(32)
         f = QHBoxLayout(footer)
         f.setContentsMargins(12, 0, 12, 0)
         f.setSpacing(6)
@@ -273,6 +354,16 @@ class IntentFloatWidget(QFrame):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
 
+    @staticmethod
+    def _hline() -> QFrame:
+        """1px 分隔线：颜色由 QSS 的 #IntentSep 给，切主题自动跟随。"""
+        line = QFrame()
+        line.setObjectName("IntentSep")
+        line.setFrameShape(QFrame.Shape.NoFrame)
+        line.setFixedHeight(1)
+        line.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        return line
+
     # ----------------------- 卡片定位（嵌入模式） -----------------------
 
     def _reposition_card(self):
@@ -291,6 +382,10 @@ class IntentFloatWidget(QFrame):
         # 卡片为主窗口子控件，使用主窗口本地坐标
         pill_center = self._pill.mapTo(win, self._pill.rect().center())
         x = max(0, pill_center.x() - self._card.width() // 2)
+        # 卡片加宽后可能顶出窗口右边，夹回来（左边已由 max(0, ...) 夹住）
+        overflow = x + self._card.width() - win.width()
+        if overflow > 0:
+            x = max(0, x - overflow)
         self._card.setGeometry(x, bar_bottom, self._card.width(), self._card.height())
         self._card.raise_()
 
@@ -317,8 +412,8 @@ class IntentFloatWidget(QFrame):
     def toggle_pin(self):
         self._pinned = not self._pinned
         self._pin_icon.setVisible(self._pinned)
-        self._pin_btn.setProperty("active", self._pinned)
-        self._repolish(self._pin_btn)
+        self._pin_icon.set_active(self._pinned)
+        self._pin_btn.set_active(self._pinned)
         self._pill.setProperty("pinned", self._pinned)
         self._repolish(self._pill)
         if self._pinned:
@@ -417,6 +512,12 @@ class IntentFloatWidget(QFrame):
             self._hint_label.setText("意图分析已关闭，操作不再被分析")
             self._section_label.setText("执行建议")
             self._set_pill_state("off")
+        # 开关旁的状态文字（开 / 关）：光看滑块位置不好判断当前是否生效
+        state_label = getattr(self, "_switch_state", None)
+        if state_label is not None:
+            state_label.setText("开" if enabled else "关")
+            state_label.setProperty("on", bool(enabled))
+            self._repolish(state_label)
         self._resize_to_fit()
         self._reposition_card()
 
@@ -456,192 +557,119 @@ class IntentFloatWidget(QFrame):
 
     # ----------------------- 主题 -----------------------
 
-    def _apply_theme(self):
-        if theme_manager.is_light_theme():
-            qss = self._LIGHT_QSS
-        else:
-            qss = self._DARK_QSS
+    def _apply_theme(self, *_args):
+        """按当前主题渲染 QSS。
+
+        原来是两套 178 行的重复字符串（_DARK_QSS / _LIGHT_QSS），色值全手写，
+        跟 QML 侧的 Tokens 对不上。现在只留一个模板，渲染时把色板摊平填进去。
+        """
+        qss = self._QSS_TEMPLATE.format(**self._palette_vars())
         self.setStyleSheet(qss)
         # 卡片已脱离胶囊子树，需同步应用完整样式
         if hasattr(self, "_card") and self._card.parent() is not self:
             self._card.setStyleSheet(qss)
 
-    _DARK_QSS = """
-    #IntentFloatWidget {
+    def _palette_vars(self) -> dict:
+        """把 theme_colors.palette() 摊平成 QSS 模板变量。
+
+        每个键都用 .get 兜底：色板以后加键或改名时这里不会 KeyError，
+        只会让那一项退回浅色默认值。
+        """
+        from core.common.widgets.theme_colors import palette
+        colors = palette() or {}
+        defaults = {
+            "card": "#ffffff",
+            "cardHover": "#fafafa",
+            "border": "#e5e5e5",
+            "lineSoft": "#eeeeee",
+            "text": "#1c1c1c",
+            "sub": "#4a4a4a",
+            "faint": "#7a7a7a",
+            "brand": "#2563eb",
+            "brandSoft": "#eef2fb",
+            "brandLine": "#c9d3e6",
+            "chip": "#f0f0f0",
+        }
+        return {key: str(colors.get(key) or fallback)
+                for key, fallback in defaults.items()}
+
+    # QSS 模板：花括号双写，渲染后才是真正的 {...}
+    _QSS_TEMPLATE = """
+    #IntentFloatWidget {{
         background: transparent;
-    }
-    #IntentPill {
-        background-color: rgba(30, 33, 40, 0.85);
-        border: 1px solid rgba(255, 255, 255, 0.14);
+    }}
+    #IntentPill {{
+        background-color: {card};
+        border: 1px solid {border};
         border-radius: 15px;
-    }
-    #IntentPill:hover, #IntentPill[pinned="true"] {
-        border: 1px solid #3b82f6;
-    }
-    #IntentPillDot { color: #9aa3b2; font-size: 7px; }
-    #IntentPillDot[state="active"] { color: #3b82f6; }
-    #IntentPillDot[state="off"] { color: #6b7280; }
-    #IntentPillDot[state="analyzing"] { color: #3b82f6; }
-    #IntentPillDot[state="analyzing"][pulse="true"] { color: #93c5fd; }
-    #IntentPillText { color: #e7e9ee; font-size: 12px; font-weight: 500; }
-    #IntentPillPin { color: #3b82f6; font-size: 11px; }
+    }}
+    #IntentPill:hover, #IntentPill[pinned="true"] {{
+        border: 1px solid {brand};
+    }}
+    #IntentPillDot {{ color: {faint}; font-size: 7px; }}
+    #IntentPillDot[state="active"] {{ color: {brand}; }}
+    #IntentPillDot[state="off"] {{ color: {faint}; }}
+    #IntentPillDot[state="analyzing"] {{ color: {brand}; }}
+    #IntentPillDot[state="analyzing"][pulse="true"] {{ color: {brandLine}; }}
+    #IntentPillText {{ color: {sub}; font-size: 12px; font-weight: 500; }}
 
-    #IntentCard {
-        background-color: #23262e;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 14px;
-    }
-    #IntentCardHeader {
-        background-color: rgba(0, 0, 0, 0.12);
-        border-top-left-radius: 13px;
-        border-top-right-radius: 13px;
-    }
-    #IntentCardIcon {
-        background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                                    stop:0 #2563eb, stop:1 #34d399);
-        border-radius: 8px;
-        color: #ffffff;
-        font-size: 14px;
-    }
-    #IntentCardTitle { color: #e7e9ee; font-size: 13px; font-weight: 600; }
-    #IntentCardSub { color: #8b93a3; font-size: 11px; }
-    #IntentCardBtn {
-        background: transparent;
-        border: none;
-        border-radius: 6px;
-        color: #6b7280;
-        font-size: 12px;
-    }
-    #IntentCardBtn:hover { background: rgba(59, 130, 246, 0.16); color: #60a5fa; }
-    #IntentCardBtn[active="true"] { color: #60a5fa; }
+    #IntentCard {{
+        background-color: {card};
+        border: 1px solid {border};
+        border-radius: 12px;
+    }}
+    #IntentCardHeader {{
+        background-color: transparent;
+        border-bottom: 1px solid {lineSoft};
+        border-top-left-radius: 12px;
+        border-top-right-radius: 12px;
+    }}
+    #IntentCardIcon {{
+        background-color: {brandSoft};
+        border: 1px solid {brandLine};
+        border-radius: 7px;
+        color: {brand};
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    #IntentCardTitle {{ color: {text}; font-size: 13px; font-weight: 600; }}
+    #IntentCardSub {{ color: {faint}; font-size: 11px; }}
+    #IntentSwitchLabel {{ color: {sub}; font-size: 11px; }}
+    #IntentSwitchState {{ color: {faint}; font-size: 11px; }}
+    #IntentSwitchState[on="true"] {{ color: {brand}; }}
 
-    #IntentCardDesc { color: #9aa3b2; font-size: 12px; }
-    #IntentSectionLabel { color: #6b7280; font-size: 11px; font-weight: 600; }
-    #IntentSugItem {
-        background-color: rgba(59, 130, 246, 0.12);
-        border: 1px solid rgba(59, 130, 246, 0.25);
+    #IntentCardDesc {{ color: {sub}; font-size: 12px; }}
+    #IntentSectionLabel {{ color: {faint}; font-size: 11px; font-weight: 600; }}
+    #IntentSep {{ background-color: {lineSoft}; border: none; }}
+    #IntentSugItem {{
+        background-color: {cardHover};
+        border: 1px solid {border};
         border-radius: 10px;
-    }
-    #IntentSugTitle { color: #e7e9ee; font-size: 13px; font-weight: 600; }
-    #IntentSugMsg { color: #9aa3b2; font-size: 12px; }
-    #IntentSugTag {
-        color: #6b7280;
-        background-color: #1a1d24;
+    }}
+    #IntentSugTitle {{ color: {text}; font-size: 12px; font-weight: 600; }}
+    #IntentSugMsg {{ color: {sub}; font-size: 11px; }}
+    #IntentSugTag {{
+        color: {faint};
+        background-color: {chip};
         padding: 2px 8px;
         border-radius: 999px;
         font-size: 10px;
-        font-family: Consolas;
-    }
-    #IntentSugBtn {
-        background-color: #3b82f6;
-        color: #ffffff;
-        border: none;
-        border-radius: 7px;
-        padding: 0 12px;
-        font-size: 11px;
-    }
-    #IntentSugBtn:hover { background-color: #60a5fa; }
-    #IntentEmptyHint {
-        color: #6b7280;
-        font-size: 12px;
-        border: 1px dashed rgba(255, 255, 255, 0.18);
-        border-radius: 10px;
-        padding: 12px;
-    }
-    #IntentCardFooter {
-        background-color: rgba(0, 0, 0, 0.12);
-        border-bottom-left-radius: 13px;
-        border-bottom-right-radius: 13px;
-    }
-    #IntentCardHint { color: #6b7280; font-size: 11px; }
-    """
-
-    _LIGHT_QSS = """
-    #IntentFloatWidget {
-        background: transparent;
-    }
-    #IntentPill {
-        background-color: rgba(255, 255, 255, 0.85);
-        border: 1px solid rgba(0, 0, 0, 0.1);
-        border-radius: 15px;
-    }
-    #IntentPill:hover, #IntentPill[pinned="true"] {
-        border: 1px solid #2563eb;
-    }
-    #IntentPillDot { color: #9ca3af; font-size: 7px; }
-    #IntentPillDot[state="active"] { color: #2563eb; }
-    #IntentPillDot[state="off"] { color: #9ca3af; }
-    #IntentPillDot[state="analyzing"] { color: #2563eb; }
-    #IntentPillDot[state="analyzing"][pulse="true"] { color: #93c5fd; }
-    #IntentPillText { color: #1d1d1f; font-size: 12px; font-weight: 500; }
-    #IntentPillPin { color: #2563eb; font-size: 11px; }
-
-    #IntentCard {
-        background-color: #ffffff;
-        border: 1px solid rgba(0, 0, 0, 0.08);
-        border-radius: 14px;
-    }
-    #IntentCardHeader {
-        background-color: rgba(0, 0, 0, 0.04);
-        border-top-left-radius: 13px;
-        border-top-right-radius: 13px;
-    }
-    #IntentCardIcon {
-        background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                                    stop:0 #2563eb, stop:1 #34d399);
-        border-radius: 8px;
-        color: #ffffff;
-        font-size: 14px;
-    }
-    #IntentCardTitle { color: #1d1d1f; font-size: 13px; font-weight: 600; }
-    #IntentCardSub { color: #9ca3af; font-size: 11px; }
-    #IntentCardBtn {
-        background: transparent;
-        border: none;
+    }}
+    #IntentSugBtn {{
+        background-color: {brandSoft};
+        color: {brand};
+        border: 1px solid {brandLine};
         border-radius: 6px;
-        color: #9ca3af;
-        font-size: 12px;
-    }
-    #IntentCardBtn:hover { background: rgba(37, 99, 235, 0.1); color: #2563eb; }
-    #IntentCardBtn[active="true"] { color: #2563eb; }
-
-    #IntentCardDesc { color: #4b5563; font-size: 12px; }
-    #IntentSectionLabel { color: #9ca3af; font-size: 11px; font-weight: 600; }
-    #IntentSugItem {
-        background-color: rgba(37, 99, 235, 0.06);
-        border: 1px solid rgba(37, 99, 235, 0.22);
-        border-radius: 10px;
-    }
-    #IntentSugTitle { color: #1d1d1f; font-size: 13px; font-weight: 600; }
-    #IntentSugMsg { color: #4b5563; font-size: 12px; }
-    #IntentSugTag {
-        color: #9ca3af;
-        background-color: #eef0f4;
-        padding: 2px 8px;
-        border-radius: 999px;
-        font-size: 10px;
-        font-family: Consolas;
-    }
-    #IntentSugBtn {
-        background-color: #2563eb;
-        color: #ffffff;
-        border: none;
-        border-radius: 7px;
-        padding: 0 12px;
+        padding: 0 10px;
         font-size: 11px;
-    }
-    #IntentSugBtn:hover { background-color: #1d4ed8; }
-    #IntentEmptyHint {
-        color: #9ca3af;
-        font-size: 12px;
-        border: 1px dashed rgba(0, 0, 0, 0.15);
-        border-radius: 10px;
-        padding: 12px;
-    }
-    #IntentCardFooter {
-        background-color: rgba(0, 0, 0, 0.04);
-        border-bottom-left-radius: 13px;
-        border-bottom-right-radius: 13px;
-    }
-    #IntentCardHint { color: #9ca3af; font-size: 11px; }
+    }}
+    #IntentSugBtn:hover {{ background-color: {brandLine}; }}
+    #IntentEmptyHint {{ color: {faint}; font-size: 12px; padding: 18px 12px; }}
+    #IntentCardFooter {{
+        background-color: transparent;
+        border-top: 1px solid {lineSoft};
+        border-bottom-left-radius: 12px;
+        border-bottom-right-radius: 12px;
+    }}
+    #IntentCardHint {{ color: {faint}; font-size: 11px; }}
     """

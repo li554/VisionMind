@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """AutoAnnotationService — 自动标注领域服务
 
 职责: 推理（文本/模型/示例/交互/细化）、模型管理、示例库、示例选择、
@@ -15,25 +15,33 @@ import time
 import traceback
 import cv2
 import numpy as np
-from core.backend.core import ModelFactory, example_predict, interactive_predict
-from core.backend.defaults import resolve_example_params, resolve_interactive_params
+from core.backend.core import example_predict, interactive_predict
+from .model_provider import models as model_facade
+from core.backend.defaults import (resolve_example_params, resolve_interactive_params,
+                                     resolve_plain_params)
 from core.backend.executor import run_inference
-from core.backend.unified_inference import prepare_support_sets
+from core.backend.unified_inference import (
+    prepare_support_sets,
+)
 from core.backend.providers import unified_inference  # P6 路由：文本/示例可走云端，与本地同契约（predict_current 不变）
 from core.event_bus import StateType
 from core.backend.formats import save_annotations
-from core.backend.path_resolver import get_custom_models, save_custom_models
 from core.backend.utils import process_mask_results, convert_bbox_to_polygon, calculate_iou
 from core.common.action_registry import action
 from core.common.image_utils import imread_unicode, imwrite_unicode
 from core.common.settings import settings
 from core.common.project_settings import project_settings, RULES_SCHEMA_VERSION
 from core.service.common_service import ExampleSelectionManager, PromptManager
+from core.common.task_registry import task_registry
+from core.service.export_dispatcher import export_dispatcher
 from core.service.project_service import ProjectService
 from . import _convert_numpy_types
 from .foreground_check import mask_to_polygon, mask_to_bbox
 from .model_manager import ModelManager
 from .project_context import ProjectContext
+
+#: 内置标注模式（历史硬编码的三条）；其余模式来自其他插件贡献的 annotation.consumers 扩展点
+_BUILTIN_MODES = ("text", "model", "example")
 
 
 class AutoAnnotationService:
@@ -70,13 +78,14 @@ class AutoAnnotationService:
     #   （texts / model_type / selected_examples 三选一输入，统一走 unified_inference）
 
     def predict_current(self, image_path, texts=None, model_type="", selected_examples=None,
-                        rules=None, task_mode="seg", current_category=None):
+                        rules=None, task_mode=None, current_category=None):
         """统一预测入口：texts / model_type / selected_examples 三选一传入，其余保持 None。
         - texts: text 模式（字符串或提示词列表，兼容逗号分隔）
         - model_type: model 模式（普通模型名称，权重由 ModelFactory 解析）；text/example 模式时为分割模型
         - selected_examples: example 模式（参考示例列表）
         返回原始推理结果（未去重），由上层统一去重与发现新类别。
         """
+        task_mode = task_mode or task_registry.default_task_id()
         rules = dict(rules or {})
 
         if texts is not None:
@@ -101,6 +110,8 @@ class AutoAnnotationService:
             return res
 
         if selected_examples is not None:
+            # 示例推理只使用示例图/示例框作为视觉证据。类别名和规则文本不得
+            # 传给示例模型作为文本 prompt，否则实际执行的是文本开放词表检测。
             rules.pop('text', None)
             params = resolve_example_params(model_type=model_type)
             support_paths = []
@@ -124,13 +135,12 @@ class AutoAnnotationService:
                 filtered = {k: v for k, v in params.items() if k in valid_keys}
                 # mode 兜底与规则配置对话框一致（对话框无 rules 时默认显示 Reuse）：
                 # 规则里配了什么就用什么，未配置时兜底 reuse（sam3 内部自动转 grid）
-                # rules 必须一并传入 unified_inference：fs_ 系列模型用它取 conf_threshold，
-                # grid/copy_paste 路径用它取文本提示词；此前遗漏会把 rules 变成 None
-                #（示例模式下 fs_ 模型直接 AttributeError: 'NoneType' object has no attribute 'get'）。
+                # rules 必须一并传入 unified_inference：grid/copy_paste 路径用它取文本提示词与 conf_threshold；
+                # 此前遗漏会把 rules 变成 None（下游直接 AttributeError: 'NoneType' object has no attribute 'get'）。
                 results = unified_inference(
                     support_images=support_images, support_infos=support_infos,
                     query_images=[img], mode=(rules.get("mode") or "reuse") if rules else "reuse",
-                    rules=rules, **filtered
+                    rules=rules, texts=None, **filtered
                 )
                 return process_mask_results(results[0], rules=rules, support_info=support_rules, image=img)
 
@@ -144,13 +154,16 @@ class AutoAnnotationService:
             return res
 
         if model_type:
-            img_size = settings.get("example_img_size", 640)
+            # 普通模型有独立的尺寸设置（plain_img_size），不再借用示例推理尺寸
+            plain_params = resolve_plain_params(model_type)
+            img_size = plain_params["img_size"]
 
             def inference_fn(img):
                 results = unified_inference(
-                    query_images=[img], model_type=model_type, conf=0.5, iou=0.7, refine=False,
-                    smooth=settings.get("mask_smooth_enabled", True),
-                    smooth_epsilon=settings.get("mask_smooth_epsilon", 0.001),
+                    query_images=[img], model_type=plain_params["model_type"], conf=0.5, iou=0.7,
+                    refine=False,
+                    smooth=plain_params["smooth"],
+                    smooth_epsilon=plain_params["smooth_epsilon"],
                     img_size=img_size,
                 )
                 return process_mask_results(results[0])
@@ -225,77 +238,7 @@ class AutoAnnotationService:
                 return {"status": "error", "message": "No valid bboxes in reference annotations"}
 
             def inference_fn(img):
-                extra_kwargs = {}
                 actual_model_type = params.get("model_type", model_type or settings.get("example_model", "sam3"))
-
-                if actual_model_type.startswith("fs_"):
-                    support_images = []
-                    support_boxes = []
-                    support_masks = []
-
-                    for ann, bbox in zip(reference_annotations, bboxes):
-                        if ann.get('is_sliced') and 'slice' in ann:
-                            slice_info = ann['slice']
-                            slice_img = imread_unicode(slice_info['image_path'])
-                            if slice_img is not None:
-                                support_images.append(slice_img)
-                                support_boxes.append([
-                                    bbox[0], bbox[1],
-                                    bbox[0] + bbox[2], bbox[1] + bbox[3]
-                                ])
-                                mask = np.zeros(slice_img.shape[:2], dtype=np.uint8)
-                                if 'polygons' in ann and ann['polygons']:
-                                    slice_bbox = slice_info['slice_bbox']
-                                    for poly in ann['polygons']:
-                                        adjusted_poly = [[p[0] - slice_bbox[0], p[1] - slice_bbox[1]] for p in poly]
-                                        pts = np.array(adjusted_poly, dtype=np.int32).reshape((-1, 1, 2))
-                                        cv2.fillPoly(mask, [pts], 1)
-                                else:
-                                    x, y, w, h = [int(v) for v in bbox]
-                                    x = max(0, x)
-                                    y = max(0, y)
-                                    w = min(w, slice_img.shape[1] - x)
-                                    h = min(h, slice_img.shape[0] - y)
-                                    if w > 0 and h > 0:
-                                        mask[y:y+h, x:x+w] = 1
-                                support_masks.append(mask)
-                        else:
-                            if 'image_path' in ann:
-                                ref_img = imread_unicode(ann['image_path'])
-                            elif 'folder_path' in ann:
-                                folder_path = ann['folder_path']
-                                ref_img = None
-                                for f in os.listdir(folder_path):
-                                    if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp')):
-                                        ref_img = imread_unicode(os.path.join(folder_path, f))
-                                        break
-                            else:
-                                ref_img = img
-
-                            support_images.append(ref_img if ref_img is not None else img)
-                            support_boxes.append([
-                                bbox[0], bbox[1],
-                                bbox[0] + bbox[2], bbox[1] + bbox[3]
-                            ])
-
-                            mask = np.zeros((ref_img if ref_img is not None else img).shape[:2], dtype=np.uint8)
-                            if 'polygons' in ann and ann['polygons']:
-                                for poly in ann['polygons']:
-                                    pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
-                                    cv2.fillPoly(mask, [pts], 1)
-                            else:
-                                x, y, w, h = [int(v) for v in bbox]
-                                x = max(0, x)
-                                y = max(0, y)
-                                w = min(w, mask.shape[1] - x)
-                                h = min(h, mask.shape[0] - y)
-                                if w > 0 and h > 0:
-                                    mask[y:y+h, x:x+w] = 1
-                            support_masks.append(mask)
-
-                    extra_kwargs['support_images'] = support_images
-                    extra_kwargs['support_boxes'] = support_boxes
-                    extra_kwargs['support_masks'] = support_masks
 
                 inference_params = dict(params)
                 inference_params['model_type'] = actual_model_type
@@ -306,14 +249,12 @@ class AutoAnnotationService:
                     _rx, _ry, _rw, _rh = _roi
                     _adjusted_bboxes = [[b[0] - _rx, b[1] - _ry, b[2], b[3]] for b in bboxes]
 
+                force_label = reference_annotations[0].get('label', 'defect')
                 results = example_predict(
                     img,
                     bboxes=_adjusted_bboxes,
                     **inference_params,
-                    **extra_kwargs
                 )
-
-                force_label = reference_annotations[0].get('label', 'defect')
                 return process_mask_results(results, label=force_label, rules=rules, image=img)
 
             result = run_inference(image_path, inference_fn, use_roi=use_roi, use_slice=use_slice, img_size=img_size or params.get("img_size"))
@@ -338,12 +279,12 @@ class AutoAnnotationService:
     # ====== 区域: AI 复合 action ======
     # 原 inference_service: annotate_by_text/model/example_current，已合并为单个 annotate_by_current(mode=...)
 
-    @action("annotate.by_current", background=True, description="按模式对当前图片进行自动标注并写入数据。\n- mode: 标注模式（必填），text=基于文本标注 / example=基于示例标注 / model=基于普通模型标注\n- image_path: 目标图片路径（可选，缺省时自动使用当前打开的图片）\n- text: mode=text 时的描述文本，留空则自动取提示词库中选中的提示词\n- prompt_list: 提示词库列表（[{text, checked}]），可选，缺省使用当前项目提示词库\n- model_type: mode=model 时为普通模型名称（先用 resource.set_model(role='plain', ...) 选择）；text/example 时为分割模型\n- library: mode=example 时的示例库列表，可选，缺省使用当前示例库\n- reference_annotation: 参考标注（选填，库为空时使用）\n- rules: 当前规则配置（可选），用于生成更新后的规则\n- 本方法负责变更数据：将预测结果与磁盘已有标注去重合并后写入当前图片的标注数据（保存），返回新增 annotations/new_categories/rules(更新后)/prompt/examples\n- 通常通过 batch.one_click_by_current 调用，该方法会自动将结果应用到画布并刷新界面\n- 用户未明确标注方式时，可根据提示词库/示例库状态自行判断采用 text 或 example 模式；不确定时可询问用户", category="自动标注", params={"image_path": "str", "mode": {"type": "str", "required": True}, "text": "str", "prompt_list": "list", "model_type": "str", "library": "list", "reference_annotation": "dict", "rules": "dict"}, scope="agent")
+    @action("annotate.by_current", background=True, description="按模式对当前图片进行自动标注并写入数据。\n- mode: 标注模式（必填），text=基于文本标注 / example=基于示例标注 / model=基于普通模型标注\n- mode 也可传任一已注册的模型消费点 id（先调 annotation.annotate.list_consumers 查看）：promptgen=看图生成提示词、wevision.count/wevision.ocr/wevision.matting 等多任务产出；这类模式要求对应模型插件已加载且权重就绪，未就绪会返回“模型尚未就绪”错误\n- image_path: 目标图片路径（可选，缺省时自动使用当前打开的图片）\n- text: mode=text 时的描述文本，留空则自动取提示词库中选中的提示词\n- prompt_list: 提示词库列表（[{text, checked}]），可选，缺省使用当前项目提示词库\n- model_type: mode=model 时为普通模型名称（先用 resource.set_model(role='plain', ...) 选择）；text/example 时为分割模型\n- library: mode=example 时的示例库列表，可选，缺省使用当前示例库\n- reference_annotation: 参考标注（选填，库为空时使用）\n- rules: 当前规则配置（可选），用于生成更新后的规则\n- 本方法负责变更数据：将预测结果与磁盘已有标注去重合并后写入当前图片的标注数据（保存），返回新增 annotations/new_categories/rules(更新后)/prompt/examples\n- 通常通过 batch.one_click_by_current 调用，该方法会自动将结果应用到画布并刷新界面\n- 用户未明确标注方式时，可根据提示词库/示例库状态自行判断采用 text 或 example 模式；不确定时可询问用户", category="自动标注", params={"image_path": "str", "mode": {"type": "str", "required": True}, "text": "str", "prompt_list": "list", "model_type": "str", "library": "list", "reference_annotation": "dict", "rules": "dict"}, scope="agent")
     def annotate_by_current(self, image_path=None, mode="", text="", prompt_list=None, model_type="",
                             library=None, reference_annotation=None,
                             existing_annotations=None, categories=None, rules=None,
                             task_mode=None, current_category=None, _persist=True):
-        task_mode = task_mode or self.context.task_mode or "seg"
+        task_mode = task_mode or self.context.task_mode or task_registry.default_task_id()
         """
         按 mode 执行完整的自动标注流程：解析输入 → 更新规则 → 预测 → 去重 → 发现新类别，
         并将结果合并写入当前图片的标注数据（数据变更）。image_path/prompt_list/library 缺省时
@@ -375,8 +316,8 @@ class AutoAnnotationService:
             predict_model_type = model_type or self.model_type
         elif mode == "model":
             plain_type = model_type or self.plain_model_type
-            if not plain_type or plain_type not in ModelFactory.get_plain_models():
-                return {"status": "error", "message": "未选择可用的普通模型，请先在模型菜单中配置或使用 add_custom_model 注册"}
+            if not plain_type or plain_type not in model_facade.list_plain():
+                return {"status": "error", "message": "未选择可用的普通模型；自训练 YOLO 已移除，请使用已安装插件提供的普通模型，或改用 text/example 模式"}
             predict_model_type = plain_type
         elif mode == "example":
             example_res = self.resolve_example_for_current(
@@ -385,6 +326,7 @@ class AutoAnnotationService:
             if example_res['status'] != 'success':
                 return example_res
             selected_examples = example_res['examples']
+            # 示例模式与文本提示无关：既不保存也不向推理层传递文本规则。
             new_rules.pop('text', None)
             extra['examples'] = selected_examples
             extra['has_memory_example'] = any(not ex.get('folder_path') for ex in selected_examples)
@@ -513,14 +455,19 @@ class AutoAnnotationService:
                 pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
                 cv2.fillPoly(mask, [pts], 255)
             refine_model_type = "vitmatte" if refine_method == "vitmatte" else "cascadepsp"
-            refiner = ModelFactory.create(refine_model_type)
+            refiner = model_facade.create(refine_model_type)
             refined = refiner.predict(img, masks=[mask],
                                       L=settings.get("refine_image_size", 896),
                                       trimap_thickness=settings.get("refine_trimap_thickness", 20),
                                       fast=settings.get("refine_fast", False),
                                       use_roi=settings.get("refine_use_roi", True),
                                       margin=settings.get("refine_roi_margin", 0.15))
-            refined_mask = (refined[0].masks.data[0].numpy() * 255).astype(np.uint8)
+            refined_masks = refined[0].payload.get("masks") if refined else None
+            if refined_masks is None:
+                return {"status": "error", "message": "细化模型没有返回掩码"}
+            if hasattr(refined_masks, "detach"):
+                refined_masks = refined_masks.detach().cpu().numpy()
+            refined_mask = (np.asarray(refined_masks)[0] * 255).astype(np.uint8)
             contours, _ = cv2.findContours(refined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if contours:
                 largest = max(contours, key=cv2.contourArea)
@@ -543,14 +490,21 @@ class AutoAnnotationService:
         if box is None:
             return {"status": "error", "message": "标注无有效区域"}
         try:
-            hybrid = ModelFactory.create("hybrid")
+            hybrid = model_facade.create("hybrid")
             results = hybrid.predict(img, bboxes=[box])
         except Exception as e:
             return {"status": "error", "message": "hybrid 推理失败: %s" % e}
-        if not results or results[0].masks is None or len(results[0].masks.data) == 0:
+        mask_value = results[0].payload.get("masks") if results else None
+        if mask_value is None:
             return {"status": "error", "message": "hybrid 分割未检出目标，保持原标注"}
-        mask = results[0].masks.data[0].numpy()
-        method = getattr(results[0], "methods", [""])[0] if hasattr(results[0], "methods") else ""
+        if hasattr(mask_value, "detach"):
+            mask_value = mask_value.detach().cpu().numpy()
+        mask_value = np.asarray(mask_value)
+        if len(mask_value) == 0:
+            return {"status": "error", "message": "hybrid 分割未检出目标，保持原标注"}
+        mask = mask_value[0]
+        methods = results[0].payload.get("methods") or [""]
+        method = methods[0] if methods else ""
         polygon = mask_to_polygon(mask)
         new_bbox = mask_to_bbox(mask)
         if polygon is None or new_bbox is None:
@@ -579,12 +533,25 @@ class AutoAnnotationService:
     # ====== 区域: 内部归一化 ======
     # 原 inference_service: _normalize_annotations / _normalize_annotation / _convert_annotation_mode
 
+    def _shape_mode_for_task(self, task_id):
+        """任务 -> 形状转换模式（obb / det / 空），由任务声明的形状类型推导。"""
+        if not task_id:
+            return ""
+        task = task_registry.get(task_registry.canonical(task_id))
+        kinds = set(getattr(task, "shape_kinds", []) or [])
+        if "rotation" in kinds:
+            return "obb"
+        if "rectangle" in kinds and not ({"polygon", "mask"} & kinds):
+            return "det"
+        return ""
+
     def _normalize_annotations(self, annotations, task_mode, default_label="object"):
         """归一化并转换推理结果标注格式"""
+        shape_mode = self._shape_mode_for_task(task_mode)
         for ann in annotations:
             normalized = self._normalize_annotation(ann, default_label)
-            if task_mode in ('obb', 'det'):
-                normalized = self._convert_annotation_mode(normalized, task_mode)
+            if shape_mode:
+                normalized = self._convert_annotation_mode(normalized, shape_mode)
             ann.clear()
             ann.update(normalized)
 
@@ -1033,105 +1000,141 @@ class AutoAnnotationService:
     # 原 resource_service: list_custom_models_text / list_builtin_models_text / add_custom_model / remove_custom_model
 
     def list_custom_models_text(self, role=""):
-        roles = [role] if role else ("interactive", "auto", "plain", "refine")
+        from core.backend.model_instances import instance_store
+        recs = instance_store.by_role(role) if role else instance_store.list()
+        if not recs:
+            return "当前没有已注册的自定义模型。可通过 add_custom_model 添加。"
+        from core import model_api
+        role_label = {s.id: s.label for s in model_api.list_roles()}
+        role_label.setdefault("auto", role_label.get("example", "示例模型"))
+        groups = {}
+        for rec in recs:
+            roles = instance_store.roles_for(rec["name"]) or ["plain"]
+            groups.setdefault(roles[0], []).append(rec)
+        # 类型未注册（对应模型插件被停用/卸载）的实例仍保留在 core.json，
+        # 这里显式标出来，否则用户会以为模型已经丢了。
+        orphan_names = {str(rec.get("name") or "") for rec in instance_store.orphans()}
         lines = []
-        for r in roles:
-            models = get_custom_models(r)
-            if not models:
-                continue
-            role_label = {"interactive": "交互模型", "auto": "自动标注模型", "plain": "普通模型", "refine": "细化模型"}.get(r, r)
-            lines.append(f"[{role_label}]")
-            for i, m in enumerate(models):
-                lines.append(f"  [{i}] {m.get('name')} (类别: {m.get('category')}, 权重: {m.get('weight_path')})")
-        return "\n".join(lines) if lines else "当前没有已注册的自定义模型。可通过 add_custom_model 添加。"
+        for r, rows in groups.items():
+            lines.append(f"[{role_label.get(r, r)}]")
+            for i, m in enumerate(rows):
+                inherits = "（继承）" if not m.get("tasks") else f" tasks={','.join(m['tasks'])}"
+                note = ("  类型未启用：实例仍保留在 core.json，重装对应模型插件后自动恢复"
+                        if m.get("name") in orphan_names else "")
+                lines.append(f"  [{i}] {m['name']} (类型: {m.get('type')}, 权重: {m.get('weight_path')}{inherits}){note}")
+        return "\n".join(lines)
 
     def list_builtin_models_text(self, role=""):
-        role_map = {
-            "interactive": (ModelFactory.get_interactive_models, "交互模型"),
-            "auto": (ModelFactory.get_auto_models, "自动标注模型"),
-            "plain": (ModelFactory.get_plain_models, "普通模型"),
-            "refine": (ModelFactory.get_refine_models, "细化模型"),
-        }
-        targets = {role: role_map[role]} if role in role_map else role_map
+        from core import model_api
+        from core.backend.models.registry import canonical_role
+
+        specs = model_api.list_roles()
+        if role:
+            rid = canonical_role(role)
+            specs = [s for s in specs if s.id == rid]
+            if not specs:
+                known = "/".join(s.id for s in model_api.list_roles())
+                return "错误: 未知的模型角色 '%s'（可用: %s）" % (role, known)
         lines = []
-        for r, (getter, label) in targets.items():
-            models = getter()
-            builtin = [m for m in models if m not in ModelFactory._custom_weight_paths]
+        for spec in specs:
+            models = model_facade.list_ids(spec.id)
+            builtin = model_facade.builtin_of(models)
             if builtin:
-                lines.append(f"[{label}]")
+                lines.append(f"[{spec.label}]")
                 for i, m in enumerate(builtin):
                     lines.append(f"  [{i}] {m}")
         return "\n".join(lines) if lines else "无可用内置模型。"
 
-    @action("resource.add_custom_model", description="添加自定义模型，无需打开对话框。\n- name：模型名称（不可与已有模型重名）\n- category：模型类别，如 sam、sam2、sam_onnx、yoloe、yolo_trained 等，可通过 list_builtin_models 查看可选类别\n- weight_path：权重文件绝对路径（文件必须存在）\n- role：模型角色，必填，需严格按用户语义映射：auto=示例模型（对应界面菜单『示例模型』，用于基于示例的一键自动标注 batch.one_click_by_current(mode='example')）；interactive=交互模型（交互式分割）；plain=普通模型（已训练YOLO，mode=model）；refine=细化模型。注意：用户说『增加一个示例模型』对应 role=auto，切勿选成 interactive\n- **家族归属（先按权重来源定家族，再由家族定 category/role）**：sam_h/sam_l/sam_b→(sam, interactive)；sam2*→(sam2 或 sam2_onnx, interactive)；mobilesam→(sam_onnx, interactive)；hqsam*→(hqsam 或 hqsam_onnx, interactive)；**sam3*（含 sam3_ftt.pt、sam3_finetune.pth 等微调权重）→(sam3, auto)，SAM3 是文本/示例提示推理模型，不是交互式点选模型**；fs_*→(fssam, auto)；yoloe-26*→(yoloe26, auto)；vitmatte/cascadepsp/hybrid→(refine, refine)；自训练的 yolo 权重→(yolo_trained, plain)。名字含 sam 不等于交互模型，_ft/_ftt/finetune 只是微调标记，家族由基础模型决定；名字家族与 category 角色不同会被拒绝并返回正确参数（同角色改名类别允许）。\n- 添加后自动刷新模型菜单，可通过 set_model(role=interactive/auto/plain) 切换使用", category="自动标注", params={"name": "str", "category": "str", "weight_path": "str", "role": "str"}, scope="agent")
-    def add_custom_model(self, name, category, weight_path, role="auto"):
+    @action("resource.add_custom_model", description="添加自定义模型，无需打开对话框。\n- name：模型名称（不可与已有模型重名）\n- category：模型类别，如 sam、sam2、sam_onnx、sam3、vitmatte 等，可通过 list_builtin_models 查看可选类别\n- weight_path：权重文件绝对路径（文件必须存在）\n- role：模型角色，必填，需严格按用户语义映射：auto/example=示例模型（对应界面菜单『示例模型』，用于基于示例的一键自动标注 batch.one_click_by_current(mode='example')）；interactive=交互模型（交互式分割）；plain=普通模型（mode=model，默认无内置，需插件贡献类型）；refine=细化模型；text/understand 等其它角色由模型插件通过 modelRoles 贡献点注册，可用 resource.list_models 或 model_api.list_roles() 查看全部角色。注意：用户说『增加一个示例模型』对应 role=auto，切勿选成 interactive\n- **家族归属（先按权重来源定家族，再由家族定 category/role）**：sam_h/sam_l/sam_b→(sam, interactive)；sam2*→(sam2 或 sam2_onnx, interactive)；mobilesam→(sam_onnx, interactive)；**sam3*（含 sam3_ftt.pt、sam3_finetune.pth 等微调权重）→(sam3, auto)，SAM3 是文本/示例提示推理模型，不是交互式点选模型**；vitmatte/cascadepsp/hybrid→(refine, refine)。旧的 yolo_trained / plain 自训练 YOLO 模型已移除，请勿注册。名字含 sam 不等于交互模型，_ft/_ftt/finetune 只是微调标记，家族由基础模型决定；名字家族与 category 角色不同会被拒绝并返回正确参数（同角色改名类别允许）。\n- 添加后自动刷新模型菜单，可通过 set_model(role=interactive/auto/plain) 切换使用", category="自动标注", params={"name": "str", "category": "str", "weight_path": "str", "role": "str", "type": "str", "roles": "str", "tasks": "str"}, scope="agent")
+    def add_custom_model(self, name, category="", weight_path="", role="auto",
+                         type_id="", roles=None, tasks=None):
         import os
         if not name or not name.strip():
             return "错误: 模型名称不能为空"
         name = name.strip()
         if not weight_path or not os.path.exists(weight_path):
             return "错误: 权重文件路径无效或文件不存在"
-        if role not in ("interactive", "auto", "plain", "refine"):
-            return "错误: 角色必须为 interactive、auto、plain 或 refine"
-        all_models = (ModelFactory.get_interactive_models() +
-                      ModelFactory.get_auto_models() +
-                      ModelFactory.get_plain_models() +
-                      ModelFactory.get_refine_models())
+        from core import model_api as _model_api
+        from core.backend.models.registry import canonical_role
+
+        role = canonical_role(role) if role else ""
+        if role and not _model_api.has_role(role):
+            known = "/".join(s.id for s in _model_api.list_roles())
+            return "错误: 未知的模型角色 '%s'（可用: %s）" % (role, known)
+        all_models = model_facade.all_ids()
         if name in all_models:
             return f"错误: 模型名称 '{name}' 已存在"
 
-        role_labels = {"interactive": "交互模型", "auto": "示例模型",
-                       "plain": "普通模型", "refine": "细化模型"}
+        from core.backend.model_instances import instance_store, resolve_type_for_category
 
-        # ① 名字暴露的家族与传入 category 角色不同才拒绝：典型错误是把
-        #    sam3_ftt.pt（SAM3 文本/示例推理权重）当成 SAM 交互模型上传。
-        #    角色相同（如 sam 与 sam_onnx 都是交互式）则放行，避免误伤改名权重。
-        expected_role = ModelFactory.role_for_category(category)
-        hint_category = ModelFactory.category_for_model_name(name)
-        hint_role = ModelFactory.role_for_category(hint_category) if hint_category else None
+        explicit_type = bool(str(type_id or "").strip())
+        if explicit_type:
+            type_id = str(type_id).strip()
+        else:
+            type_id = resolve_type_for_category(category) or ""
+        if not type_id:
+            known = "、".join(sorted(instance_store.type_ids())) or "无（请先启用 models_* 插件）"
+            return (f"错误: 未知的模型类型 '{category or type_id}'；可用类型：{known}")
+
+        # 角色显示名统一取注册表（插件新增的角色也能正确显示），
+        # auto 是 example 的历史别名，保留给旧调用/旧提示文案。
+        role_labels = {s.id: s.label for s in _model_api.list_roles()}
+        role_labels.setdefault("auto", role_labels.get("example", "示例模型"))
         notes = []
-        if (hint_category and hint_category != category
-                and hint_role and expected_role and hint_role != expected_role):
-            return (f"错误: 模型名 '{name}' 属于 '{hint_category}' 家族，"
-                    f"应使用 category='{hint_category}'、role='{hint_role}'"
-                    f"（{role_labels.get(hint_role, hint_role)}）；"
-                    f"当前传入 category='{category}'、role='{role}'。"
-                    f"家族由权重来源决定，名字里含 sam 不代表是交互式点选模型。")
-        if (hint_category and hint_category != category
-                and hint_role and hint_role == expected_role):
-            notes.append(f"名字看起来属于 '{hint_category}' 家族（同为"
-                         f"{role_labels.get(hint_role, hint_role)}），"
-                         f"已按你给的类别 '{category}' 注册")
+        if not explicit_type:
+            # 旧调用（按 category 传参）：按名字猜家族，避免把 SAM3 微调权重
+            # 塞进交互式菜单。显式给了类型就信任用户的选择。
+            expected_role = model_facade.role_for_category(category)
+            hint_category = model_facade.category_for_model_name(name)
+            hint_role = model_facade.role_for_category(hint_category) if hint_category else None
+            if (hint_category and hint_category != category
+                    and hint_role and expected_role and hint_role != expected_role):
+                return (f"错误: 模型名 '{name}' 属于 '{hint_category}' 家族，"
+                        f"应使用 category='{hint_category}'、role='{hint_role}'"
+                        f"（{role_labels.get(hint_role, hint_role)}）；"
+                        f"当前传入 category='{category}'、role='{role}'。"
+                        f"家族由权重来源决定，名字里含 sam 不代表是交互式点选模型。")
+            if hint_category and hint_category != category and hint_role == expected_role:
+                notes.append(f"名字看起来属于 '{hint_category}' 家族（同为"
+                             f"{role_labels.get(hint_role, hint_role)}），"
+                             f"已按你给的类别 '{category}' 注册")
+            if expected_role and expected_role != role:
+                notes.append(f"类别 '{category}' 属于"
+                             f"{role_labels.get(expected_role, expected_role)}"
+                             f"（role={expected_role}），已按家族归属把角色从 {role} "
+                             f"修正为 {expected_role}")
+                role = expected_role
 
-        # ② 家族决定角色：类别在注册表里对应哪个角色，就用哪个角色登记。
-        #    这样即使调用方把 SAM3 微调权重填成 interactive，也会被纠正为
-        #    example，而不是把一个只能做示例/文本推理的权重塞进交互式菜单。
-        if expected_role and expected_role != role:
-            notes.append(f"类别 '{category}' 属于"
-                         f"{role_labels.get(expected_role, expected_role)}"
-                         f"（role={expected_role}），已按家族归属把角色从 "
-                         f"{role} 修正为 {expected_role}")
-            role = expected_role
-        role_note = ("。" + "；".join(notes)) if notes else ""
-
-        ok = ModelFactory.register_custom_model(name, category, weight_path, role=role)
+        role_list = [str(r).strip() for r in (roles or []) if str(r).strip()]
+        task_list = [str(t).strip() for t in (tasks or []) if str(t).strip()]
+        ok, message = instance_store.add(name, type_id, weight_path,
+                                         roles=role_list, tasks=task_list)
         if not ok:
-            return f"错误: 未知的模型类别 '{category}'"
-        models = get_custom_models(role)
-        models.append({"name": name, "category": category, "weight_path": weight_path})
-        save_custom_models(role, models)
-        return f"已成功添加自定义模型: {name} (类别: {category}, 角色: {role}){role_note}"
+            detail = ""
+            try:
+                from core.backend.core import ModelFactory
+                detail = (ModelFactory.last_custom_error or "").strip()
+            except Exception:  # noqa: BLE001
+                detail = ""
+            return f"错误: 注册自定义模型失败（type='{type_id}'）：{detail or message}"
+        role_note = ("。" + "；".join(notes)) if notes else ""
+        role_desc = "继承类型声明" if not role_list else "/".join(role_list)
+        return (f"已成功添加自定义模型: {name}（类型: {type_id}，角色: {role_desc}）"
+                f"{role_note}")
 
-    @action("resource.remove_custom_model", description="删除指定的自定义模型。\n- name：要删除的模型名称\n- role：模型角色，可选 interactive/auto/plain/refine，默认 auto\n- 删除后自动刷新模型菜单\n- 可通过 list_custom_models 查看所有自定义模型及其名称", category="自动标注", params={"name": "str", "role": "str"}, scope="agent")
+    @action("resource.remove_custom_model", description="删除指定的自定义模型。\n- name：要删除的模型名称\n- role：模型角色，可选 interactive/auto(example)/plain/refine 及插件注册的任意角色，默认 auto\n- 删除后自动刷新模型菜单\n- 可通过 list_custom_models 查看所有自定义模型及其名称\n- 也用于清理 orphan 实例（类型对应的模型插件已卸载、记录仍留在 core.json 里的项）", category="自动标注", params={"name": "str", "role": "str"}, scope="agent")
     def remove_custom_model(self, name, role="auto"):
-        if role not in ("interactive", "auto", "plain", "refine"):
-            return "错误: 角色必须为 interactive、auto、plain 或 refine"
-        ModelFactory.unregister_custom_model(name, role=role)
-        models = get_custom_models(role)
-        new_models = [m for m in models if m.get("name") != name]
-        if len(new_models) == len(models):
-            return f"错误: 未找到自定义模型 '{name}' (角色: {role})"
-        save_custom_models(role, new_models)
+        from core import model_api as _model_api
+        from core.backend.models.registry import canonical_role
+
+        role = canonical_role(role) if role else ""
+        if role and not _model_api.has_role(role):
+            known = "/".join(s.id for s in _model_api.list_roles())
+            return "错误: 未知的模型角色 '%s'（可用: %s）" % (role, known)
+        from core.backend.model_instances import instance_store
+        ok, message = instance_store.remove(name)
+        if not ok:
+            return f"错误: {message}"
         return f"已成功删除自定义模型: {name}"
 
     # ====== 区域: 批量 AI 转换 ======
@@ -1158,9 +1161,11 @@ class AutoAnnotationService:
             img_path, annotations, output_dir=target_dir, fmt=fmt,
             categories=categories, project_mode=False)
 
-    def batch_ai_convert(self, image_paths, source_mode='det', target_mode='seg',
+    def batch_ai_convert(self, image_paths, source_mode=None, target_mode=None,
                           output_dir=None, categories=None, progress_callback=None,
                           cancel_event=None):
+        source_mode = source_mode or self.context.task_mode or task_registry.default_task_id()
+        target_mode = target_mode or task_registry.default_task_id()
         result = {"converted_count": 0, "empty_results_count": 0,
                   "images_with_empty_results": 0, "total": len(image_paths),
                   "processed_count": 0, "cancelled": False, "errors": []}
@@ -1180,7 +1185,8 @@ class AutoAnnotationService:
                 if progress_callback:
                     progress_callback(i, len(image_paths))
                 mode = source_mode
-                fmt = 'yolo' if mode == 'det' else ('yoloobb' if mode == 'obb' else 'yoloseg')
+                fmt = (export_dispatcher.default_format(mode)
+                       or export_dispatcher.default_format(task_registry.default_task_id()))
                 ann_dir = output_dir or settings.get("output_dir", "")
                 res = self._load_annotations_for_convert(img_path, mode, fmt, output_dir=ann_dir)
                 if res['status'] != 'success' or not res['annotations']:
@@ -1205,7 +1211,7 @@ class AutoAnnotationService:
                     conv = convert_bbox_to_polygon(image=image, bbox=bbox, model_type=None, refine=refine)
                     if conv.get('status') == 'success' and conv.get('polygons'):
                         polygons = conv['polygons']
-                        if target_mode == 'det':
+                        if self._shape_mode_for_task(target_mode) == 'det':
                             all_pts = []
                             for p in polygons:
                                 all_pts.extend(p)
@@ -1216,7 +1222,7 @@ class AutoAnnotationService:
                             else:
                                 bbox = [0, 0, 0, 0]
                         else:
-                            if target_mode == 'obb':
+                            if self._shape_mode_for_task(target_mode) == 'obb':
                                 all_pts = []
                                 for p in polygons:
                                     all_pts.extend(p)
@@ -1227,7 +1233,7 @@ class AutoAnnotationService:
                                         polygons = [cv2.boxPoints(rect).tolist()]
                         final_ann = {'bbox': bbox, 'label': ann.get('label', 'unknown'),
                                      'polygons': polygons,
-                                     'shape_type': 'rectangle' if target_mode == 'det' else 'polygon'}
+                                     'shape_type': ('rectangle' if self._shape_mode_for_task(target_mode) == 'det' else 'polygon')}
                         final_annotations.append(final_ann)
                         result["converted_count"] += 1
                     else:
@@ -1237,13 +1243,14 @@ class AutoAnnotationService:
                         poly = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]]
                         final_annotations.append({'bbox': bbox, 'label': ann.get('label', 'unknown'),
                                                  'polygons': [poly],
-                                                 'shape_type': 'rectangle' if target_mode == 'det' else 'polygon'})
+                                                 'shape_type': ('rectangle' if self._shape_mode_for_task(target_mode) == 'det' else 'polygon')})
                 if image_had_empty:
                     result["images_with_empty_results"] += 1
-                if target_mode == 'obb':
+                if self._shape_mode_for_task(target_mode) == 'obb':
                     for ann in final_annotations:
                         ann = self._convert_annotation_mode(ann, 'obb')
-                target_fmt = {'seg': 'yoloseg', 'obb': 'yoloobb', 'det': 'yolo'}.get(target_mode, 'yolo')
+                target_fmt = (export_dispatcher.default_format(target_mode)
+                              or export_dispatcher.default_format(task_registry.default_task_id()))
                 target_dir = os.path.join(ann_dir, target_mode)
                 os.makedirs(target_dir, exist_ok=True)
                 self._save_converted_annotations(img_path, final_annotations,
@@ -1425,38 +1432,91 @@ class AutoAnnotationService:
         """
         if role is None:
             role = "interactive" if is_interactive else "example"
+        from core.backend.models.registry import canonical_role
+
+        role = canonical_role(role)
         attr_map = {
             "interactive": "interactive_model_type",
             "example": "model_type",
             "plain": "plain_model_type",
             "refine": "model_type",
         }
-        attr = attr_map.get(role, "model_type")
-        if getattr(self, attr) == model_name:
+        attr = attr_map.get(role)
+        if attr is None:
+            # 插件注册的新角色（如 vlm）：不占用历史字段，只记录到 _role_models，
+            # 消费方通过 auto.get_role_model(role) 或 settings["model_role_<role>"] 读取。
+            # 这样新增角色不需要改本类，也不会污染示例/交互模型的当前选择。
+            if getattr(self, "_role_models", None) is None:
+                self._role_models = {}
+            if self._role_models.get(role) == model_name:
+                return False
+            self._role_models[role] = model_name
+            settings.set("model_role_%s" % role, model_name)
+            return True
+        old_model = getattr(self, attr, "") or ""
+        if old_model == model_name:
             return False
         setattr(self, attr, model_name)
+        try:
+            from core.common import breadcrumb
+            breadcrumb.mark("model.change", role=role, model=model_name)
+        except Exception:  # noqa: BLE001
+            pass
+        # 换模型前先回收旧权重：只退本容器那一份，别的消费方还持有就只退引用
+        if old_model and role in ("interactive", "example", "plain"):
+            self._release_old_model(role, old_model)
         if self.model_manager is not None:
             self.model_manager.load_model_async(model_name, is_interactive=(role == "interactive"))
         return True
 
-    @action("resource.set_model", description="设置指定角色的模型。\n- role：模型角色（必填），枚举含义如下：\n    - interactive=交互式分割模型（SAM 等），用于交互式分割操作\n    - auto=自动标注模型，用于 mode=example（基于示例）的一键自动标注\n    - plain=普通模型（已训练的 YOLO 等），用于 mode=model（基于普通模型）的一键自动标注\n    - refine=细化模型，用于标注细化操作\n- model_name：模型名称，必须存在于对应角色的可用模型列表中（plain 需先用 add_custom_model 注册，可用 resource.list_custom_models(role='plain') / resource.list_builtin_models(role='plain') 查看）\n- 提示：若要执行一键标注 mode=model，必须先 set_model(role='plain', ...) 选择普通模型；若 role='plain' 列表为空则当前没有普通模型，不应使用 mode=model\n- 切换前自动释放旧模型的资源\n- 切换后异步加载新模型\n- 可通过 get_state / list_custom_models 查看当前模型\n- 影响相应角色的一键标注操作", category="自动标注", params={"role": {"type": "str", "required": True, "description": "模型角色：interactive/auto/plain/refine，含义见描述"}, "model_name": "str"}, scope="agent")
+    def _release_old_model(self, role: str, old_model: str) -> None:
+        """切换模型时回收旧模型（失败只记日志，不影响切换本身）。"""
+        try:
+            from core.backend.core import get_example_predictor, get_interactive_predictor
+            holder = (get_interactive_predictor() if role == "interactive"
+                      else get_example_predictor())
+            if holder.release_model(old_model):
+                from core.common import breadcrumb
+                breadcrumb.mark("model.release_old", role=role, model=old_model)
+        except Exception as e:  # noqa: BLE001
+            print(f"[AutoAnnotation] 释放旧模型 {old_model} 失败: {e}")
+
+    def get_role_model(self, role: str) -> str:
+        """取某角色当前选中的模型（新角色走 _role_models / settings）。"""
+        from core.backend.models.registry import canonical_role
+
+        role = canonical_role(role or "")
+        attr_map = {
+            "interactive": "interactive_model_type",
+            "example": "model_type",
+            "auto": "model_type",
+            "plain": "plain_model_type",
+            "refine": "model_type",
+        }
+        attr = attr_map.get(role)
+        if attr is not None:
+            return getattr(self, attr, "") or ""
+        stored = (getattr(self, "_role_models", None) or {}).get(role)
+        return stored or (settings.get("model_role_%s" % role, "") or "")
+
+    @action("resource.set_model", description="设置指定角色的模型。\n- role：模型角色（必填），枚举含义如下：\n    - interactive=交互式分割模型（SAM 等），用于交互式分割操作\n    - auto=自动标注模型，用于 mode=example（基于示例）的一键自动标注\n    - plain=普通模型（默认无内置，旧 YOLO 已移除），用于 mode=model（基于插件提供的普通模型）的一键自动标注\n    - refine=细化模型，用于标注细化操作\n- model_name：模型名称，必须存在于对应角色的可用模型列表中（plain 需先用 add_custom_model 注册，可用 resource.list_custom_models(role='plain') / resource.list_builtin_models(role='plain') 查看）\n- 提示：若要执行一键标注 mode=model，必须先 set_model(role='plain', ...) 选择普通模型；若 role='plain' 列表为空则当前没有普通模型，不应使用 mode=model\n- 切换前自动释放旧模型的资源\n- 切换后异步加载新模型\n- 可通过 get_state / list_custom_models 查看当前模型\n- 影响相应角色的一键标注操作", category="自动标注", params={"role": {"type": "str", "required": True, "description": "模型角色：interactive/auto/plain/refine，含义见描述"}, "model_name": "str"}, scope="agent")
     def set_model(self, role: str = "auto", model_name: str = ""):
         """设置指定角色的模型。成功返回 True，失败返回错误字符串。"""
         configs = {
             "interactive": {
-                "models": ModelFactory.get_interactive_models,
+                "models": model_facade.list_interactive,
                 "role": "interactive",
                 "setting": "default_interactive_model",
                 "label": "交互模型",
             },
             "auto": {
-                "models": ModelFactory.get_auto_models,
+                "models": model_facade.list_auto,
                 "role": "example",
                 "setting": "example_model",
                 "label": "自动标注模型",
             },
             "plain": {
-                "models": ModelFactory.get_plain_models,
+                "models": model_facade.list_plain,
                 "role": "plain",
                 "setting": "plain_model",
                 "label": "普通模型",
@@ -1464,7 +1524,19 @@ class AutoAnnotationService:
         }
         cfg = configs.get(role)
         if cfg is None:
-            return "错误: 未知的模型角色，可选 interactive/auto/plain"
+            # 插件注册的角色（modelRoles 贡献点）自动可用：型号来自模型清单，
+            # 选中值存入 settings["model_role_<role>"]。未知角色仍报错并列出可用项。
+            from core import model_api as _model_api
+            if not _model_api.has_role(role):
+                return "错误: 未知的模型角色，可选 %s" % "/".join(
+                    ["interactive", "auto", "plain"] + [s.id for s in _model_api.list_roles()])
+            spec = _model_api.role_spec(role)
+            cfg = {
+                "models": (lambda r=role: model_facade.list_ids(r)),
+                "role": role,
+                "setting": "model_role_%s" % role,
+                "label": (getattr(spec, "label", "") or role),
+            }
         if not model_name:
             return "错误: 未指定模型名称"
         if model_name not in cfg["models"]():
@@ -1479,43 +1551,22 @@ class AutoAnnotationService:
         """设置普通模型类型（不触发加载）。"""
         self.plain_model_type = model_type
 
-    @action("resource.select_trained_model", description="选择已训练模型权重文件，自动注册为普通模型并设为当前模型。\n- model_path: 模型文件路径（如 .pt 文件）\n- 注册的模型会出现在模型菜单的普通模型子菜单中\n- 可通过 set_model(role=plain) 切换，或 batch.one_click_by_current(mode='model') 批量标注", category="自动标注", params={"model_path": "str"}, scope="agent")
+    @action("resource.select_trained_model", description="（已弃用）旧的自训练 YOLO 权重注册已移除，调用只会返回错误；请改用官方 SAM/SAM2/SAM3 或受支持的 ONNX 模型。\n- model_path: 旧接口参数（保留兼容，不再加载）\n- 不再新增或切换任何模型\n- 请改用官方 SAM/SAM2/SAM3 或受支持的 ONNX 模型路径", category="自动标注", params={"model_path": "str"}, scope="agent")
     def select_trained_model(self, model_path):
-        """选择已训练模型权重文件，自动注册为普通模型并设为当前模型。成功返回 True，失败返回错误字符串。"""
-        if not model_path or not os.path.exists(model_path):
-            return "错误: 模型文件不存在"
-        name = os.path.splitext(os.path.basename(model_path))[0]
-        existing = ModelFactory.get_custom_model_info(name)
-        if not existing:
-            ok = ModelFactory.register_custom_model(name, "yolo_trained", model_path, role="plain")
-            if not ok:
-                return "错误: 注册普通模型失败"
-            models = get_custom_models("plain")
-            models.append({"name": name, "category": "yolo_trained", "weight_path": model_path})
-            save_custom_models("plain", models)
-        self.plain_model_type = name
-        settings.set("plain_model", name)
-        settings.set("last_trained_model_path", model_path)
-        return True
+        """（已弃用）旧的自训练 YOLO 权重注册已移除，调用只会返回错误；请改用官方 SAM/SAM2/SAM3 或受支持的 ONNX 模型。成功返回 True，失败返回错误字符串。"""
+        # 旧的自训练 YOLO (.pt) 加载依赖 Ultralytics（AGPL），已从发行版移除。
+        # 不静默降级到其它模型，避免误用权重或让用户以为已成功加载。
+        return "错误: 自训练 YOLO .pt 模型加载已移除（运行时不再依赖 Ultralytics）。请改用 ONNX 模型或官方 SAM/SAM2/SAM3 模型。"
 
     def ensure_yolo_model_loaded(self):
-        """校验普通模型可用（当前已选或从最近使用路径迁移）。失败返回 False。"""
-        if self.plain_model_type and self.plain_model_type in ModelFactory.get_plain_models():
-            return True
-        last_model = settings.get("last_trained_model_path", "")
-        if last_model and os.path.exists(last_model):
-            try:
-                result = self.select_trained_model(last_model)
-                return result is True
-            except Exception:
-                return False
-        return False
+        """校验当前选中的普通模型可用。失败返回 False。"""
+        return bool(self.plain_model_type and self.plain_model_type in model_facade.list_plain())
 
     def is_plain_model_available(self):
         """校验当前已选择的普通模型可用（已选择且已注册）。"""
         return self.ensure_yolo_model_loaded()
 
-    @action("resource.list_custom_models", read_only=True, description="列出所有自定义模型及其详细信息。\n- role：可选过滤参数，枚举含义：interactive=交互式分割模型、auto=自动标注模型(example模式用)、plain=普通模型(model模式用)、refine=细化模型；留空显示全部\n- 返回值：每个自定义模型的名称、类别、权重路径和角色\n- 自定义模型是通过 add_custom_model 添加的模型", category="自动标注", params={"role": "str"}, scope="agent")
+    @action("resource.list_custom_models", read_only=True, description="列出所有自定义模型及其详细信息。\n- role：可选过滤参数，枚举含义：interactive=交互式分割模型、auto=自动标注模型(example模式用)、plain=普通模型(model模式用)、refine=细化模型；留空显示全部\n- 返回值：每个自定义模型的名称、类别、权重路径和角色\n- 自定义模型是通过 add_custom_model 添加的模型\n- 类型对应的模型插件被停用或卸载时，该实例会标注「类型未启用」：记录仍保留在 core.json，重装插件后自动恢复，也可以用 remove_custom_model 清理", category="自动标注", params={"role": "str"}, scope="agent")
     def list_custom_models(self, role=""):
         return self.list_custom_models_text(role)
 
@@ -1523,7 +1574,7 @@ class AutoAnnotationService:
     def list_builtin_models(self, role=""):
         return self.list_builtin_models_text(role)
 
-    def convert_all_with_ai(self, image_paths, source_mode='det', target_mode='seg',
+    def convert_all_with_ai(self, image_paths, source_mode=None, target_mode=None,
                             progress_callback=None, cancel_event=None):
         """AI 全量转换标注。返回 service 结果 dict。
 
@@ -1547,27 +1598,74 @@ class AutoAnnotationService:
             return True
         return False
 
-    @action("batch.one_click_by_current", background=True, description="按模式对当前图片进行自动标注并写入数据。\n- mode: 标注模式（必填），text=基于文本 / example=基于示例 / model=基于普通模型\n- text: mode=text 时的描述文本，留空则使用提示词库中选中的提示词\n- mode=model 时需先通过 resource.set_model(role='plain', ...) 选择普通模型（详见 set_model 的 role 说明）\n- 标注结果自动保存到磁盘，标注结果已通过 annotation:annotations_changed 事件自动刷新界面\n- 用户仅说自动标注时：优先基于文本，提示词库无选中提示词则基于示例；示例库也为空且无普通模型（role='plain'）时，**停止并询问用户**标注方式，不得自行扫描磁盘注册模型\n- 返回「模型正在后台加载，请稍候...」时最多重试 1 次，仍加载中则告知用户稍后重试，不得连续重试", category="自动标注", params={"mode": {"type": "str", "required": True}, "text": "str"}, scope="agent")
-    def one_click_by_current(self, mode="", text="", reference_annotation=None, task_mode=None):
-        """按 mode 标注当前图片（text/model/example），结果写入磁盘。返回含 annotations/new_categories 的结果字典。"""
-        # 任务模式跟随当前项目/画布(手动路径传 draw_area.task_mode,agent 路径
-        # 用 context),否则 det 项目会被硬编码 seg 渲染成掩码
-        task_mode = task_mode or self.context.task_mode or "seg"
+    def _resolve_mode(self, mode):
+        """模式归一 + 消费点解析：返回 (mode, ConsumerSpec|None)。
+
+        内置模式（text/model/example）返回 (mode, None)；已注册的消费点返回
+        (mode, spec)；未知模式返回 (mode, None)，由调用方用 `_mode_error` 报错。
+        """
         mode = (mode or "").strip()
-        # 模式宽容：LLM 可能传中文/大小写（示例/example/基于示例），统一归一化
         _mode_alias = {"示例": "example", "基于示例": "example", "文本": "text", "基于文本": "text",
                        "模型": "model", "基于模型": "model", "普通模型": "model"}
         if mode in _mode_alias:
             mode = _mode_alias[mode]
         else:
             mode = mode.lower()
-        if mode not in ("text", "model", "example"):
-            return {"status": "error", "message": "未知的标注模式: %s（可选 text/model/example）" % mode}
+        if mode in _BUILTIN_MODES:
+            return mode, None
+        from plugins.annotation.extension_points import consumer as _consumer
+        return mode, _consumer(mode)
+
+    def _mode_error(self, mode, task_mode=None):
+        """未知模式的错误结果（附当前可用的模式/消费点）。"""
+        from plugins.annotation.extension_points import list_available as _list_available
+        model_id = self.plain_model_type or self.model_type or ""
+        available = {i["id"] for i in _list_available(model_id, task_mode or self.context.task_mode)}
+        choices = sorted(set(_BUILTIN_MODES) | available)
+        return {"status": "error", "message": "未知的标注模式: %s（可选 %s）"
+                % (mode, "/".join(choices))}
+
+    def _resolve_predict_model(self, mode, model=None):
+        """按显式 model > 模式语义 决定实际用于推理的模型 id。"""
+        if model:
+            return model
+        if mode == "model":
+            return self.plain_model_type or ""
+        return self.model_type or ""
+
+    @action("batch.one_click_by_current", background=True, description="按模式对当前图片进行自动标注并写入数据。\n- mode: 标注模式（必填），text=基于文本 / example=基于示例 / model=基于普通模型\n- mode 也可传任一已注册的模型消费点 id（先调 annotation.annotate.list_consumers 查看），如 promptgen=看图生成提示词、wevision.count/wevision.ocr/wevision.matting；要求对应模型插件已加载且权重就绪\n- model: 可选，显式指定模型 id（覆盖模式默认选中的模型）\n- text: mode=text 时的描述文本，留空则使用提示词库中选中的提示词\n- mode=model 时需先通过 resource.set_model(role='plain', ...) 选择普通模型（详见 set_model 的 role 说明）\n- 标注结果自动保存到磁盘，标注结果已通过 annotation:annotations_changed 事件自动刷新界面\n- 用户仅说自动标注时：优先基于文本，提示词库无选中提示词则基于示例；示例库也为空且无普通模型（role='plain'）时，**停止并询问用户**标注方式，不得自行扫描磁盘注册模型\n- 返回「模型正在后台加载，请稍候...」时最多重试 1 次，仍加载中则告知用户稍后重试，不得连续重试", category="自动标注", params={"mode": {"type": "str", "required": True}, "text": "str", "model": "str"}, scope="agent")
+    def one_click_by_current(self, mode="", text="", reference_annotation=None, task_mode=None,
+                             model=None):
+        """按 mode 标注当前图片，结果写入磁盘。返回含 annotations/new_categories 的结果字典。
+
+        `mode` 可以是内置模式（text/model/example）或任一已注册的消费点 id；
+        消费点模式完全交给该插件的 executor，内置模式走 annotate_by_current。
+        """
+        # 任务模式跟随当前项目/画布(手动路径传 draw_area.task_mode,agent 路径
+        # 用 context),否则 det 项目会被硬编码 seg 渲染成掩码
+        task_mode = task_mode or self.context.task_mode or task_registry.default_task_id()
+        mode, consumer = self._resolve_mode(mode)
+        if consumer is not None:
+            # 其他插件贡献的扩展消费点（如 promptgen=图生提示词）：完全由该插件的
+            # executor 负责，不再经过本类的 annotate_by_current 链路。
+            payload = {
+                "mode": mode,
+                "text": text,
+                "image_path": self.manual.current_image_path if self.manual else "",
+                "model_id": model or self.plain_model_type or self.model_type or "",
+                "task_type": task_mode,
+                "reference_annotation": reference_annotation,
+                "service": self,
+            }
+            from plugins.annotation.extension_points import run as _run_consumer
+            return _run_consumer(mode, payload)
+        if mode not in _BUILTIN_MODES:
+            return self._mode_error(mode, task_mode)
         if self.model_manager is not None and self.model_manager.is_model_loading():
             return {"status": "error", "message": "模型正在后台加载，请稍候..."}
         if not self.manual or not self.manual.current_image_path:
             return {"status": "error", "message": "请先选择一张图片"}
-        if mode == "model" and not self.is_plain_model_available():
+        if mode == "model" and not self.is_plain_model_available() and not model:
             return {"status": "error", "message": "未选择普通模型，请先在模型菜单中配置"}
         # 示例模式优先使用用户勾选的示例（与 process_batch_all 一致），
         # 未选择时回退整个示例库，避免忽略选择导致多个示例同时命中产生重复结果
@@ -1580,7 +1678,7 @@ class AutoAnnotationService:
             self.manual.current_image_path,
             mode=mode, text=text,
             prompt_list=self.context.prompt_library,
-            model_type=self.plain_model_type if mode == "model" else self.model_type,
+            model_type=self._resolve_predict_model(mode, model),
             library=library,
             reference_annotation=reference_annotation,
             existing_annotations=None,
@@ -1617,19 +1715,38 @@ class AutoAnnotationService:
             res['annotations_polygons_omitted'] = True
         return res
 
-    @action("batch.one_click_by_all", background=True, description="按模式对全部图片进行批量自动标注。\n- mode: 标注模式（必填），text=基于文本 / example=基于示例 / model=基于普通模型\n- text: mode=text 时的描述文本（可选），留空则使用提示词库中选中的提示词\n- mode=model 时需先在模型菜单选择普通模型\n- 标注结果已通过 annotation:annotations_changed 事件自动刷新界面", category="自动标注", params={"mode": {"type": "str", "required": True}, "text": "str"}, scope="agent")
-    def one_click_by_all(self, mode: str = "", text: str = "", selected_examples: list = None):
+    @action("annotation.annotate.list_consumers", aliases=("annotation.list_consumers",), description="列出可用的标注模式（消费点）及其可用性。\n- 每条含 id/label/scope/requiredCapability/owner\n- available=false 时 reason 说明原因（如模型缺能力）", category="自动标注", params={}, scope="agent")
+    def list_consumers(self) -> dict:
+        """列出标注消费点（内置三条 + 其他插件贡献），并标注当前模型是否可用。"""
+        from plugins.annotation.extension_points import list_available as _list_available
+        model_id = self.plain_model_type or self.model_type or ""
+        items = _list_available(model_id, self.context.task_mode)
+        if not any(i["id"] == "text" for i in items):
+            # 内置三条尚未贡献时仍可工作：退化列出历史三个模式
+            for cid in _BUILTIN_MODES:
+                items.append({"id": cid, "label": cid, "scope": "both",
+                              "requiredCapability": None, "order": 100,
+                              "description": "", "icon": "", "owner": "core",
+                              "taskTypes": [], "available": True, "reason": ""})
+        return {"status": "ok", "model_id": model_id, "consumers": items}
+
+    @action("batch.one_click_by_all", background=True, description="按模式对全部图片进行批量自动标注。\n- mode: 标注模式（必填），text=基于文本 / example=基于示例 / model=基于普通模型\n- mode 也可传任一已注册的模型消费点 id（先调 annotation.annotate.list_consumers 查看），如 promptgen=看图生成提示词、wevision.count/wevision.ocr/wevision.matting；要求对应模型插件已加载且权重就绪\n- model: 可选，显式指定模型 id（覆盖模式默认选中的模型）\n- text: mode=text 时的描述文本（可选），留空则使用提示词库中选中的提示词\n- mode=model 时需先在模型菜单选择普通模型\n- 标注结果已通过 annotation:annotations_changed 事件自动刷新界面", category="自动标注", params={"mode": {"type": "str", "required": True}, "text": "str", "model": "str"}, scope="agent")
+    def one_click_by_all(self, mode: str = "", text: str = "", selected_examples: list = None,
+                         model: str = None):
         """批量处理全部图片。返回 {status, total, processed, errors}。"""
         image_files = list(self.manual.image_files) if self.manual is not None else []
         return self.process_batch_all(
             mode=mode, text=text, selected_examples=selected_examples,
-            image_files=image_files, task_mode=self.context.task_mode,
+            image_files=image_files, task_mode=self.context.task_mode, model=model,
         )
 
     def process_batch_all(self, mode, text="", selected_examples=None, image_files=None,
-                          task_mode="seg", model_type=None, progress_callback=None):
-        """批量处理所有图片，内部统一走 annotate_by_current。
-        mode: text / model / example
+                          task_mode=None, model=None, model_type=None, progress_callback=None):
+        """批量处理所有图片（统一函数）。
+
+        对每一张图都走同一条执行路径：内置模式进 `annotate_by_current`，其它已注册
+        消费点交给插件 executor。新增模型/数据类型不需要新增批量标注函数。
+        mode: 内置模式或消费点 id；model: 显式模型 id（覆盖模式默认选择）。
         返回 {status, total, processed, errors}。
         """
         if not image_files:
@@ -1637,43 +1754,44 @@ class AutoAnnotationService:
         if self.model_manager is not None and self.model_manager.is_model_loading():
             return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["模型正在后台加载，请稍候..."]}
 
-        # 预校验 + 输入解析（与 one_click_by_current 对齐）
+        mode, consumer = self._resolve_mode(mode)
+        model = model or model_type
+        if consumer is None and mode not in _BUILTIN_MODES:
+            err = self._mode_error(mode, task_mode)
+            return {"status": "error", "total": len(image_files), "processed": 0,
+                    "errors": [err.get("message", "未知的标注模式")]}
+
+        # 内置模式的输入准备与预校验（消费点模式由插件 executor 自己负责）
         rules = dict(self.context.current_project_rules or {})
-        predict_model_type = model_type
+        predict_model_type = self._resolve_predict_model(mode, model) if consumer is None else model
+        if consumer is None:
+            if mode == "text":
+                if not text:
+                    return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["缺少文本提示词"]}
+                rules['text'] = text
+                self.context.current_project_rules = rules
+                self.save_rules(rules)
+            elif mode == "model":
+                if not predict_model_type or predict_model_type not in model_facade.list_plain():
+                    return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["未选择可用的普通模型，请先在模型菜单中配置"]}
+            elif mode == "example":
+                if selected_examples is None:
+                    pre_selected = self.get_selected_example_items()
+                    selected_examples = pre_selected if pre_selected else list(self.example_library)
+                if not selected_examples:
+                    return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["示例库为空且没有参考示例"]}
+                example_label = selected_examples[0].get('category') or \
+                                selected_examples[0].get('annotation', {}).get('label', self.context.current_category or 'default')
+                # 浅拷贝后再补充 category，避免污染示例库中的共享 dict
+                selected_examples = [dict(ex) for ex in selected_examples]
+                for ex in selected_examples:
+                    if 'category' not in ex:
+                        ex['category'] = example_label
+                rules.pop('text', None)
+                self.context.current_project_rules = rules
+                self.save_rules(rules)
 
-        if mode == "text":
-            if not text:
-                return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["缺少文本提示词"]}
-            rules['text'] = text
-            self.context.current_project_rules = rules
-            self.save_rules(rules)
-            predict_model_type = model_type or self.model_type
-        elif mode == "model":
-            mt = model_type or self.plain_model_type
-            if not mt or mt not in ModelFactory.get_plain_models():
-                return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["未选择可用的普通模型，请先在模型菜单中配置"]}
-            predict_model_type = mt
-        elif mode == "example":
-            if selected_examples is None:
-                pre_selected = self.get_selected_example_items()
-                selected_examples = pre_selected if pre_selected else list(self.example_library)
-            if not selected_examples:
-                return {"status": "error", "total": len(image_files), "processed": 0, "errors": ["示例库为空且没有参考示例"]}
-            example_label = selected_examples[0].get('category') or \
-                            selected_examples[0].get('annotation', {}).get('label', self.context.current_category or 'default')
-            # 浅拷贝后再补充 category，避免污染示例库中的共享 dict
-            selected_examples = [dict(ex) for ex in selected_examples]
-            for ex in selected_examples:
-                if 'category' not in ex:
-                    ex['category'] = example_label
-            rules.pop('text', None)
-            self.context.current_project_rules = rules
-            self.save_rules(rules)
-            predict_model_type = model_type or self.model_type
-        else:
-            return {"status": "error", "total": len(image_files), "processed": 0, "errors": [f"未知的标注模式: {mode}"]}
-
-        # 逐图走 annotate_by_current（复用单图路径的解析→预测→去重→保存）
+        # 逐图走同一执行路径：内置模式 annotate_by_current；消费点模式插件 executor
         self.one_click_running = True
         self.batch_cancel_requested = False
         total = len(image_files)
@@ -1686,21 +1804,31 @@ class AutoAnnotationService:
             for img_path in image_files:
                 if self.batch_cancel_requested:
                     break
-                res = self.annotate_by_current(
-                    image_path=img_path,
-                    mode=mode,
-                    text=text if mode == "text" else "",
-                    prompt_list=self.context.prompt_library,
-                    model_type=predict_model_type,
-                    library=self.example_library if mode == "example" else None,
-                    reference_annotation=None,
-                    existing_annotations=None,
-                    categories=self.context.categories,
-                    rules=rules,
-                    task_mode=task_mode,
-                    current_category=self.context.current_category,
-                    _persist=True,
-                )
+                if consumer is not None:
+                    payload = {
+                        "mode": mode, "text": text, "image_path": img_path,
+                        "model_id": model or self.plain_model_type or self.model_type or "",
+                        "task_type": task_mode or self.context.task_mode,
+                        "reference_annotation": None, "service": self,
+                    }
+                    from plugins.annotation.extension_points import run as _run_consumer
+                    res = _run_consumer(mode, payload)
+                else:
+                    res = self.annotate_by_current(
+                        image_path=img_path,
+                        mode=mode,
+                        text=text if mode == "text" else "",
+                        prompt_list=self.context.prompt_library,
+                        model_type=predict_model_type,
+                        library=self.example_library if mode == "example" else None,
+                        reference_annotation=None,
+                        existing_annotations=None,
+                        categories=self.context.categories,
+                        rules=rules,
+                        task_mode=task_mode,
+                        current_category=self.context.current_category,
+                        _persist=True,
+                    )
                 if res['status'] == 'success':
                     for label, color in res.get('new_categories', []):
                         self.context.categories[label] = color

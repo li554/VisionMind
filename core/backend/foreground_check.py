@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """标注贴合度检查工具 — 经典CV前景提取 + 贴合度指标
 
 混合分割方案：

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """高危工具审批门 —— edit_file / write_file / run_script 默认锁定，经用户审批后解锁
 
 问题：这些工具可直接修改磁盘文件（写代码/数据），agent 未经确认就能改动

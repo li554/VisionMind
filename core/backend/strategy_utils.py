@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 from core.common.settings import settings
 from core.common.project_settings import project_settings
 from .inference_engine import StandardInferenceStrategy, ROIInferenceStrategy, SliceInferenceStrategy

@@ -3,7 +3,7 @@
 VisionMind 提供独立的 MCP 服务，**不依赖桌面程序运行**，用于让外部 AI 客户端查询项目数据、
 调用模型标注、渲染标注预览图。
 
-- 代码位置：`plugins/mcp_bridge/`
+- 代码位置：`core/mcp/`（核心模块，不是插件；启停控制器在同目录 `launcher.py`）
 - 默认端点：`http://127.0.0.1:8792/mcp`
 - 特点：无 Qt/主窗口依赖、模型在标注工具内部自动加载、批量一次跑完、支持中途取消
 
@@ -12,7 +12,7 @@ VisionMind 提供独立的 MCP 服务，**不依赖桌面程序运行**，用于
 ## 1. 启动
 
 ```bash
-python -m plugins.mcp_bridge.core_server \
+python -m core.mcp.core_server \
   --host 127.0.0.1 \
   --port 8792 \
   --projects-dir D:/VisionMindProjects \
@@ -65,9 +65,9 @@ claude mcp add --transport http visionmind http://127.0.0.1:8792/mcp \
 
 | 工具 | 模型角色 | 必需输入 |
 |---|---|---|
-| `annotate_text` | example（sam3 / yoloe-*） | `text` |
-| `annotate_example` | example / fs_* | `examples[{image,bbox,label?}]` |
-| `annotate_interactive` | interactive（SAM/SAM2/HQ-SAM/MobileSAM） | 每图 `boxes` 或 `points` |
+| `annotate_text` | example（sam3） | `text` |
+| `annotate_example` | example | `examples[{image,bbox,label?}]` |
+| `annotate_interactive` | interactive（SAM/SAM2/MobileSAM） | 每图 `boxes` 或 `points` |
 | `annotate_plain` | plain（用户训练 YOLO） | `model`（可传本地权重） |
 | `refine_annotations` | refine（vitmatte/cascadepsp） | 每图 `bbox` |
 
@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8792/mcp \
 - **关闭软件时关闭 MCP**（默认开启）：关闭软件时停止由软件启动的 MCP；
   关闭该选项后 MCP 独立常驻，软件退出不影响它。
 
-启动后 token 写入 `output/state/mcp_core.json`（运行状态目录，不纳入版本库），
+启动后 token 写入 `outputs/states/mcp_core.json`（运行状态目录，不纳入版本库），
 客户端从该文件读取 token。若 MCP 已在运行，点击启动只会复用，不会重复拉起。
 
 ## 6. CLI（vm）

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 快捷键管理器
 - 维护所有快捷键的默认绑定和自定义绑定

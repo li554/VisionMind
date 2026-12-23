@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """bash 工具门控 —— 默认锁定，经用户审批后解锁，且仅当前任务内有效
 
 问题：bash 长期可用时 agent 容易绕过内置 action 直接 shell 乱操作

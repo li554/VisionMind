@@ -1,6 +1,6 @@
 # VisionMind 安装与使用指南
 
-> 适用版本：1.0.0 ｜ Windows 10 22H2+ / 64 位
+> 适用版本：1.0.2 ｜ Windows 10 22H2+ / 64 位
 > 本软件**不打包 Python 运行时**：推理依赖你环境中的 PyTorch，安装器只读取你的
 > Python 环境并把私有依赖补装到程序目录的 `deps\`，**绝不修改你选择的解释器**。
 
@@ -38,7 +38,7 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
 
 ## 2. 安装（VisionMind-Setup）
 
-1. 双击 `VisionMind-Setup-1.0.0.exe`（**免管理员**，默认装到
+1. 双击安装包 `VisionMind-Setup-<版本>.exe`（**免管理员**，默认装到
    `%LocalAppData%\Programs\VisionMind`，可自选目录）。
 2. **前置条件页**最先出现：确认上表要求，勾选"我已满足以上前提条件"后继续。
 3. 选择安装目录 → 安装器复制文件 → 自动弹出**安装向导**（Tk 窗口），依次完成：
@@ -47,18 +47,25 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
    - **判定**（仅"未安装 torch"阻断；torch < 2.6 一行提示后放行）
    - **依赖补齐**（S1 在线安装到 `deps\`；失败可重试、可跳过，跳过时相关功能置灰）
    - **收尾**（写 `userdata\config\env.json`、创建快捷方式、启动应用）
-4. 应用首次启动会弹**首启动向导**（环境摘要 / 推理来源选择 / 跳转模型管理页）。
+4. 应用首次启动会弹**首启动向导**（环境摘要 / 推理来源 / 完成并跳转模型管理页）。
+   推理来源默认「本地推理」；「云端辅助推理」仅让文本/示例推理请求走你自建的服务
+   （`VISIONMIND_CLOUD_API_BASE` / `VISIONMIND_CLOUD_API_TOKEN`，可写入 `userdata\.env`），
+   普通模型与交互式标注仍在本机执行，未配置或不可达时会明确报错而不会静默回退。
+   选择写入 `userdata\outputs\states\first_run.json`；要更换推理来源，删除该文件后重启即可重新进入向导。
 
 ### 目录布局
 
 ```
 VisionMind\
 ├─ VisionMind.exe          # 启动器（自检 torch，唯一阻断项）
-├─ app\                    # 程序本体（bootstrap.py、core\、plugins\、resources\、weights\ 内置模型）
+├─ app\                    # 程序本体（bootstrap.py、core\、core\server\、plugins\、resources\、weights\ 内置模型）
 ├─ deps\                   # 私有补齐依赖（删除该目录 = 还原依赖）
 ├─ userdata\               # 安装目录可写时在此；否则在 %LOCALAPPDATA%\VisionMind\userdata
-│                          # 说明：项目数据默认保存到 D:\VisionMindProjects（可用 VISIONMIND_PROJECTS_DIR 覆盖）
-│   └─ config\env.json     # 启动器与安装器的唯一契约
+│                          # 说明：项目数据默认保存在 userdata\projects（可用 VISIONMIND_PROJECTS_DIR 覆盖）
+│   ├─ config\env.json     # 启动器与安装器的唯一契约
+│   ├─ config\core\plugins.json  # 插件启停与来源标记（source=user 才可卸载）
+│   ├─ outputs\            # 运行输出：sessions（会话/测试报告）、logs（崩溃与 MCP 日志）、states（运行状态）
+│   └─ projects\           # 默认项目数据
 └─ docs\                   # 本文档
 ```
 
@@ -89,7 +96,7 @@ vm mcp token          :: 打印客户端 token
 ```
 
 - MCP 默认地址 `http://127.0.0.1:8792/mcp`，token 在
-  `userdata\output\state\mcp_core.json`；
+  `userdata\outputs\states\mcp_core.json`；
 - `vm start` 也可在软件已安装目录直接运行 `vm.cmd`；
 - 便携 zip 没有自动加 PATH，可在解压目录运行 `vm.cmd`，或手动把该目录加入 PATH。
 
@@ -140,7 +147,8 @@ python -m core.main
 
 开始菜单 → VisionMind → **卸载 VisionMind**。
 
-- 卸载会移除程序文件；**`deps\`、`userdata\`（配置、输出、日志）与默认项目目录 `D:\VisionMindProjects` 保留**。
+- 卸载会移除程序文件；**`deps\`、`userdata\`（配置、`outputs\` 输出与日志、`projects\` 项目数据）保留**。
+- 备份时退出软件后整体复制 `userdata\` 即可（项目、配置与日志）；恢复时关闭软件后放回原位置。
 - 需要彻底清理：手动删除安装目录，以及（如在）`%LOCALAPPDATA%\VisionMind`。
 
 ---
@@ -151,3 +159,25 @@ python -m core.main
   状态仅 `已就绪 / 缺失 / 下载中`，大小比对只提示不阻断。
 - 内置模型：MobileSAM ONNX（点选交互）；SAM2 / SAM3 等按需下载。
 - 版本兼容详见 `docs\torch-compat-matrix.md`（模型–最低 torch 对照表）。
+
+---
+
+## 附录：远端推理服务端（可选）
+
+本地推理不需要它；想让客户端用上另一台机器上的模型时，才部署这个独立进程，
+然后在客户端「设置 → 远程服务器」里登记它的地址（客户端不需要改任何配置文件）。
+服务端就在本机时，点同一张卡片上的「启动本机服务器」就会自动拉起并登记地址：
+
+```bat
+pip install -r app\core\server\requirements-server.txt
+python app\core\server.py --core-config app\core\core.json --host 0.0.0.0 --port 8931 --token xxx
+```
+
+- 源码位置 `app\core\server\`，入口 `core/server.py`；等价启动方式 `python -m core.server.run`；
+- 依赖与主程序分离，单独装 `core\server\requirements-server.txt`，不写进主 `requirements.txt`；
+- 服务端没有自己的模型配置：模型类型来自 `plugins/*/plugin.json` 的 `contributes.models`，实例（权重）来自 `--core-config` 指向的那份本地 `core.json` 的 `custom_models.instances`（界面「添加自定义模型」写的条目），所以加模型只需改插件与界面；
+- `--host 0.0.0.0` 对外监听，`--port` 默认 8931，`--token` 是客户端 `Authorization: Bearer` 凭据
+  （客户端只保存环境变量名，默认 `VISIONMIND_REMOTE_TOKEN`）；
+- 客户端「远程服务器」卡片点「刷新」拉一次 `/health`，模型菜单里就会出现这台机器的模型；
+  服务端装了新插件或新权重，客户端刷新一下就更新，不需要升级客户端；
+- 协议、配置项与错误码见 `docs\ours\inference-server.md`。

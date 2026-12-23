@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """HelloService — 最小领域服务示例。
 
 Service 层只做纯数据操作，不导入任何 Qt 组件。

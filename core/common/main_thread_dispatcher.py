@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 主线程调度器 — 将任意可调用对象分发到 Qt 主线程执行
 
@@ -19,6 +19,10 @@ import threading
 
 class MainThreadCallAborted(Exception):
     """投递到主线程的调用被 abort_event 取消（见 `call` 的说明）。"""
+
+
+class MainThreadCallTimeout(Exception):
+    """投递到主线程的调用在 `timeout_ms` 内没有被执行（调用方选择不无限等）。"""
 
 
 class _CallContext:
@@ -47,6 +51,19 @@ def set_shutting_down(value: bool) -> None:
 
 def is_shutting_down() -> bool:
     return _shutting_down
+
+
+def is_main_thread() -> bool:
+    """当前线程是否为 Qt 主线程（没有 QCoreApplication 时视为主线程）。
+
+    用途：把"必须碰界面"的可选逻辑（操作日志快照、ActionRecorder 录制）
+    限制在主线程执行。后台线程调用它们只能靠 `run_on_main` 同步往返，
+    一旦主线程正阻塞（drain/关闭/模态循环）就会互等，见审计 B* 系列测试。
+    """
+    app = QCoreApplication.instance()
+    if app is None:
+        return True
+    return QThread.currentThread() == app.thread()
 
 
 def refused_count() -> int:
@@ -129,11 +146,17 @@ class _MainThreadDispatcher(QObject):
             self._queue.put(other)
         ctx.done.set()
 
-    def call(self, func: Callable, abort_event=None, poll_ms: int = 50) -> Any:
+    def call(self, func: Callable, abort_event=None, poll_ms: int = 50,
+             timeout_ms: int = 0) -> Any:
         """在 Qt 主线程同步执行 func 并返回结果（线程安全）。
 
         `abort_event`：可选的 `threading.Event`。等待期间被 set 时立即抛出
         `MainThreadCallAborted`，而不再无限期等下去。
+
+        `timeout_ms`：等待上限（0 = 无限，保持原语义）。非零时超时抛出
+        `MainThreadCallTimeout` 并把该次调用从队列摘除。给"有备选方案"的
+        可选逻辑（例如状态快照）用它，避免主线程正阻塞在 drain/关闭流程上
+        时把后台线程一起拖住。
 
         为什么需要它（审计 D14）：主线程可能正阻塞在 `QThread.wait()` 上（例如
         `VisionMindAgent.stop_and_wait`），此时它**不跑事件循环**，投递过去的任务
@@ -169,7 +192,16 @@ class _MainThreadDispatcher(QObject):
 
         if abort_event is None:
             # Event 无 quit-before-exec 竞态:set 先于 wait 也立即返回
-            ctx.done.wait()
+            if int(timeout_ms or 0) > 0:
+                if not ctx.done.wait(int(timeout_ms) / 1000.0):
+                    # 超时：标记作废并摘出队列，否则残留 record 会在下一次派发时
+                    # 被执行、占住主线程（与 _discard_abandoned 同因）
+                    ctx.abandoned = True
+                    self._discard_abandoned(ctx)
+                    raise MainThreadCallTimeout(
+                        f"main-thread call timed out after {int(timeout_ms)}ms")
+            else:
+                ctx.done.wait()
         else:
             step = max(1, int(poll_ms)) / 1000.0
             while True:
@@ -189,11 +221,13 @@ class _MainThreadDispatcher(QObject):
         return ctx.result
 
 
-def run_on_main(func: Callable, abort_event=None, poll_ms: int = 50) -> Any:
+def run_on_main(func: Callable, abort_event=None, poll_ms: int = 50,
+                timeout_ms: int = 0) -> Any:
     """快捷方式：在 Qt 主线程执行 func 并返回结果。
 
     `abort_event` 见 `_MainThreadDispatcher.call`（用于避免与主线程 `QThread.wait`
-    互等，审计 D14）。
+    互等，审计 D14）。`timeout_ms` 见同处（0 = 无限等）。
     """
     return _MainThreadDispatcher.instance().call(func, abort_event=abort_event,
-                                                 poll_ms=poll_ms)
+                                                 poll_ms=poll_ms,
+                                                 timeout_ms=timeout_ms)

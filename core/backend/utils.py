@@ -1,8 +1,6 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
-import importlib
+# SPDX-License-Identifier: MIT
 import json
 import os
-import tempfile
 import time
 from typing import List, Dict, Any, Tuple, Optional
 
@@ -10,6 +8,8 @@ import cv2
 import numpy as np
 import requests
 from tqdm import tqdm
+
+from core.common.model_output import ModelOutput
 
 
 def imread_unicode(path: str, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
@@ -54,74 +54,6 @@ def imwrite_unicode(path: str, image: np.ndarray, params: list = None,
     except Exception as e:
         print(f"[imwrite_unicode] Failed to write image {path}: {e}")
         return False
-
-def _ultralytics_runs_dir():
-    """Ultralytics 输出目录的兜底位置（系统临时目录）。
-
-    正常情况下不会被创建：configure_ultralytics_runs_dir() 会把 get_save_dir 换成
-    只算路径、不建目录的版本；这里只是"万一真要落盘"时的去处，避免落回项目目录。
-    """
-    return os.path.join(tempfile.gettempdir(), "visionmind_ultralytics_runs")
-
-
-_ULTRA_SAVE_DIR_PATCHED = False
-
-
-def configure_ultralytics_runs_dir():
-    """让 Ultralytics 不再创建、也不再使用工作目录下的 runs/。
-
-    根因：BasePredictor 构造时会调用 get_save_dir()，而 8.4.x 的实现里带着
-    `increment_path(..., mkdir=True)`——即使 save=False 也会在工作目录建出
-    runs/segment/predict*。所以这里不搬目录，而是把 get_save_dir 换成"只返回路径、
-    不创建目录"的版本：预测结果只在内存里，全程不落盘，自然也就不需要事后清理。
-
-    顺带把 RUNS_DIR 常量也指向临时目录，作为兜底（若有代码绕过 get_save_dir 直接读它）。
-    只改进程内变量，不写用户的 ultralytics settings.json；未安装 ultralytics 时静默跳过。
-    """
-    global _ULTRA_SAVE_DIR_PATCHED
-    runs_dir = _ultralytics_runs_dir()
-    from pathlib import Path
-
-    try:
-        import ultralytics.cfg as _cfg
-    except Exception:
-        return runs_dir  # 未安装 ultralytics：无需处理
-
-    if not _ULTRA_SAVE_DIR_PATCHED and hasattr(_cfg, "get_save_dir"):
-        def get_save_dir(args, name=None):
-            """只给出输出目录路径，不创建目录（替代 Ultralytics 会 mkdir 的实现）。"""
-            if getattr(args, "save_dir", None):
-                return Path(args.save_dir)
-            base = getattr(args, "project", None) or runs_dir
-            sub = name or getattr(args, "name", None) or getattr(args, "mode", None) or "predict"
-            path = Path(base) / str(sub)
-            try:
-                args.save_dir = str(path)
-            except Exception:
-                pass
-            return path
-
-        # get_save_dir 在多处被 from ... import，逐个替换模块内的同名引用
-        for mod_name in ("ultralytics.cfg", "ultralytics.engine.predictor",
-                         "ultralytics.engine.model", "ultralytics.engine.validator",
-                         "ultralytics.engine.trainer", "ultralytics.engine.tuner",
-                         "ultralytics.utils.tuner"):
-            try:
-                mod = importlib.import_module(mod_name)
-            except Exception:
-                continue
-            if hasattr(mod, "get_save_dir"):
-                mod.get_save_dir = get_save_dir
-        _ULTRA_SAVE_DIR_PATCHED = True
-
-    for mod_name in ("ultralytics.utils", "ultralytics.cfg"):
-        try:
-            mod = importlib.import_module(mod_name)
-        except Exception:
-            continue
-        if hasattr(mod, "RUNS_DIR"):
-            mod.RUNS_DIR = Path(runs_dir)
-    return runs_dir
 
 class _DownloadCancelled(Exception):
     """内部信号：调用方通过 cancel_check 主动取消下载（保留 .part 供续传）。"""
@@ -611,16 +543,74 @@ def copy_paste_mode(query_image: np.ndarray,
 
     return concatenated_image, adjusted_bboxes, image_regions
 
+#: 格式清单只需 bootstrap 一次：find_label_file 会被批量导入逐图调用，
+#: 每次都重新扫描插件清单会让导入变成 O(n × 插件数)。
+_BOOTSTRAP_DONE = False
+
+
+def _ensure_format_bootstrap() -> None:
+    """确保格式插件已注册（进程内只做一次）。"""
+    global _BOOTSTRAP_DONE
+    if _BOOTSTRAP_DONE:
+        return
+    from core.backend.formats.registry import format_registry
+    if not format_registry.handlers():
+        from core.plugin_bootstrap import bootstrap_manifest_contributions
+        bootstrap_manifest_contributions(kinds=("formats",))
+    _BOOTSTRAP_DONE = True
+
+
+def _label_subdirs() -> List[str]:
+    """格式插件声明的标注子目录（annotations / labels / voc_annotations ...）。
+
+    这些目录名是格式自身的事实（plugin.json 的 patterns.subdir），硬编码一份会在
+    新增格式后漏掉它的目录，导致导入时找不到标注。注册表不可用时返回空列表，
+    调用方退回内置清单。
+    """
+    out: List[str] = []
+    try:
+        from core.backend.formats.registry import format_registry
+        _ensure_format_bootstrap()
+        for pat in format_registry.scan_patterns():
+            sub = (pat.get("subdir") or "").strip()
+            if sub:
+                out.append(sub)
+    except Exception:  # noqa: BLE001 - 取不到声明不应让导入发现直接失败
+        return []
+    return out
+
+
+def _label_exts() -> List[str]:
+    """格式插件声明的标注文件扩展名（来自 patterns 的 glob 与 EXTENSIONS）。"""
+    out: List[str] = []
+    try:
+        from core.backend.formats.registry import format_registry
+        _ensure_format_bootstrap()
+        for pat in format_registry.scan_patterns():
+            glob = (pat.get("glob") or "").strip().lower()
+            dot = glob.rfind(".")
+            if glob.startswith("*") and dot >= 0:
+                out.append(glob[dot:])
+        for handler in format_registry.handlers():
+            for ext in (getattr(handler, "EXTENSIONS", None) or []):
+                out.append(str(ext).lower())
+    except Exception:  # noqa: BLE001
+        return []
+    return [ext for ext in out if ext.startswith(".")]
+
+
 def find_label_file(image_path: str, label_format: str = "auto") -> Optional[str]:
     """
     寻找图像对应的标签文件
 
     搜索策略（按优先级）：
-    1. 同级目录下的 labels/Annotations/masks/coco_annotations 子目录
-    2. 父目录下的 labels/Annotations/masks/coco_annotations 目录
-    3. 图像所在目录本身
+    1. 同级目录下的标注子目录（内置 labels/Annotations/masks/coco_annotations，
+       并合并格式插件声明的 annotations / voc_annotations 等目录）
+    2. 父目录下的同名标注子目录
+    3. 图像所在目录本身（排除图像扩展名，避免把原图当标注）
     4. 对于 train/val/test 分割结构，在同级目录下搜索
     5. 统一的 COCO 标注文件 _annotations.coco.json
+    6. 掩码图像文件（不等于输入图本身）
     """
     base = os.path.splitext(os.path.basename(image_path))[0]
     abs_image_path = os.path.abspath(image_path)
@@ -628,23 +618,21 @@ def find_label_file(image_path: str, label_format: str = "auto") -> Optional[str
     parent_dir = os.path.dirname(img_dir)
     grandparent_dir = os.path.dirname(parent_dir)
 
+    # 标注子目录：内置常见约定 + 格式插件声明的目录（annotations / voc_annotations ...）
+    ann_subdirs = ["labels", "Annotations", "masks", "coco_annotations"]
+    _seen_sub = {sub.lower() for sub in ann_subdirs}
+    for sub in _label_subdirs():
+        if sub.lower() not in _seen_sub:
+            ann_subdirs.append(sub)
+            _seen_sub.add(sub.lower())
+
     search_dirs = []
 
     # 1. 图像所在目录的标注子目录
-    search_dirs.extend([
-        os.path.join(img_dir, "labels"),
-        os.path.join(img_dir, "Annotations"),
-        os.path.join(img_dir, "masks"),
-        os.path.join(img_dir, "coco_annotations"),
-    ])
+    search_dirs.extend(os.path.join(img_dir, sub) for sub in ann_subdirs)
 
     # 2. 父目录下的标注目录（适用于 images/labels 平行结构）
-    search_dirs.extend([
-        os.path.join(parent_dir, "labels"),
-        os.path.join(parent_dir, "Annotations"),
-        os.path.join(parent_dir, "masks"),
-        os.path.join(parent_dir, "coco_annotations"),
-    ])
+    search_dirs.extend(os.path.join(parent_dir, sub) for sub in ann_subdirs)
 
     # 3. 图像所在目录本身
     search_dirs.append(img_dir)
@@ -659,12 +647,8 @@ def find_label_file(image_path: str, label_format: str = "auto") -> Optional[str
         for split in split_names:
             sibling_img_dir = os.path.join(parent_dir, split)
             if sibling_img_dir != img_dir:
-                search_dirs.extend([
-                    os.path.join(sibling_img_dir, "labels"),
-                    os.path.join(sibling_img_dir, "Annotations"),
-                    os.path.join(sibling_img_dir, "masks"),
-                    os.path.join(sibling_img_dir, "coco_annotations"),
-                ])
+                search_dirs.extend(
+                    os.path.join(sibling_img_dir, sub) for sub in ann_subdirs)
 
     # 去重并过滤不存在的目录
     valid_dirs = []
@@ -677,8 +661,11 @@ def find_label_file(image_path: str, label_format: str = "auto") -> Optional[str
             valid_dirs.append(abs_d)
             seen.add(abs_d)
 
-    # 搜索标注文件（按优先级）
+    # 搜索标注文件（按优先级）：内置常见扩展名 + 插件声明的扩展名
     annotation_exts = ['.txt', '.json', '.xml']
+    for _declared in _label_exts():
+        if _declared not in annotation_exts:
+            annotation_exts.append(_declared)
     if label_format != "auto":
         # 如果指定了格式，优先搜索该格式
         priority_ext = f".{label_format}" if not label_format.startswith('.') else label_format
@@ -686,8 +673,13 @@ def find_label_file(image_path: str, label_format: str = "auto") -> Optional[str
             annotation_exts.remove(priority_ext)
             annotation_exts.insert(0, priority_ext)
 
+    image_exts = {'.png', '.bmp', '.tif', '.tiff', '.jpg', '.jpeg'}
+    img_dir_abs = os.path.abspath(img_dir)
     for s_dir in valid_dirs:
         for ext in annotation_exts:
+            # 图像目录本身用图像扩展名会命中输入图本身（掩码与原图同名同目录）
+            if ext in image_exts and os.path.abspath(s_dir) == img_dir_abs:
+                continue
             p = os.path.join(s_dir, base + ext)
             if os.path.exists(p):
                 return p
@@ -886,18 +878,43 @@ def process_mask_results(results, label: Optional[str] = None, bbox: Optional[Li
     Returns:
         处理后的标注结果字典
     """
-    if results and hasattr(results[0], 'polygons') and results[0].polygons is not None and len(results[0].polygons) > 0:
+    if results:
+        first = results[0]
+        if not isinstance(first, ModelOutput):
+            raise ValueError(
+                "process_mask_results 只接受 ModelOutput 结果，收到: %s" % type(first).__name__
+            )
+        if first.kind != "annotations":
+            raise ValueError(
+                "process_mask_results 只接受 kind='annotations' 的结果，收到: %s" % first.kind
+            )
+
+    if results and results[0].payload.get("polygons") is not None and len(results[0].payload.get("polygons")) > 0:
         annotations = []
 
-        boxes = results[0].boxes.xywh.cpu().numpy() if hasattr(results[0], 'boxes') and results[
-            0].boxes is not None else None
-        cls_data = results[0].boxes.cls.cpu().numpy() if hasattr(results[0], 'boxes') and results[
-            0].boxes is not None and results[0].boxes.cls is not None else None
-        conf_data = results[0].boxes.conf.cpu().numpy() if hasattr(results[0], 'boxes') and results[
-            0].boxes is not None and results[0].boxes.conf is not None else None
-        names = results[0].names if hasattr(results[0], 'names') else {}
+        def _as_numpy(value):
+            if value is None:
+                return None
+            if hasattr(value, "detach"):
+                return value.detach().cpu().numpy()
+            return np.asarray(value)
 
-        all_polygons = results[0].polygons
+        payload = results[0].payload
+        boxes_xyxy = _as_numpy(payload.get("boxes"))
+        boxes = None
+        if boxes_xyxy is not None and len(boxes_xyxy) > 0:
+            b = np.asarray(boxes_xyxy, dtype=np.float32)
+            boxes = np.stack([
+                (b[:, 0] + b[:, 2]) / 2,
+                (b[:, 1] + b[:, 3]) / 2,
+                b[:, 2] - b[:, 0],
+                b[:, 3] - b[:, 1],
+            ], axis=1)
+        cls_data = _as_numpy(payload.get("classes"))
+        conf_data = _as_numpy(payload.get("scores"))
+        names = payload.get("names") or {}
+
+        all_polygons = payload.get("polygons")
 
         if all_polygons is None:
             return {"status": "error", "message": "No polygons found in results"}

@@ -6,7 +6,7 @@
 复用现有 TestEngine 一次跑完。
 
 用法:
-    python scripts/run_dialog.py                 # 生成汇总 config（默认 outputs/dialog_all.json）
+    python scripts/run_dialog.py                 # 生成汇总 config（默认 outputs/sessions/dialog_all.json）
     python scripts/run_dialog.py --list          # 仅列出纳入的对话文件
     python scripts/run_dialog.py --run           # 生成后直接在当前环境运行
     python scripts/run_dialog.py --out PATH      # 自定义输出路径
@@ -21,7 +21,7 @@ import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(ROOT, "config")
-DEFAULT_OUT = os.path.join(ROOT, "outputs", "dialog_all.json")
+DEFAULT_OUT = os.path.join(ROOT, "outputs", "sessions", "dialog_all.json")
 
 # 判断某份配置是否属于「真实对话」（含 agent.* 指令）
 _AGENT_RE = re.compile(r'"action"\s*:\s*"(?:agent|remote_agent)\.')
@@ -31,7 +31,7 @@ def collect_dialog_files():
     """返回纳入对话汇总的配置文件路径列表（含 agent.* 步骤）。"""
     files = []
     for fn in sorted(os.listdir(CONFIG_DIR)):
-        if not (fn.startswith("test_") and fn.endswith(".json")):
+        if not (fn.startswith(("test_", "scenario_")) and fn.endswith(".json")):
             continue
         path = os.path.join(CONFIG_DIR, fn)
         try:

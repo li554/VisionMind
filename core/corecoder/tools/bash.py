@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """Shell command execution with safety checks.
 
 Claude Code's BashTool is 1,143 lines. This is the distilled version:

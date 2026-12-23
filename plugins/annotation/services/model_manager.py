@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ModelManager — 模型管理器（Phase 2 自 view_models 迁移）
 
 模型加载在**后台线程池**上执行，对外保留
@@ -91,10 +91,17 @@ class ModelManager(QObject):
             segmentor = get_example_predictor()
 
         # get_model will trigger load() if not already loaded
-        wrapper = segmentor.get_model(model_type)
+        try:
+            wrapper = segmentor.get_model(model_type)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"模型 {model_type} 加载失败：{exc}"
         if wrapper:
             return True, f"模型 {model_type} 加载成功"
-        return False, f"模型 {model_type} 加载失败"
+        # 失败原因由 segmentor.last_error 透出（可能是「缺少 Python 包 xxx」这类依赖缺失），
+        # 界面据此弹带安装命令的提示条。
+        detail = getattr(segmentor, "last_error", "") or ""
+        return False, (f"模型 {model_type} 加载失败：{detail}" if detail
+                       else f"模型 {model_type} 加载失败")
 
     def _on_load_done(self, generation, payload):
         """加载完成（GUI 线程）。过期结果不得改动当前状态。"""
@@ -123,22 +130,25 @@ class ModelManager(QObject):
     def is_model_loading(self):
         return self._model_loading
 
-    def get_interactive_models(self):
-        """获取可用的交互式模型列表"""
-        from core.backend.core import ModelFactory
-        return ModelFactory.get_interactive_models()
+    def get_interactive_models(self, task_type=None):
+        """获取可用的交互式模型列表（来自 "models" 能力契约）
 
-    def get_auto_models(self):
+        task_type 非空时只返回声明支持该任务的模型。
+        """
+        from .model_provider import models
+        return models.list_interactive(task_type)
+
+    def get_auto_models(self, task_type=None):
         """获取可用的自动标注模型列表"""
-        from core.backend.core import ModelFactory
-        return ModelFactory.get_auto_models()
+        from .model_provider import models
+        return models.list_auto(task_type)
 
-    def get_plain_models(self):
+    def get_plain_models(self, task_type=None):
         """获取可用的普通模型列表"""
-        from core.backend.core import ModelFactory
-        return ModelFactory.get_plain_models()
+        from .model_provider import models
+        return models.list_plain(task_type)
 
     def get_plain_categories(self):
         """获取普通模型可用类别"""
-        from core.backend.core import ModelFactory
-        return ModelFactory.get_plain_categories()
+        from .model_provider import models
+        return models.categories("plain")

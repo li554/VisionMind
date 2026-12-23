@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 Markdown 文档编辑器窗口 — 阅读/编辑/保存 reports/ 目录下的文档
 
@@ -16,9 +16,10 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QSplitter,
     QPlainTextEdit, QTextBrowser, QFileDialog, QLabel, QWidget,
 )
-from qfluentwidgets import (
-    PushButton, PrimaryPushButton, StrongBodyLabel, CaptionLabel, InfoBar,
+from core.common.widgets.compat import (
+    CaptionLabel, InfoBar, PrimaryPushButton, PushButton, StrongBodyLabel,
 )
+from core.common.widgets.themed import install_theme_style
 
 
 def _md_to_html(text: str) -> str:
@@ -88,39 +89,30 @@ class DocumentEditorDialog(QDialog):
         return cls._instance
 
     def _load_style(self):
-        self.setStyleSheet("""
-            DocumentEditorDialog {
-                background-color: #1a1a1a;
-                border: 1px solid #333333;
-            }
-            #EditorToolbar {
-                background-color: #222222;
-                border-bottom: 1px solid #333333;
-            }
-            #DocTitle {
-                color: #ffffff;
-                font-weight: bold;
-            }
-            #DocPathLabel {
-                color: #9ca3af;
-                font-size: 11px;
-            }
-            #EditorEdit {
-                background-color: #141414;
-                color: #d4d4d4;
-                border: none;
-                font-family: "Consolas", "Microsoft YaHei", monospace;
-                font-size: 13px;
-                padding: 8px;
-            }
-            #EditorPreview {
-                background-color: #181818;
-                color: #e5e7eb;
-                border: none;
-                padding: 8px;
-                font-size: 13px;
-            }
-        """)
+        """编辑器是深色背景的独立窗口，但颜色必须跟主题走（模板随主题重渲染）。"""
+        install_theme_style(self, self._EDITOR_TEMPLATE)
+
+    _EDITOR_TEMPLATE = """
+        #DocumentEditorDialog { background-color: $bg; border: 1px solid $border; }
+        #EditorToolbar { background-color: $card; border-bottom: 1px solid $border; }
+        #DocTitle { color: $text; font-weight: bold; }
+        #DocPathLabel { color: $faint; font-size: 11px; }
+        #EditorEdit {
+            background-color: $code;
+            color: $text;
+            border: none;
+            font-family: "Consolas", "Microsoft YaHei", monospace;
+            font-size: 13px;
+            padding: 8px;
+        }
+        #EditorPreview {
+            background-color: $card;
+            color: $text;
+            border: none;
+            padding: 8px;
+            font-size: 13px;
+        }
+    """
 
     def _setup_ui(self):
         root = QVBoxLayout(self)

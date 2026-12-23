@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """AI 提供商与模型注册表（按提供商分组的多模型配置）。
 
 以 object 型配置键 `ai_providers` 存储：

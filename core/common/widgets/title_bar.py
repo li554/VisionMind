@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 自定义无边框窗口标题栏
 - 包含菜单栏、窗口标题、窗口控制按钮
@@ -6,14 +6,15 @@
 """
 import os
 import sys
-from PySide6.QtCore import Qt, QPoint, QRect, QSize, Signal, QTimer
-from PySide6.QtGui import QCursor, QPainter, QColor, QPen
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QSize, Signal, QTimer, QEvent
+from PySide6.QtGui import QCursor, QPainter, QColor, QPen, QPainterPath, QRegion
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QToolButton,
     QMenuBar, QMenu, QSizeGrip, QApplication, QMainWindow, QFrame, QStatusBar
 )
 
 from core.common.theme_manager import theme_manager
+from core.qml_support.theme import ThemeBridge as _Tokens
 
 
 class WindowButton(QPushButton):
@@ -162,10 +163,14 @@ class CustomTitleBar(QWidget):
         )
         layout.addWidget(self._recording_indicator)
 
-        # AI 侧栏切换按钮（qfw 按钮自绘图标，随主题自动切换颜色）
+        # AI 侧栏切换按钮（QToolButton + 语义图标；主题切换时重取一次图标）
+        from PySide6.QtCore import QSize
+        from PySide6.QtWidgets import QToolButton
         from core.common.icons import AppIcon
-        from qfluentwidgets import TransparentToolButton
-        self._ai_toggle_btn = TransparentToolButton(AppIcon.AGENT)
+        self._ai_toggle_btn = QToolButton()
+        self._ai_toggle_btn.setIcon(AppIcon.AGENT.icon())
+        self._ai_toggle_btn.setIconSize(QSize(20, 20))
+        self._ai_toggle_btn.setProperty("fluent_icon", AppIcon.AGENT)
         self._ai_toggle_btn.setFixedSize(32, 32)
         self._ai_toggle_btn.setToolTip("AI 助手")
         self._ai_toggle_btn.setCheckable(True)
@@ -186,6 +191,12 @@ class CustomTitleBar(QWidget):
         """)
         self._ai_toggle_btn.clicked.connect(self._on_ai_toggle)
         layout.addWidget(self._ai_toggle_btn)
+        try:
+            from core.common.theme_manager import theme_manager
+            theme_manager.theme_changed.connect(
+                lambda *_: self._ai_toggle_btn.setIcon(AppIcon.AGENT.icon()))
+        except Exception:  # noqa: BLE001
+            pass
 
         # 右侧：窗口控制按钮
         right_widget = QWidget()
@@ -426,6 +437,20 @@ class CustomTitleBar(QWidget):
         super().mouseReleaseEvent(event)
 
 
+def create_status_bar():
+    """优先 QML 状态栏（core/qml/AppUi/StatusBar.qml），失败回退原生 QStatusBar。"""
+    try:
+        from core.view.shell_qml import create_status_bar as _create
+        return _create()
+    except Exception as exc:  # noqa: BLE001
+        print('[Shell] 状态栏 QML 不可用，回退原生状态栏: %s' % exc)
+
+    bar = QStatusBar()
+    bar.setObjectName("CustomStatusBar")
+    bar.setFixedHeight(24)
+    return bar
+
+
 class FramelessWindow(QMainWindow):
     """
     无边框主窗口
@@ -438,13 +463,17 @@ class FramelessWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 不再用 WA_TranslucentBackground：Windows 下它会让窗口变成 layered，
+        # setMask 不再裁剪窗口区域，圆角外侧留下未绘制的黑块（截图里尤其明显）。
+        # 改为不透明窗口 + setMask（SetWindowRgn），四角真正被裁掉。
 
         # 边缘调整大小的边距
         self._edge_margin = 6
         self._is_resizing = False
         self._resize_edge = None
-        self._border_radius = 10
+        self._border_radius = 14
+        # 是否由 Windows 系统（DWM）负责圆角；True 时不再自绘圆角 / 设 region
+        self._system_corner = False
 
         # 外层容器（用于绘制圆角背景）
         self._outer_widget = QWidget()
@@ -453,8 +482,9 @@ class FramelessWindow(QMainWindow):
         theme_manager.theme_changed.connect(self._update_outer_style)
 
         outer_layout = QVBoxLayout(self._outer_widget)
-        # 留出 1px 边距，使 OuterWidget 的圆角边框完整可见
-        outer_layout.setContentsMargins(1, 1, 1, 1)
+        # 不留内缩：窗口圆角、外层容器、QML 外壳（标题栏/状态栏）必须共用同一个
+        # 原点与半径。原来内缩 1px 时三套弧线各差 1px，角上就会露出台阶与尖刺。
+        outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
         # 中央部件
@@ -463,7 +493,7 @@ class FramelessWindow(QMainWindow):
         outer_layout.addWidget(self._central_widget)
 
         # 状态栏（放在 OuterWidget 内部，避免压住外层圆角边框）
-        self._status_bar = QStatusBar()
+        self._status_bar = create_status_bar()
         self._status_bar.setObjectName("CustomStatusBar")
         self._status_bar.setFixedHeight(24)
         outer_layout.addWidget(self._status_bar)
@@ -474,8 +504,8 @@ class FramelessWindow(QMainWindow):
         self._main_layout.setContentsMargins(0, 0, 0, 0)
         self._main_layout.setSpacing(0)
 
-        # 标题栏
-        self._title_bar = CustomTitleBar(self)
+        # 标题栏（优先 QML 版，装载失败回退原生）
+        self._title_bar = self._create_title_bar()
         self._main_layout.addWidget(self._title_bar)
 
         # 标题栏下方水平分隔线
@@ -498,6 +528,18 @@ class FramelessWindow(QMainWindow):
         self._size_grip.setFixedSize(16, 16)
         self._size_grip.setStyleSheet("background: transparent;")
 
+        self._apply_round_mask()
+
+    def _create_title_bar(self):
+        try:
+            from core.common.widgets.qml_title_bar import create_title_bar as _create
+            return _create(self)
+        except Exception as exc:  # noqa: BLE001
+            # QML 版是唯一实现；这里的兜底只用于 QML 资源损坏/装载异常的极端情况，
+            # 保住窗口还能拖动、关闭，不是并行的第二套界面。
+            print('[Shell] 标题栏 QML 装载失败，回退基础标题栏: %s' % exc)
+            return CustomTitleBar(self)
+
     def paintEvent(self, event):
         """绘制圆角窗口
 
@@ -509,29 +551,184 @@ class FramelessWindow(QMainWindow):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         try:
-            bg = QColor("#ffffff") if theme_manager.is_light_theme() else QColor("#252525")
+            palette = _Tokens.LIGHT if theme_manager.is_light_theme() else _Tokens.DARK
         except Exception:
-            bg = QColor("#252525")
-        painter.setBrush(bg)
-        painter.drawRoundedRect(self.rect(), self._border_radius, self._border_radius)
+            palette = _Tokens.DARK
+        bg = QColor(palette['bg'])
+        maximized = self.isMaximized() or self.isFullScreen()
+        if getattr(self, '_system_corner', False) and not maximized:
+            # 系统圆角由 DWM 裁窗口内容，这里铺满矩形即可；再自绘一层圆角
+            # 只会与系统弧线错开，角上露出台阶。
+            painter.fillRect(self.rect(), bg)
+            painter.end()
+            return
+        radius = 0 if maximized else int(self._border_radius)
+        if radius <= 0:
+            painter.fillRect(self.rect(), bg)
+        else:
+            # 背景与 1px 描边都在这里画：外层容器不再自己画圆角，避免两套弧线错位。
+            box = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(box, radius, radius)
+            pen = QPen(QColor(palette['border']))
+            pen.setWidth(1)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, radius, radius)
         painter.end()
+
+    # ── 圆角 ──
+    # Windows 11 自带抗锯齿圆角（DWM），由系统裁窗口内容；比 SetWindowRgn
+    # 的二值裁剪干净得多（后者放大看是台阶，边上有漏绘杂点）。
+    SYSTEM_CORNER_RADIUS = 8
+
+    def _apply_system_corner(self, enabled):
+        """请 Windows 裁圆角（Win11 22000+ 的 DWMWA_WINDOW_CORNER_PREFERENCE）。"""
+        if not sys.platform.startswith('win'):
+            return False
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if hwnd <= 0:
+                return False
+            # 2 = DWMWCP_ROUND, 1 = DWMWCP_DONOTROUND
+            value = ctypes.c_int(2 if enabled else 1)
+            hr = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 33, ctypes.byref(value), ctypes.sizeof(value))
+            return hr == 0
+        except Exception:
+            return False
+
+    def _apply_round_mask(self):
+        """按窗口状态套用 / 清除圆角。
+
+        优先交给系统：Win11 的 DWM 圆角是抗锯齿的，四角由系统裁剪，子控件
+        不会被错位。系统不支持（Win10 及更早）时才回退到 region 裁剪 +
+        自绘圆角。
+        """
+        radius = int(getattr(self, '_border_radius', 0) or 0)
+        rect = self.rect()
+        maximized = self.isMaximized() or self.isFullScreen()
+        want_system = radius > 0 and not maximized and rect.width() > radius * 2
+        self._system_corner = self._apply_system_corner(want_system)
+        # 真正生效的半径要同步给 QML 外壳（标题栏 / 状态栏）的根节点，
+        # 两边半径不一致时角上会露出另一半直角。
+        corner = 0 if maximized else (
+            self.SYSTEM_CORNER_RADIUS if self._system_corner else radius)
+        self._sync_corner_state(maximized, corner)
+
+        if self._system_corner:
+            if not self.mask().isEmpty():
+                self.clearMask()
+            self._apply_native_region(0)
+            self.update()
+            return
+
+        if radius <= 0 or maximized or rect.width() <= radius * 2 or rect.height() <= radius * 2:
+            if not self.mask().isEmpty():
+                self.clearMask()
+            self._apply_native_region(0)
+            return
+        # 回退方案：Windows 用 SetWindowRgn（Qt 的 setMask 会让 QQuickWidget
+        # 在裁剪边界处渲染缺失），其它平台只能用 setMask。
+        if sys.platform.startswith('win'):
+            if not self.mask().isEmpty():
+                self.clearMask()
+        else:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(rect), radius, radius)
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        self._apply_native_region(radius)
+
+    def _apply_native_region(self, radius):
+        """Windows 原生圆角裁剪（SetWindowRgn）。非 Windows 静默跳过。"""
+        if not sys.platform.startswith('win'):
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            if hwnd <= 0:
+                return
+            user32 = ctypes.windll.user32
+            if radius <= 0:
+                user32.SetWindowRgn(hwnd, None, True)
+                return
+            ratio = float(self.devicePixelRatioF() or 1.0)
+            gdi32 = ctypes.windll.gdi32
+            rgn = gdi32.CreateRoundRectRgn(
+                0, 0,
+                int(self.width() * ratio) + 1,
+                int(self.height() * ratio) + 1,
+                int(radius * 2 * ratio), int(radius * 2 * ratio),
+            )
+            if rgn:
+                user32.SetWindowRgn(hwnd, rgn, True)
+        except Exception:
+            pass
+
+    def _sync_corner_state(self, maximized, radius=None):
+        """把最大化状态告知 QML 外壳（标题栏 / 状态栏）。
+
+        窗口 mask 只裁窗口自身绘制；QML 子控件是矩形的，圆角要靠它们自己的
+        根节点让角。最大化时须变成直角，这里统一广播状态。
+        """
+        want = int(radius) if radius is not None else (
+            0 if maximized else int(self._border_radius))
+        for name in ('_title_bar', '_status_bar'):
+            bar = getattr(self, name, None)
+            setter = getattr(bar, 'set_window_radius', None)
+            if callable(setter):
+                try:
+                    setter(want)
+                except Exception:
+                    pass
+            max_setter = getattr(bar, 'set_maximized', None)
+            if callable(max_setter):
+                try:
+                    max_setter(bool(maximized))
+                except Exception:
+                    pass
+        # 外层容器 QSS 的圆角也要跟着切（圆角 → 直角），否则最大化时角部透明
+        if getattr(self, '_outer_radius', None) != want:
+            try:
+                self._update_outer_style()
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 构造时还没有原生句柄，DWM 圆角要等窗口真正显示后再设一次
+        self._apply_round_mask()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_round_mask()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            # 最大化 ⇄ 还原：圆角与直角在这里切换
+            self._apply_round_mask()
 
     def _update_outer_style(self, theme=None):
         """根据当前主题更新外层容器边框与背景"""
         if theme is None:
             theme = theme_manager.get_current_theme()
-        if theme == 'light':
-            bg_color = "#f8f8f8"
-            border_color = "#b0b0b0"
-        else:
-            bg_color = "#181818"
-            border_color = "#555555"
-        self._outer_widget.setStyleSheet(f"""
-            #OuterWidget {{
-                background-color: {bg_color};
-                border-radius: 10px;
-                border: 1px solid {border_color};
-            }}
+        # 与 QML 页面同一套色板（core/qml_support/theme.py），否则窗口外圈
+        # 会在浅灰页面上套一圈更深的旧灰边，一眼就是两代界面的拼接。
+        palette = _Tokens.LIGHT if theme == 'light' else _Tokens.DARK
+        bg_color = palette['bg']
+        border_color = palette['border']
+        # 最大化 / 全屏贴边时 QSS 也要直角，否则圆角处会透出桌面
+        radius = 0 if (self.isMaximized() or self.isFullScreen()) else int(self._border_radius)
+        self._outer_radius = radius
+        # 圆角背景与 1px 描边统一由 FramelessWindow.paintEvent 画。外层容器
+        # 若再画一份，它自己的圆角与窗口弧线会错开 1px，角上就是一道台阶。
+        self._outer_widget.setStyleSheet("""
+            #OuterWidget {
+                background-color: transparent;
+                border: none;
+            }
         """)
 
     @property

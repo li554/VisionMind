@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """本地数据结构 <-> 远端 JSON 协议适配（packaging-plan.md P6）
 
 远端服务按以下契约通信（自建推理服务实现同一契约）：
@@ -12,7 +12,7 @@
   "support_images": ["<base64 png>"],   # 示例模式
   "support_infos": {"boxes": [...], "polygons": [...]},
   "rules": {...},                       # 可选
-  "params": {"conf": 0.5, "model_type": "sam3", "mode": "reuse",
+  "params": {"conf": 0.5, "model_type": "<模型 id>", "mode": "reuse",
              "refine": true, "smooth": false, "smooth_epsilon": 0.001,
              "img_size": 640}
 }

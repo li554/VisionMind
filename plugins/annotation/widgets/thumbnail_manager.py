@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 异步缩略图加载器 — 图像列表缩略图的后台加载与缓存
 

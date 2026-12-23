@@ -1,28 +1,28 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 语义化自定义图标（AppIcon）
 
 QFluentWidgets 内置的 FluentIcon 没有贴合"打点/矩形/多边形/旋转框"等标注语义的图形，
 此前工具栏图标多为随意选择（剪刀表示矩形、指纹表示编辑等）。
 
-本模块提供一套与 FluentIconBase 兼容的自定义矢量图标：
+本模块提供一套按主题取色的自定义矢量图标：
 - 统一 24x24 视框、2px 圆角描边风格；
 - 明暗主题自动切换（{name}_light.svg 为亮色主题用的深色图形，
   {name}_dark.svg 为暗色主题用的白色图形）；
-- 可直接用于 ToolButton / Action / PushButton 等任何接受 FluentIconBase 的位置。
+- 输出标准 QIcon，可直接用于 QToolButton / QAction / QPushButton 等任何
+  接受 QIcon 的位置。
 
 用法::
 
     from core.common.icons import AppIcon
 
-    btn = ToolButton(AppIcon.RECT, self)      # 矩形标注
-    act = Action(AppIcon.MODEL, "模型管理")    # 模型管理
+    btn.setIcon(AppIcon.RECT.icon())                    # 矩形标注
+    act = QAction(AppIcon.MODEL.icon(), "模型管理")      # 模型管理
 """
 import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap
-from qfluentwidgets import FluentIconBase, Theme, qconfig
 
 # core/common/icons.py -> 项目根目录
 _SVG_DIR = os.path.normpath(os.path.join(
@@ -57,8 +57,13 @@ def build_app_icon() -> QIcon:
     return icon
 
 
-class AppIcon(FluentIconBase):
-    """自定义 FluentIconBase 图标（按主题选择描边颜色的 SVG 文件）"""
+class AppIcon:
+    """语义图标：按当前主题选择描边颜色的 SVG 文件。
+
+    不再继承 qfluentwidgets 的 FluentIconBase —— 那套基类的 icon() 依赖
+    全局 qconfig 主题，去掉 qfluentwidgets 后改用 ThemeManager。调用点
+    形状保持不变：需要 QIcon 时调 icon() / themeIcon()，需要路径时调 path()。
+    """
 
     def __init__(self, name: str):
         self._name = name
@@ -66,16 +71,23 @@ class AppIcon(FluentIconBase):
     def name(self) -> str:
         return self._name
 
-    def path(self, theme: Theme = Theme.AUTO) -> str:
-        theme = qconfig.theme if theme == Theme.AUTO else theme
-        suffix = "dark" if theme == Theme.DARK else "light"
+    def path(self, theme=None) -> str:
+        """取 SVG 路径。
+
+        theme 可传 'dark'/'light'（也接受 Theme.DARK 这类带名字的枚举）；
+        不传则跟随当前主题。
+        """
+        if theme is None:
+            from .theme_manager import is_dark
+            theme = "dark" if is_dark() else "light"
+        suffix = "dark" if str(theme).lower().endswith("dark") else "light"
         return os.path.join(_SVG_DIR, f"{self._name}_{suffix}.svg")
 
-    def icon(self, theme: Theme = Theme.AUTO, colorIsReverse: bool = False) -> QIcon:
+    def icon(self, theme=None, colorIsReverse: bool = False) -> QIcon:
         return QIcon(self.path(theme))
 
     def themeIcon(self) -> QIcon:
-        return self.icon(qconfig.theme)
+        return self.icon()
 
 
 # ---- 标注工具栏 ----
@@ -126,3 +138,49 @@ AppIcon.THEME = THEME
 AppIcon.USER = USER
 AppIcon.DASHBOARD = DASHBOARD
 AppIcon.TAG = TAG
+
+# ---- 第三批（导航 / 通用操作）：替换原先借用系统 QStyle 标准图标的入口 ----
+# 系统标准图标（SP_DirIcon / SP_TrashIcon ...）是 Windows 原生彩色图标，与自绘的
+# 2px 描边风格混在一起就是「图标风格不统一」，而且完全不跟随明暗主题。
+VIEW = AppIcon("view")            # 查看：眼睛
+TEST = AppIcon("test")            # 测试/校验：圆环勾选
+FLOW = AppIcon("flow")            # 流程：节点 + 连线
+TRAINING = AppIcon("training")    # 训练：显示器
+SETTING = AppIcon("setting")      # 设置：齿轮
+FOLDER = AppIcon("folder")        # 文件夹
+EDIT = AppIcon("edit")            # 编辑：铅笔
+ADD = AppIcon("add")              # 新增：加号
+DELETE = AppIcon("delete")        # 删除：垃圾桶
+SAVE = AppIcon("save")            # 保存：软盘
+CLOSE = AppIcon("close")          # 关闭：叉
+
+AppIcon.VIEW = VIEW
+AppIcon.TEST = TEST
+AppIcon.FLOW = FLOW
+AppIcon.TRAINING = TRAINING
+AppIcon.SETTING = SETTING
+AppIcon.FOLDER = FOLDER
+AppIcon.EDIT = EDIT
+AppIcon.ADD = ADD
+AppIcon.DELETE = DELETE
+AppIcon.SAVE = SAVE
+AppIcon.CLOSE = CLOSE
+
+# ---- 第四批（右键菜单）：补齐 FIF 里长期取不到图标的名字 ----
+LABEL = AppIcon("label")          # 设为示例：星标
+UNDO = AppIcon("undo")            # 撤销：左弯箭头
+REDO = AppIcon("redo")            # 重做：右弯箭头
+COPY = AppIcon("copy")            # 复制：双页
+LIBRARY = AppIcon("library")      # 示例库：书架
+DICTIONARY = AppIcon("dictionary")  # 词典：书本 + A
+VIDEO = AppIcon("video")          # 视频：摄像机
+PLAY = AppIcon("play")            # 运行/播放：三角
+
+AppIcon.LABEL = LABEL
+AppIcon.UNDO = UNDO
+AppIcon.REDO = REDO
+AppIcon.COPY = COPY
+AppIcon.LIBRARY = LIBRARY
+AppIcon.DICTIONARY = DICTIONARY
+AppIcon.VIDEO = VIDEO
+AppIcon.PLAY = PLAY

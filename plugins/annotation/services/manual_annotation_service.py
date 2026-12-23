@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ManualAnnotationService — 手动标注领域服务
 
 职责: 图片导航、文件列表、图片导航状态(原 NavigationVM)、类别管理、标注编辑、
@@ -28,6 +28,7 @@ from core.common.project_settings import (project_settings, RULES_SCHEMA_VERSION
 from core.common.settings import settings
 from core.event_bus import StateType
 from core.common.atomic_io import atomic_open
+from core.service.export_dispatcher import export_dispatcher
 from .annotation_writer import AnnotationWriter
 from .foreground_check import (
     SMALL_BOX_THRESHOLD, traditional_mask, fit_metrics, boundary_gradient,
@@ -93,6 +94,8 @@ class ManualAnnotationService:
         # image_path -> "train"|"val"|"test"；annotation_cache 加速筛选
         self.image_splits = {}
         self.annotation_cache = {}
+        # image_path -> 整图级标注（flags/description），与 annotation_cache 同步失效
+        self.image_meta_cache = {}
         # image_path -> (width, height)，避免重复读图获取尺寸
         self._image_size_cache = {}
 
@@ -140,14 +143,31 @@ class ManualAnnotationService:
     # 原 annotation_io: save_image_annotations / load_image_annotations / _collect_annotation_dirs
 
     def save_image_annotations(self, image_path, annotations, fmt="labelme",
-                                output_dir=None, categories=None, project_mode=True):
-        """保存图片标注到指定格式"""
+                                output_dir=None, categories=None, project_mode=True,
+                                image_meta=None, flags=None, description=None):
+        """保存图片标注到指定格式
+
+        image_meta / flags / description：图像级信息（图像分类、描述、标记位）。
+        LabelMe 顶层 "flags" 与 "imageAnnotations" 会写入它们；只填这些信息而不画
+        形状的图片同样算"有标注"，不能被当成空标注删文件。
+        """
         try:
             if not output_dir:
                 output_dir = settings.get("output_dir", "")
             base_name = os.path.splitext(os.path.basename(image_path))[0]
 
-            if not annotations:
+            # 图像级信息：image_meta 优先，其次独立关键字（两种传法都收）
+            if not isinstance(image_meta, dict):
+                image_meta = {}
+            merged_flags = image_meta.get("flags")
+            if not isinstance(merged_flags, dict):
+                merged_flags = flags if isinstance(flags, dict) else {}
+            merged_flags = dict(merged_flags)
+            merged_desc = image_meta.get("description", description)
+            if isinstance(merged_desc, str):
+                merged_desc = merged_desc.strip()
+
+            if not annotations and not merged_flags and not merged_desc:
                 fmt_config = settings.get("annotation_formats", {})
                 if project_mode:
                     ann_path = os.path.join(output_dir, f"{base_name}.json")
@@ -173,13 +193,22 @@ class ManualAnnotationService:
                     continue
                 label = ann.get('label', 'unknown')
                 class_id = name_to_id.get(label, 0)
-                if 'bbox' not in ann:
+                # 关键点没有 bbox，只有 points；两者任一存在都算有效形状
+                if 'bbox' not in ann and not ann.get('points'):
                     continue
-                inst = {'bbox': ann['bbox'], 'polygons': ann.get('polygons', []),
+                inst = {'bbox': ann.get('bbox', [0, 0, 0, 0]), 'polygons': ann.get('polygons', []),
                         'label': label, 'class_id': class_id}
                 if 'shape_type' in ann:
                     inst['shape_type'] = ann['shape_type']
+                if ann.get('points'):
+                    inst['points'] = ann['points']
                 instances.append(inst)
+
+            # 任务校验器（含插件贡献的 taskTypes）在落盘前拦截非法形状
+            problems = self._task_validation_problems(instances)
+            if problems:
+                return {"status": "error",
+                        "message": "标注不符合任务规则：" + "；".join(problems)}
 
             save_data = {
                 "annotations": instances,
@@ -187,45 +216,37 @@ class ManualAnnotationService:
                 "categories": [{"id": id, "name": name} for name, id in name_to_id.items()],
             }
 
+            # 图像级信息（flags / 描述）只随 LabelMe 落盘，其它格式没有对应字段
+            save_data_labelme = dict(save_data)
+            save_data_labelme["image_meta"] = {"flags": merged_flags, "description": merged_desc}
+
             if project_mode:
-                save_annotations(save_data, os.path.join(output_dir, f"{base_name}.json"), format_type="labelme")
+                save_annotations(save_data_labelme, os.path.join(output_dir, f"{base_name}.json"), format_type="labelme")
                 saved_path = os.path.join(output_dir, f"{base_name}.json")
             else:
-                save_kwargs = {"mode": "det" if fmt in ["yolo", "voc"] else ("seg" if fmt == "yoloseg" else "obb"),
-                               "mask_type": "both"}
-                if fmt == "labelme":
-                    save_annotations(save_data, os.path.join(output_dir, f"{base_name}.json"), format_type="labelme")
-                    saved_path = os.path.join(output_dir, f"{base_name}.json")
-                elif fmt == "coco":
-                    fmt_config = settings.get("annotation_formats", {})
-                    coco_cfg = fmt_config.get("coco", {"ext": ".json", "filename": "_annotations.coco.json"})
-                    coco_filename = coco_cfg.get("filename", "_annotations.coco.json")
-                    output_path = os.path.join(output_dir, coco_filename)
-                    save_annotations(save_data, output_path, format_type="coco",
+                save_kwargs = {"mode": self._yolo_mode_for_format(fmt), "mask_type": "both"}
+                # 落盘目录、文件名、扩展名一律取格式自身的声明（审计 D35）：
+                # 写到哪里必须与读取端探测的位置一致，否则"写完读不回来"同样是缺陷。
+                # 原先这里按格式名逐个特判（labelme 根目录 / coco 读项目配置 /
+                # yolo 家族根目录），第三方格式新增后无处可落，且 mask 的扩展名
+                # 一旦写成 .json，OpenCV 找不到编码器直接失败。
+                target_dir, filename = self._resolve_annotation_output(
+                    fmt, output_dir, base_name)
+                os.makedirs(target_dir, exist_ok=True)
+                saved_path = os.path.join(target_dir, filename)
+                payload = save_data_labelme if fmt == "labelme" else save_data
+                if fmt == "coco":
+                    # 整库单文件：逐张图增量聚合到同一个 COCO JSON
+                    save_annotations(payload, saved_path, format_type="coco",
                                    coco_cache=self._coco_cache,
                                    coco_cache_path=self._coco_cache_path, **save_kwargs)
-                    self._coco_cache_path = output_path
-                    saved_path = output_path
-                elif fmt in ("yolo", "yoloseg", "yoloobb"):
-                    saved_path = os.path.join(output_dir, f"{base_name}.txt")
-                    save_annotations(save_data, saved_path,
-                                   format_type=fmt, **save_kwargs)
+                    self._coco_cache_path = saved_path
                 else:
-                    # 兜底分支必须按**格式自身的约定**决定落盘路径与扩展名
-                    # （审计 D35）：原先硬编码 `<base>.json`，而 MaskFormat.save 写的是
-                    # 图像（扩展名直接取自 output_path 交给 OpenCV），于是
-                    # `imwrite_unicode(<...>.json.atomic-.., ext='.json')` 必然失败：
-                    #   OpenCV: could not find encoder for the specified extension
-                    # 也就是非项目模式下 mask/sa1b 保存 100% 失败（异常还被本函数的
-                    # except 吞成 {"status":"error"}）。
-                    target_dir, filename = self._resolve_annotation_output(
-                        fmt, output_dir, base_name)
-                    os.makedirs(target_dir, exist_ok=True)
-                    saved_path = os.path.join(target_dir, filename)
-                    save_annotations(save_data, saved_path, format_type=fmt, **save_kwargs)
+                    save_annotations(payload, saved_path, format_type=fmt, **save_kwargs)
             saved_summary = [{"label": i.get("label"), "bbox": i.get("bbox")} for i in instances]
             return {"status": "success", "output_path": output_dir, "file_path": saved_path,
-                    "annotation_count": len(instances), "annotations": saved_summary}
+                    "annotation_count": len(instances), "annotations": saved_summary,
+                    "image_meta": {"flags": merged_flags, "description": merged_desc}}
         except Exception as e:
             if settings.DEBUG:
                 raise
@@ -233,41 +254,75 @@ class ManualAnnotationService:
 
     @staticmethod
     def _resolve_annotation_output(fmt, output_dir, base_name):
-        """按格式自身的约定解析 (目标目录, 文件名) —— 审计 D35。
+        """按格式自身的声明解析 (目标目录, 文件名) —— 审计 D35。
 
-        每个格式"写什么文件、放哪个子目录"是与它自己的加载实现绑定的事实，因此
-        这里从格式类读取，而不是在调用点猜：
+        "写什么文件、放哪个子目录、用什么扩展名"是格式自身的事实，统一从标注
+        格式注册表读取，不再按格式名逐个特判：
 
-          * `MaskFormat.EXTENSIONS = ['.png', ...]` 且约定放在 `masks/` 子目录
-            （见 `MaskFormat.scan_categories` 的 `mask_subdirs = ['masks']`）——
-            若把掩码写成 `<base>.json`，OpenCV 会因找不到编码器直接失败；
-            若写成 `<dir>/<base>.png`，还会与**源图同名同目录**而覆盖别人的图。
-          * `SA1BFormat.EXTENSIONS = ['.json']`，按 base 命名。
-          * 其余（labelme/voc/未知）沿用 `<base>.json`。
+          * 扩展名取 `EXTENSIONS[0]`。掩码类必须是图像扩展名，若写成
+            `<base>.json`，OpenCV 会因找不到编码器直接失败；若写成
+            `<dir>/<base>.png` 且目录没分开，还会与源图同名而覆盖别人的图 ——
+            所以目录也必须来自格式声明（`subdir`）。
+          * 目录取 `declared_subdir()`：未声明的格式（如 SA1B）留在 output_dir 根，
+            不能用 `subdir()` 的 `<fmt>_annotations` 兜底，否则写完读不回来。
+          * 整库单文件的格式（`SCOPE == "dataset"`，如 COCO）用声明的固定文件名，
+            多张图写同一个文件。
 
-        返回 (dir, filename)。
+        注册表未装载时回落到项目配置（`annotation_formats`）与 `<base>.json`，
+        与旧行为一致。返回 (dir, filename)。
         """
         fmt_key = (fmt or "").lower()
-        if fmt_key == "mask":
-            try:
-                from core.backend.formats.mask_format import MaskFormat
-                ext = MaskFormat.EXTENSIONS[0]
-            except Exception:
-                ext = ".png"
-            return os.path.join(output_dir, "masks"), f"{base_name}{ext}"
-        if fmt_key == "sa1b":
-            try:
-                from core.backend.formats.sa1b_format import SA1BFormat
-                ext = SA1BFormat.EXTENSIONS[0]
-            except Exception:
-                ext = ".json"
-            return output_dir, f"{base_name}{ext}"
-        # 项目内配置优先（与 load_image_annotations 用的是同一份约定）
-        cfg = (settings.get("annotation_formats", {}) or {}).get(fmt_key) or {}
-        ext = cfg.get("ext", ".json")
-        filename = cfg.get("filename") or f"{base_name}{ext}"
-        subdir = cfg.get("subdir", "") or ""
+        subdir = ""
+        ext = ""
+        filename = ""
+        try:
+            from core.plugin_bootstrap import bootstrap_manifest_contributions
+            from core.backend.formats.registry import format_registry
+            if not format_registry.handlers():
+                bootstrap_manifest_contributions(kinds=("formats",))
+            handler = export_dispatcher.handler_of(fmt_key)
+            if handler is not None:
+                subdir = export_dispatcher.declared_subdir(fmt_key)
+                exts = getattr(handler, "EXTENSIONS", None) or []
+                ext = exts[0] if exts else ""
+                if export_dispatcher.scope_of(fmt_key) == "dataset":
+                    filename = export_dispatcher.output_filename(fmt_key)
+        except Exception:
+            subdir, ext, filename = "", "", ""
+        if not ext:
+            # 注册表不可用：沿用项目配置里的旧约定
+            cfg = (settings.get("annotation_formats", {}) or {}).get(fmt_key) or {}
+            subdir = subdir or (cfg.get("subdir", "") or "")
+            ext = cfg.get("ext", ".json")
+            filename = filename or (cfg.get("filename") or "")
+        filename = filename or f"{base_name}{ext}"
         return (os.path.join(output_dir, subdir) if subdir else output_dir), filename
+
+    @staticmethod
+    def _result_image_meta(result):
+        """从各格式加载结果中提取规整后的整图级标注。"""
+        if not isinstance(result, dict):
+            return ImageSession._normalize_image_meta()
+        meta = result.get("image_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+        flags = meta.get("flags")
+        if not isinstance(flags, dict):
+            flags = result.get("flags") if isinstance(result.get("flags"), dict) else {}
+        description = meta.get("description")
+        if description is None:
+            description = result.get("description")
+        return ImageSession._normalize_image_meta({"flags": flags, "description": description or ""})
+
+    @staticmethod
+    def _result_has_annotation_payload(result):
+        """有形状标注，或仅含整图 flags/描述的标注文件，都算有效标注。"""
+        if not isinstance(result, dict):
+            return False
+        if result.get("annotations"):
+            return True
+        meta = ManualAnnotationService._result_image_meta(result)
+        return bool(meta.get("flags") or meta.get("description"))
 
     @staticmethod
     def _annotation_output_candidates(fmt, output_dir, base_name):
@@ -284,6 +339,12 @@ class ManualAnnotationService:
             # 兼容：旧版本把掩码直接放在目录根、以及把掩码误写成 .json 的历史情况
             for ext in ("",):
                 candidates.append(os.path.join(output_dir, f"{base_name}{ext or '.png'}"))
+        if fmt_key == "labelme":
+            # 兼容：旧版本把 labelme 标注直接写在目录根（现按声明进 annotations/）
+            candidates.append(os.path.join(output_dir, f"{base_name}.json"))
+        if export_dispatcher.format_family(fmt_key) == "yolo":
+            # 兼容：旧版本把 yolo 家族标注直接写在目录根（现按声明进 labels/）
+            candidates.append(os.path.join(output_dir, f"{base_name}.txt"))
         if fmt_key == "coco":
             cfg = (settings.get("annotation_formats", {}) or {}).get("coco") or {}
             candidates.append(os.path.join(
@@ -296,7 +357,7 @@ class ManualAnnotationService:
             if not output_dir:
                 output_dir = settings.get("output_dir", "")
             base_name = os.path.splitext(os.path.basename(image_path))[0]
-            formats_to_try = ["labelme", "coco", "yolo", "voc", "mask"] if fmt == "all" else [fmt]
+            formats_to_try = export_dispatcher.formats_to_try() if fmt == "all" else [fmt]
             for try_fmt in formats_to_try:
                 # 与写入端共用同一个路径解析（审计 D35）：原先这里依赖
                 # `settings["annotation_formats"]`，而该配置默认为空 -> mask 等格式被
@@ -310,31 +371,53 @@ class ManualAnnotationService:
                         break
                 if not file_path:
                     continue
-                load_kwargs = {"image_path": image_path} if try_fmt in ("coco", "yolo", "yoloseg", "yoloobb") else {}
+                load_kwargs = export_dispatcher.load_kwargs(try_fmt, image_path=image_path)
                 result = load_annotations(file_path, **load_kwargs)
-                if result and result.get("annotations"):
-                    return {'status': 'success', 'annotations': result["annotations"],
-                            'image_info': result.get("image_info", {}),
-                            'categories': result.get("categories", []), 'format': try_fmt}
+                # 只有图像级信息（分类/描述/标记位）而没有形状的文件同样算"有标注"
+                if result:
+                    meta = result.get("image_meta")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    meta_flags = meta.get("flags") or result.get("flags") or {}
+                    meta_desc = meta.get("description")
+                    if meta_desc is None:
+                        meta_desc = result.get("description")
+                    if result.get("annotations") or meta_flags or meta_desc:
+                        return {'status': 'success', 'annotations': result.get("annotations", []),
+                                'image_info': result.get("image_info", {}),
+                                'categories': result.get("categories", []), 'format': try_fmt,
+                                'image_meta': {'flags': meta_flags, 'description': meta_desc},
+                                'flags': meta_flags, 'description': meta_desc}
             return {'status': 'success', 'annotations': [], 'image_info': {}, 'categories': [], 'format': 'unknown'}
         except Exception as e:
             return {'status': 'error', 'message': str(e), 'annotations': [], 'image_info': {}, 'categories': []}
 
+    def _format_subdir_names(self):
+        """格式注册表声明的标注子目录名（顺序即注册顺序，供目录探测使用）。"""
+        from core.backend.formats.registry import format_registry
+        names = []
+        for item in format_registry.scan_patterns():
+            name = str(item.get("subdir") or "")
+            if name and name not in names:
+                names.append(name)
+        return names
+
     def _collect_annotation_dirs(self, output_dir, include_task_subdirs=False):
         """收集输出目录下所有可能包含标注文件的目录"""
         dirs_to_process = [output_dir]
-        for subdir_name in ['seg', 'det', 'obb']:
+        from core.common.task_registry import task_registry
+        for subdir_name in [t.id for t in task_registry.all()]:
             task_dir = os.path.join(output_dir, subdir_name)
             if os.path.exists(task_dir):
                 dirs_to_process.append(task_dir)
                 if include_task_subdirs:
-                    for sub in ['labels', 'annotations']:
+                    for sub in self._format_subdir_names():
                         sd = os.path.join(task_dir, sub)
                         if os.path.exists(sd):
                             dirs_to_process.append(sd)
-        for subdir_name in ['annotations', 'labels', 'coco_annotations', 'masks', 'voc_annotations']:
+        for subdir_name in self._format_subdir_names():
             sd = os.path.join(output_dir, subdir_name)
-            if os.path.exists(sd):
+            if os.path.exists(sd) and sd not in dirs_to_process:
                 dirs_to_process.append(sd)
         parent_dir = os.path.dirname(output_dir)
         if parent_dir and parent_dir != output_dir:
@@ -517,6 +600,11 @@ class ManualAnnotationService:
     @property
     def current_annotations(self):
         return self.session.annotations
+
+    @property
+    def current_image_meta(self):
+        """当前图的整图级标注（flags/description）只读副本。"""
+        return self.session.image_meta
 
     # ---- 以下四项原先各有一份 service 侧副本，现统一委托给 session ----
     # 保留 property 是为了让既有调用点（约 40 处）无需改动，同时**消灭第二份真值**：
@@ -711,6 +799,7 @@ class ManualAnnotationService:
         self.current_dir_hash = ""
         self.image_splits = {}
         self.annotation_cache = {}
+        self.image_meta_cache = {}
         self._image_size_cache = {}
         self.file_visibility = []
 
@@ -728,6 +817,7 @@ class ManualAnnotationService:
         self.filter_annotated = None
         self.filter_split = None
         self.annotation_cache.clear()
+        self.image_meta_cache.clear()
         files = self.scan_image_files(dir_path)
         self.set_image_files(files)
         last_idx = settings.get_session(f"last_idx_{self.current_dir_hash}", 0)
@@ -760,14 +850,14 @@ class ManualAnnotationService:
         )
 
         detected_format = None
-        if not strict and (res['status'] != 'success' or not res['annotations']):
+        if not strict and (res['status'] != 'success' or not self._result_has_annotation_payload(res)):
             res_all = self.find_and_load_annotations(
                 image_path, mode, "all",
                 output_dir=output_dir,
                 is_non_project_mode=is_non_project_mode,
                 non_project_format=non_project_format
             )
-            if res_all['status'] == 'success' and res_all['annotations']:
+            if res_all['status'] == 'success' and self._result_has_annotation_payload(res_all):
                 res = res_all
                 if is_non_project_mode:
                     detected_format = res.get('source_file_type')
@@ -784,6 +874,7 @@ class ManualAnnotationService:
             self.image_files.remove(path)
         if path in self.annotation_cache:
             del self.annotation_cache[path]
+        self.image_meta_cache.pop(path, None)
         return result, None
 
     def refresh_directory(self, current_image_path):
@@ -825,6 +916,7 @@ class ManualAnnotationService:
             return list(self.annotation_cache[image_path])
 
         annotations = []
+        image_meta = ImageSession._normalize_image_meta()
         try:
             fmt = non_project_format or "labelme" if is_non_project_mode else "labelme"
             res = self.find_and_load_annotations(
@@ -833,31 +925,53 @@ class ManualAnnotationService:
                 is_non_project_mode=is_non_project_mode,
                 non_project_format=non_project_format
             )
-            if res.get('status') != 'success' or not res.get('annotations'):
+            if res.get('status') != 'success' or not self._result_has_annotation_payload(res):
                 res = self.find_and_load_annotations(
                     image_path, 'all', 'all',
                     output_dir=output_dir,
                     is_non_project_mode=is_non_project_mode,
                     non_project_format=non_project_format
                 )
-            if res.get('status') == 'success' and res.get('annotations'):
-                annotations = res['annotations']
+            if res.get('status') == 'success' and self._result_has_annotation_payload(res):
+                annotations = res.get('annotations') or []
+                image_meta = self._result_image_meta(res)
         except Exception:
             pass
         self.annotation_cache[image_path] = annotations
+        self.image_meta_cache[image_path] = image_meta
         return list(annotations)
 
     @action("manual.get_annotations_for_image", read_only=True,
             description="获取指定图片的标注列表(带缓存)。\n"
                         "- image_path: 必填，目标图片的绝对路径。调用前必须先通过 manual.get_state 获取当前图片路径（返回的 current_image_path 字段），将该路径作为 image_path 传入；不要空参调用\n"
                         "- 返回 {status: success/error, annotations: [{label, bbox, polygons}], message?}",
-            category="导航", scope="agent", params={"image_path": {"type": "str", "required": True, "description": "目标图片绝对路径（必填）。调用前先通过 manual.get_state 获取 current_image_path，再作为本参数传入"}})
+            category="标注", scope="agent", params={"image_path": {"type": "str", "required": True, "description": "目标图片绝对路径（必填）。调用前先通过 manual.get_state 获取 current_image_path，再作为本参数传入"}})
     def get_annotations_for_image(self, image_path: str = ""):
         """通过缓存读取图片标注,返回简洁标注列表。"""
         if not image_path:
             return {"status": "error", "annotations": [], "message": "image_path 必填：请先调用 manual.get_state 获取 current_image_path 后重试"}
+        if os.path.isdir(image_path):
+            # 目录内直接把候选图片列出来，让 Agent 下一轮能自愈（它经常误把项目目录当图片）。
+            try:
+                _names = sorted(n for n in os.listdir(image_path)
+                                if os.path.isfile(os.path.join(image_path, n)))
+            except OSError:
+                _names = []
+            _sample = _names[:5]
+            return {"status": "error", "annotations": [], "message":
+                    f"这是目录而不是图片文件: {image_path}。目录内有 {len(_names)} 个文件"
+                    f"{('，例如 ' + str(_sample)) if _sample else ''}；"
+                    "请传入具体图片文件名（可用 manual.list_images 取列表，或 manual.get_state 取 current_image_path）"}
         if not os.path.isfile(image_path):
-            return {"status": "error", "annotations": [], "message": f"图片文件不存在: {image_path}"}
+            _looks_like_project = not any(ch in image_path for ch in "./\\")
+            _project_hint = (
+                f"这看起来是项目名而不是图片文件：请先 manual.select_project 选中它，"
+                f"再用 manual.list_images 或 manual.get_state 取具体图片名后重试。"
+                if _looks_like_project else "")
+            return {"status": "error", "annotations": [], "message":
+                    f"图片文件不存在: {image_path}。{_project_hint}"
+                    "也可以先调用 manual.get_state 取 current_image_path，"
+                    "或 manual.list_images 取当前项目的图片列表"}
         try:
             # 单一事实源：**当前图片**以内存 session.annotations（画布真值）为准。
             # 磁盘缓存只对"非当前图片"有意义——add/remove 后尚未保存时，磁盘仍是旧数据，
@@ -914,7 +1028,8 @@ class ManualAnnotationService:
             return
         if not isinstance(res, dict) or res.get('status') != 'success':
             return
-        self.session.set_annotations(res.get('annotations') or [], for_path=path)
+        self.session.set_annotations(res.get('annotations') or [], for_path=path,
+                                     image_meta=self._result_image_meta(res))
 
     def search_snapshot(self):
         """取一份搜索所需状态的**快照**（在 GUI 线程调用），供后台扫描使用。
@@ -1194,6 +1309,33 @@ class ManualAnnotationService:
         idx = int(hashlib.md5(label.encode()).hexdigest(), 16) % len(CATEGORY_COLOR_PALETTE)
         return list(CATEGORY_COLOR_PALETTE[idx])
 
+    def _task_validation_problems(self, instances):
+        """用任务校验器检查待保存标注；无校验器或异常时放行（不阻塞正常保存）。"""
+        try:
+            from core.common.task_registry import task_registry
+            task_id = project_settings.get("task_type") or project_settings.get("task_mode")
+            validator = task_registry.validator_for(task_id)
+            if validator is None:
+                return []
+            shapes = []
+            for inst in instances:
+                polygons = inst.get("polygons") or []
+                shapes.append({
+                    "type": inst.get("shape_type")
+                            or ("polygon" if polygons else "rectangle"),
+                    "points": polygons or [inst.get("bbox")],
+                    "label": inst.get("label"),
+                })
+            result = validator(shapes) or []
+            if isinstance(result, str):
+                return [result]
+            return [str(p) for p in result if str(p).strip()]
+        except Exception as exc:  # noqa: BLE001
+            if settings.DEBUG:
+                raise
+            print("[ManualAnnotation] 任务校验器执行失败，已放行: %r" % (exc,))
+            return []
+
     def _load_categories_json(self, path):
         """从 JSON 文件加载类别原始数据"""
         import json
@@ -1351,23 +1493,27 @@ class ManualAnnotationService:
         return next_cat, None
 
     @action("manual.set_task_mode",
-            description="设置任务模式并同步项目 task_type。\n- mode：seg=分割, det=检测, obb=旋转框\n- 返回 (old_mode, error)",
+            description="设置任务类型并同步项目 task_type。\n- mode：任务类型 id（内置 det=检测, seg=分割, obb=旋转框；插件任务见任务注册表）\n- 未知 id 不改变当前状态，返回可用列表\n- 返回 (old_mode, error)",
             category="标注", params={"mode": "str"}, scope="agent")
     def apply_task_mode(self, mode=""):
-        """应用任务模式并同步项目 task_type。返回 (old_mode, error)。"""
+        """应用任务类型并同步项目 task_type。返回 (old_mode, error)。"""
+        from core.common.task_registry import task_registry
+        available = [t.id for t in task_registry.all()]
         if not mode:
-            return None, "错误: apply_task_mode 需要 mode 参数"
+            return None, "错误: 需要 mode 参数；可用任务类型: %s" % ", ".join(available)
+        tid = str(mode).strip().lower()
+        if tid not in available:
+            return None, ("错误: 未知任务类型 '%s'；可用: %s"
+                          % (mode, ", ".join(available) or "（任务注册表为空）"))
         old_mode = self.context.task_mode
-        if old_mode == mode:
+        if old_mode == tid:
             return old_mode, None
-        self.set_task_mode(mode)
-        project_settings.set("task_mode", mode)
+        self.set_task_mode(tid)
+        project_settings.set("task_mode", tid)
         if not self.context._is_non_project_mode and self.project_service:
             p_name = self.context.current_project_name
             if p_name:
-                # 任务类型统一为内部短名 det/seg/obb
-                task_type_str = mode if mode in ("det", "seg", "obb") else "seg"
-                self.project_service._update_project_info(p_name, {"task_type": task_type_str})
+                self.project_service._update_project_info(p_name, {"task_type": tid})
         return old_mode, None
 
     @action("manual.set_split",
@@ -1394,7 +1540,7 @@ class ManualAnnotationService:
         return split, None
 
     def set_task_mode(self, mode):
-        """记录任务模式状态（seg/det/obb），并发布 task_mode 信号驱动界面同步。"""
+        """记录任务类型（注册表 id，如 det/seg/obb 或插件任务），并发布 task_mode 信号驱动界面同步。"""
         self.context.task_mode = mode
         self._emit(StateType.TASK_MODE_CHANGED, {"task_mode": mode})
 
@@ -1508,28 +1654,41 @@ class ManualAnnotationService:
 
     @action("manual.select_project",
         description="加载指定项目并载入其图片，供后续自动标注使用。\n- project_name：项目名（可用 get_state 的 projects 字段查看有哪些项目）\n- 加载后即设置当前项目、类别、任务模式并扫描 images 目录图片\n- 返回 {status, project_name, path, image_count, last_index}",
-        category="导航", params={"project_name": "str"}, scope="agent")
+        category="标注", params={"project_name": "str"}, scope="agent")
     def select_project(self, project_name=""):
         """按项目名加载项目及其图片。项目不存在时返回错误。"""
-        if not project_name:
+        raw = str(project_name or "").strip()
+        if not raw:
             return {"status": "error", "message": "缺少 project_name 参数，可用 get_state.projects 查看项目列表"}
         if not self.project_service:
             return {"status": "error", "message": "项目服务不可用"}
-        project_info = self.project_service.load_project(project_name)
+        # 容错：Agent 常把项目路径（如 "external/tmp/xxx/自然图像"）当成项目名传进来，
+        # 直接交给 project_service 会抛 FileNotFoundError、在会话里留下工具报错。
+        # 这里只取最后一段目录名再查，查不到再给可读提示。
+        if "/" in raw or "\\" in raw:
+            base = os.path.basename(raw.rstrip("/\\"))
+            if base:
+                print(f"    [Manual] project_name 看起来是路径，改用目录名: {base}")
+                raw = base
+        try:
+            project_info = self.project_service.load_project(raw)
+        except Exception as exc:  # noqa: BLE001 - 工具层不抛异常，转成可读错误
+            return {"status": "error",
+                    "message": f"加载项目失败: {exc}（可用 get_state.projects 查看项目名列表）"}
         if not project_info:
-            return {"status": "error", "message": "项目不存在: %s（可用 get_state.projects 查看）" % project_name}
+            return {"status": "error", "message": "项目不存在: %s（可用 get_state.projects 查看）" % raw}
         task_mode = self.setup_project(project_info)
         # 解析项目图片目录路径
         base_dir = getattr(self.project_service, 'base_dir', None)
         if not base_dir:
             base_dir = os.path.dirname(project_info.get("path", "")) if project_info.get("path") else ""
-        images_dir = os.path.join(base_dir, project_name, "images")
+        images_dir = os.path.join(base_dir, raw, "images")
         if not os.path.isdir(images_dir):
             images_dir = os.path.join(project_info.get("path", ""), "images")
         files, last_idx = self.load_directory(images_dir)
         self._publish_project_selected(project_info)
         return {"status": "success",
-                "project_name": project_name,
+                "project_name": raw,
                 "task_mode": task_mode,
                 "image_count": len(files),
                 "last_index": last_idx,
@@ -1601,7 +1760,12 @@ class ManualAnnotationService:
 
     def apply_detected_task_type(self, task_type):
         """应用检测到的任务类型并写入设置。"""
-        task_mode = "det" if task_type == "det" else "seg"
+        from core.common.task_registry import task_registry
+        task = task_registry.get(task_registry.canonical(task_type))
+        kinds = set(getattr(task, "shape_kinds", []) or [])
+        # 纯矩形任务是检测流程，其余（多边形/掩码/旋转）走分割流程
+        task_mode = ("det" if kinds and "rectangle" in kinds
+                     and not ({"polygon", "mask"} & kinds) else "seg")
         self.set_task_mode(task_mode)
         project_settings.set("task_mode", task_mode)
 
@@ -2292,7 +2456,8 @@ class ManualAnnotationService:
         self._publish_annotations_changed(source="set_annotation_visibility")
         return None
 
-    def set_current_annotations(self, annotations, for_path=None, expected_generation=None):
+    def set_current_annotations(self, annotations, for_path=None, expected_generation=None,
+                                image_meta=None):
         """整体替换当前图片标注列表（真值在 session，与 draw_area.annotations 同源）。
 
         `for_path` / `expected_generation` 非空时校验"这批标注是不是当前图的、代次是否
@@ -2300,7 +2465,22 @@ class ManualAnnotationService:
         当前状态、随后被自动保存写进 B 图文件"的静默数据损坏的直接拦截点。
         """
         return self.session.set_annotations(annotations, for_path=for_path,
-                                           expected_generation=expected_generation)
+                                           expected_generation=expected_generation,
+                                           image_meta=image_meta)
+
+    def set_current_image_meta(self, image_meta=None, flags=None, description=None,
+                               for_path=None, expected_generation=None):
+        """设置当前图的整图级标注（分类标签/描述/flag）。
+
+        真值只在 session；变更通过 annotations_changed 事件通知界面与缓存。
+        """
+        ok = self.session.set_image_meta(image_meta=image_meta, flags=flags,
+                                         description=description, for_path=for_path,
+                                         expected_generation=expected_generation)
+        if ok and self.current_image_path:
+            self.image_meta_cache[self.current_image_path] = self.session.image_meta
+            self._publish_annotations_changed(source="set_image_meta")
+        return ok
 
     def clear_visibility_state(self):
         """清空可见性状态（切图时由 interface 调用）。
@@ -2324,23 +2504,35 @@ class ManualAnnotationService:
         return (current - 1) % count if current >= 0 else count - 1, None
 
     def resolve_tool_mode(self, tool):
-        """将工具字符串解析为绘制模式。返回 (mode, auto_task_mode, error)。"""
+        """将工具字符串解析为绘制模式。返回 (mode, auto_task_mode, error)。
+
+        工具来自 ``annotation.tools`` 扩展点（内置 8 个 + 第三方贡献），这里
+        不再维护第二张工具表；未知 id 直接报错并列出当前可用工具。
+        """
+        from plugins.annotation import tools as annotation_tools
         from plugins.annotation.widgets.drawing_widget import DrawingMode
-        mode_map = {
-            'sam': DrawingMode.SAM, 'ai_rect': DrawingMode.AI_RECT,
-            'rect': DrawingMode.RECT, 'rectangle': DrawingMode.RECT,
-            'polygon': DrawingMode.POLYGON, 'poly': DrawingMode.POLYGON,
-            'obb': DrawingMode.OBB, 'edit': DrawingMode.EDIT, 'roi': DrawingMode.ROI,
-        }
-        mode = mode_map.get(tool.lower())
-        if mode is None:
-            return None, None, "错误: 未知的工具类型 '%s'，可选: sam, ai_rect, rect, polygon, obb, edit, roi" % tool
-        task_mode_map = {
-            DrawingMode.RECT: 'det', DrawingMode.POLYGON: 'seg',
-            DrawingMode.OBB: 'obb', DrawingMode.SAM: 'seg',
-            DrawingMode.AI_RECT: 'seg',
-        }
-        return mode, task_mode_map.get(mode), None
+        spec = annotation_tools.tool(None, str(tool).strip().lower())
+        if spec is None:
+            ids = ", ".join(annotation_tools.tool_ids(None))
+            return None, None, "错误: 未知的工具类型 '%s'，可选: %s" % (tool, ids)
+        mode = getattr(DrawingMode, spec.mode, None)
+        if not isinstance(mode, int):
+            return None, None, "错误: 工具 '%s' 的绘制模式无效" % tool
+        # 按钮 -> 任务不再写死：由任务声明的 annotation profile 决定
+        # （未声明的插件任务按内置默认 rect->det / poly->seg / obb->obb 兜底）。
+        from plugins.annotation.common.annotation_profile import (default_task_id, task_for_button,
+                                                    visible_buttons_for)
+        current = self.context.task_mode
+        from plugins.annotation import drawing_modes as annotation_modes
+        behavior = annotation_modes.behavior_of(mode)
+        if behavior in ("rect", "polygon", "obb", "point"):
+            return mode, task_for_button(current, spec.id), None
+        if behavior in ("sam", "ai_rect"):
+            # 这两类工具产出 mask/框，当前任务若不允许任何绘制形状则退到默认任务
+            states = visible_buttons_for(current)
+            if not any(states.values()):
+                return None, None, "当前任务不支持绘制标注"
+        return mode, None, None
 
     @action("manual.save_current",
             description="保存当前图片的标注到磁盘。\n- annotations：当前图片标注列表（可省略，缺省用当前画布/当前标注）\n- image_path：图片路径，留空使用当前图片\n- task_mode：seg/det/obb，留空使用当前任务模式\n- 返回 service 结果 dict（含 status/message）",
@@ -2376,24 +2568,31 @@ class ManualAnnotationService:
         output_dir = self.context.output_dir
         categories = copy.deepcopy(self.context.categories) if self.context.categories else None
         export_fmt = self.context._non_project_format or "labelme"
+        image_meta_snapshot = (copy.deepcopy(self.session.image_meta)
+                               if self.session.belongs_to_current(image_path)
+                               else copy.deepcopy(self.image_meta_cache.get(image_path)))
 
         def _write():
             if non_project:
                 os.makedirs(output_dir, exist_ok=True)
                 return self.save_image_annotations(
                     image_path, snapshot, fmt=export_fmt,
-                    output_dir=output_dir, categories=categories, project_mode=False)
+                    output_dir=output_dir, categories=categories, project_mode=False,
+                    image_meta=image_meta_snapshot)
             ann_dir = os.path.join(output_dir, "annotations")
             os.makedirs(ann_dir, exist_ok=True)
             return self.save_image_annotations(
                 image_path, snapshot, fmt="labelme",
-                output_dir=ann_dir, categories=categories, project_mode=True)
+                output_dir=ann_dir, categories=categories, project_mode=True,
+                image_meta=image_meta_snapshot)
 
         if not self._writer.submit(image_path, _write):
             return {"status": "error", "message": "写入队列已关闭，无法保存"}
         if non_project:
             # 配置记录仍在 GUI 线程（settings 是共享状态，不能从工作线程写）
             self.save_non_project_config(task_mode)
+        self.annotation_cache[image_path] = copy.deepcopy(snapshot)
+        self.image_meta_cache[image_path] = copy.deepcopy(image_meta_snapshot or {})
         self._publish_annotations_changed(image_path=image_path,
                                          source="schedule_save_current")
         return {"status": "queued", "message": "已排入后台写入队列"}
@@ -2426,13 +2625,16 @@ class ManualAnnotationService:
                     "message": "当前图片的标注未成功装载（文件可能损坏或编码错误），"
                                "已拒绝保存以防覆盖原始标注文件"}
         annotations = annotations if annotations is not None else self.current_annotations
+        image_meta = (copy.deepcopy(self.session.image_meta)
+                      if self.session.belongs_to_current(image_path)
+                      else copy.deepcopy(self.image_meta_cache.get(image_path)))
         if self.context._is_non_project_mode:
             os.makedirs(self.context.output_dir, exist_ok=True)
             export_fmt = self.context._non_project_format or "labelme"
             res = self.save_image_annotations(
                 image_path, annotations, fmt=export_fmt,
                 output_dir=self.context.output_dir, categories=self.context.categories,
-                project_mode=False
+                project_mode=False, image_meta=image_meta
             )
             self.save_non_project_config(task_mode)
         else:
@@ -2441,9 +2643,12 @@ class ManualAnnotationService:
             res = self.save_image_annotations(
                 image_path, annotations, fmt="labelme",
                 output_dir=output_dir, categories=self.context.categories,
-                project_mode=True
+                project_mode=True, image_meta=image_meta
             )
         if res.get("status") == "success":
+            self.annotation_cache[image_path] = copy.deepcopy(list(annotations or []))
+            if res.get("image_meta"):
+                self.image_meta_cache[image_path] = self._result_image_meta(res)
             self._publish_annotations_changed(image_path=image_path, source="save_current")
         return res
 
@@ -2581,7 +2786,7 @@ class ManualAnnotationService:
         return getattr(self.auto, name)(*args, **kwargs)
 
     @action("manual.predict_mask_with_bbox",
-            description="使用交互式分割模型根据矩形框预测掩码。\n- image_path：图片路径\n- bbox：矩形框 [x, y, width, height]（图像坐标）\n- model_type：交互模型名称，留空使用当前选中的交互模型\n- 返回 service 结果 dict（status=success 时 annotations[0] 为新标注）",
+            description="使用交互式分割模型根据矩形框预测掩码（用户口语常说：把框住的区域抠出来、抠图、单独提取出来）。\n- image_path：图片路径\n- bbox：矩形框 [x, y, width, height]（图像坐标）\n- model_type：交互模型名称，留空使用当前选中的交互模型\n- 返回 service 结果 dict（status=success 时 annotations[0] 为新标注）",
             category="标注", params={"image_path": "str", "bbox": "list", "model_type": "str"}, scope="agent")
     def predict_mask_with_bbox(self, image_path="", bbox=None, model_type=None):
         """根据 bbox 预测掩码。返回 service 结果 dict。"""
@@ -2737,9 +2942,12 @@ class ManualAnnotationService:
         try:
             params = resolve_interactive_params(model_type, refine=False, img_size=1024)
             results = interactive_predict(img, bboxes=[list(box)], **params)
-            if not results or results[0].masks is None:
+            masks_value = results[0].payload.get("masks") if results else None
+            if masks_value is None:
                 return None
-            masks = results[0].masks.data.cpu().numpy()
+            if hasattr(masks_value, "detach"):
+                masks_value = masks_value.detach().cpu().numpy()
+            masks = np.asarray(masks_value)
             if masks.ndim != 3 or len(masks) == 0:
                 return None
             m = masks[0]
@@ -3039,13 +3247,15 @@ class ManualAnnotationService:
         empty_files = []      # 文件存在且可解析，但里面没有标注
         for d in search_dirs:
             if is_non_project_mode:
-                files_to_check = (
-                    [os.path.join(d, f"{base_name}.txt"), os.path.join(d, f"{base_name}.json"), os.path.join(d, coco_filename)]
-                    if fmt in ("yolo", "yoloseg", "yoloobb") else
-                    [os.path.join(d, coco_filename), os.path.join(d, f"{base_name}.json"), os.path.join(d, f"{base_name}.txt")]
-                    if fmt == "coco" else
-                    [os.path.join(d, f"{base_name}.json"), os.path.join(d, f"{base_name}.txt"), os.path.join(d, coco_filename)]
-                )
+                # 读写必须共用同一份路径约定（审计 D35）：候选先由写入端同一函数生成，
+                # 因此会包含格式声明的子目录（labelme→annotations/、yolo→labels/ 等），
+                # 再补上旧版本可能留在目录根的三种文件名。
+                files_to_check = list(self._annotation_output_candidates(fmt, d, base_name))
+                for extra in (os.path.join(d, f"{base_name}.txt"),
+                              os.path.join(d, f"{base_name}.json"),
+                              os.path.join(d, coco_filename)):
+                    if extra not in files_to_check:
+                        files_to_check.append(extra)
                 for file_path in files_to_check:
                     if os.path.exists(file_path):
                         try:
@@ -3056,10 +3266,13 @@ class ManualAnnotationService:
                             # 文件存在但装载抛错：这是**错误**，必须与"还没有标注文件"区分
                             load_failed.append("%s (%s: %s)" % (file_path, type(exc).__name__, exc))
                             continue
-                        if result.get("annotations"):
+                        if self._result_has_annotation_payload(result):
                             fmt_type = 'coco' if os.path.basename(file_path) == coco_filename else (
                                 self.detect_yolo_format(file_path) if ext == '.txt' else 'labelme')
-                            return {'status': 'success', 'annotations': result["annotations"], 'source_file_type': fmt_type}
+                            return {'status': 'success',
+                                    'annotations': result.get("annotations") or [],
+                                    'source_file_type': fmt_type,
+                                    'image_meta': self._result_image_meta(result)}
                         empty_files.append(file_path)
             else:
                 labelme_path = os.path.join(d, f"{base_name}.json")
@@ -3069,8 +3282,11 @@ class ManualAnnotationService:
                     except Exception as exc:
                         load_failed.append("%s (%s: %s)" % (labelme_path, type(exc).__name__, exc))
                         continue
-                    if result.get("annotations"):
-                        return {'status': 'success', 'annotations': result["annotations"], 'source_file_type': 'labelme'}
+                    if self._result_has_annotation_payload(result):
+                        return {'status': 'success',
+                                'annotations': result.get("annotations") or [],
+                                'source_file_type': 'labelme',
+                                'image_meta': self._result_image_meta(result)}
                     empty_files.append(labelme_path)
         if load_failed:
             # 必须与"这张图还没有标注文件"（下面的 'empty'）区分开：界面据此**禁止保存**，
@@ -3095,6 +3311,18 @@ class ManualAnnotationService:
 
     # ====== 区域: 格式检测 & 目录扫描 ======
     # 原 annotation_io: detect_yolo_format / detect_coco_task_type / auto_detect_format
+
+    def _yolo_mode_for_format(self, fmt):
+        """YOLO 系列格式的保存模式（det/seg/obb），由格式所属任务的形状类型推导。"""
+        from core.common.task_registry import task_registry
+        task_id = export_dispatcher.task_for_format(fmt) or ""
+        task = task_registry.get(task_id) if task_id else None
+        kinds = set(getattr(task, "shape_kinds", []) or [])
+        if "rotation" in kinds:
+            return "obb"
+        if {"polygon", "mask"} & kinds:
+            return "seg"
+        return "det"
 
     def detect_yolo_format(self, file_path):
         try:
@@ -3128,14 +3356,11 @@ class ManualAnnotationService:
 
     def auto_detect_format(self, dir_path):
         import glob
+        from core.backend.formats.registry import format_registry
+        from core.common.task_registry import task_registry
         format_patterns = [
-            ("coco", "coco_annotations", "*_annotations.coco.json"),
-            ("labelme", "annotations", "*.json"),
-            ("yoloseg", "labels", "*.txt"),
-            ("yolo", "labels", "*.txt"),
-            ("yoloobb", "labels", "*.txt"),
-            ("voc", "voc_annotations", "*.xml"),
-            ("mask", "masks", "*.png"),
+            (item["format"], item["subdir"], item["glob"])
+            for item in format_registry.scan_patterns()
         ]
         detected_format = None
         detected_categories = []
@@ -3159,13 +3384,19 @@ class ManualAnnotationService:
                             pass
                     if not is_labelme:
                         continue
-                    detected_format, detected_task_type = "labelme", 'seg'
-                elif fmt in ("yoloseg", "yolo", "yoloobb"):
+                    detected_format = "labelme"
+                    detected_task_type = task_registry.default_task_id()
+                elif export_dispatcher.format_family(fmt) == "yolo":
                     detected_format = self.detect_yolo_format(files[0])
-                    detected_task_type = {'yoloobb': 'obb', 'yoloseg': 'seg'}.get(detected_format, 'det')
+                    detected_task_type = (export_dispatcher.task_for_format(detected_format)
+                                          or task_registry.default_task_id())
                 else:
                     detected_format = fmt
-                    detected_task_type = 'seg' if fmt == "mask" else ('det' if fmt == "voc" else self.detect_coco_task_type(files[0]))
+                    if fmt == "coco":
+                        detected_task_type = self.detect_coco_task_type(files[0])
+                    else:
+                        detected_task_type = (export_dispatcher.task_for_format(fmt)
+                                              or task_registry.default_task_id())
                 try:
                     from core.backend.formats.factory import scan_categories
                     categories = scan_categories(dir_path, detected_format)
@@ -3224,6 +3455,15 @@ class ManualAnnotationService:
         if mask is not None:
             ann['mask'] = mask
         return ann
+
+    def build_annotation_from_point(self, point, label, shape_type='point'):
+        """单个关键点标注（labelme 约定：points=[[x, y]]，bbox 为退化框）。"""
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError, IndexError):
+            x, y = 0.0, 0.0
+        return {'bbox': [x, y, 0.0, 0.0], 'points': [[x, y]],
+                'label': label, 'shape_type': shape_type}
 
     def build_annotation_from_polygon(self, polygons, label, shape_type='polygon', image_path=None):
         data = polygons[0] if isinstance(polygons[0], list) else polygons
@@ -3326,7 +3566,7 @@ class ManualAnnotationService:
 
     @action("manual.get_state", read_only=True,
             description="获取手动标注服务当前状态：图片总数、当前图片索引/路径、图片尺寸、当前标注摘要（类别与坐标）、筛选条件、类别列表、当前类别、任务模式、数据集划分等。",
-            category="导航", scope="agent")
+            category="标注", scope="agent")
     def get_state(self):
         """返回手动标注服务的当前状态 dict。"""
         # 单一事实源补充：项目切换后（页面不可见时）界面不会自动装载首图标注，
@@ -3402,7 +3642,7 @@ class ManualAnnotationService:
 
     @action("manual.open_directory",
             description="打开图片目录作为当前工作目录。\n- dir_path：项目目录或普通图片目录的路径\n- 自动扫描目录中的图片（jpg/png/jpeg/bmp 等）并设置当前目录\n- 返回 {status, image_count, image_files}",
-            category="导航", params={"dir_path": "str"}, scope="agent")
+            category="标注", params={"dir_path": "str"}, scope="agent")
     def open_directory(self, dir_path=""):
         """扫描并加载目录图片，作为 AI 手动标注的工作集。"""
         if not dir_path:
@@ -3416,7 +3656,7 @@ class ManualAnnotationService:
 
     @action("manual.select_image",
             description="跳转到指定索引的图片并设置当前图片。\n- image_index：从0开始的图片索引\n- 图片须先通过 manual.open_directory 加载\n- 返回 {status, image_path, image_index, split}",
-            category="导航", params={"image_index": "int"}, scope="agent")
+            category="标注", params={"image_index": "int"}, scope="agent")
     def select_image(self, image_index=None, **kwargs):
         """设置当前图片索引，返回该图片路径与推断的数据集划分。"""
         # 参数名宽容：LLM 有时把 image_index 写成 index/idx（schema 外字段会被 registry 过滤，
@@ -3508,7 +3748,7 @@ class ManualAnnotationService:
 
     @action("manual.navigate",
             description="按方向切换当前图片。\n- direction：1=下一张，-1=上一张\n- 已在边界时返回 noop\n- 返回 {status, image_path, image_index}。",
-            category="导航", params={"direction": "int"}, scope="agent")
+            category="标注", params={"direction": "int"}, scope="agent")
     def navigate(self, direction: int = 1):
         try:
             direction = int(direction)

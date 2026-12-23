@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """ImageSession — 标注界面的**唯一**图像/标注状态所有者。
 
 为什么需要它（审计 W1/W2、D2/D3/D8 的共同根因）：同一件事原本有三份状态 ——
@@ -29,6 +29,7 @@
 都是**只读 property**：任何"我直接赋值一份自己的副本"的代码都会立刻
 `AttributeError`，而不是留下第二份真值。
 """
+import copy
 import os
 
 from PySide6.QtCore import QObject, QSize, Signal
@@ -67,6 +68,9 @@ class ImageSession(QObject):
         self._hidden_indices = set()
         self._secondary_annotations = []
         self._secondary_annotation_map = {}
+        # 整图级标注（分类标签、图像描述等）与图形标注同生命周期，
+        # 统一存放在会话中，避免保存时从界面另取一份不一致的副本。
+        self._image_meta = self._normalize_image_meta()
 
     # ------------------------------------------------------------------ 读
 
@@ -83,6 +87,44 @@ class ImageSession(QObject):
     def annotations(self):
         """当前图的标注列表（可变对象，就地编辑由上层负责发通知）。"""
         return self._annotations
+
+    @staticmethod
+    def _normalize_image_meta(image_meta=None, flags=None, description=None):
+        """规整整图级标注：固定为 ``{"flags": dict, "description": str}``。"""
+        meta = image_meta if isinstance(image_meta, dict) else {}
+        raw_flags = meta.get("flags", flags)
+        clean_flags = {}
+        if isinstance(raw_flags, dict):
+            for key, value in raw_flags.items():
+                name = str(key).strip()
+                if not name or value is None:
+                    continue
+                if isinstance(value, str) and not value.strip():
+                    continue
+                if isinstance(value, (list, dict)) and not value:
+                    continue
+                clean_flags[name] = copy.deepcopy(value)
+        raw_desc = meta.get("description", description)
+        if raw_desc is None:
+            desc = ""
+        elif isinstance(raw_desc, str):
+            desc = raw_desc.strip()
+        else:
+            desc = str(raw_desc).strip()
+        return {"flags": clean_flags, "description": desc}
+
+    @property
+    def image_meta(self):
+        """当前图的整图级标注（副本，改写必须走 set_image_meta）。"""
+        return copy.deepcopy(self._image_meta)
+
+    @property
+    def image_flags(self):
+        return copy.deepcopy(self._image_meta.get("flags") or {})
+
+    @property
+    def image_description(self):
+        return str(self._image_meta.get("description") or "")
 
     @property
     def image(self):
@@ -160,6 +202,7 @@ class ImageSession(QObject):
         self._hidden_indices = set()
         self._secondary_annotations = []
         self._secondary_annotation_map = {}
+        self._image_meta = self._normalize_image_meta()
 
     @property
     def is_annotations_loaded(self):
@@ -240,7 +283,7 @@ class ImageSession(QObject):
         return True
 
     def set_annotations(self, annotations, for_path=None, expected_generation=None,
-                        loaded=True):
+                        loaded=True, image_meta=None):
         """整体替换标注集合。任一校验不过则**拒绝**并返回 False。
 
         `for_path` 用来拦住"把 A 图的标注装进 B 图的当前状态"——这正是审计里
@@ -255,7 +298,25 @@ class ImageSession(QObject):
                   f"current={self._path}")
             return False
         self._annotations = annotations if annotations is not None else []
+        if image_meta is not None:
+            self._image_meta = self._normalize_image_meta(image_meta)
         self._annotations_loaded = bool(loaded)
+        self.annotations_changed.emit()
+        return True
+
+    def set_image_meta(self, image_meta=None, flags=None, description=None,
+                       for_path=None, expected_generation=None):
+        """整体替换当前图的整图级标注。校验失败返回 False。"""
+        if expected_generation is not None and expected_generation != self._generation:
+            return False
+        if for_path is not None and not self.belongs_to_current(for_path):
+            return False
+        merged = dict(image_meta) if isinstance(image_meta, dict) else {}
+        if flags is not None:
+            merged["flags"] = flags
+        if description is not None:
+            merged["description"] = description
+        self._image_meta = self._normalize_image_meta(merged)
         self.annotations_changed.emit()
         return True
 
@@ -272,6 +333,7 @@ class ImageSession(QObject):
         self._generation += 1
         self._path = None
         self._annotations = []
+        self._image_meta = self._normalize_image_meta()
         self._annotations_loaded = True
         self.clear_edit_state()
         self._discard_pixels()
@@ -293,6 +355,8 @@ class ImageSession(QObject):
             "committed_generation": self._committed_generation,
             "is_committed": self.is_committed,
             "annotation_count": len(self._annotations),
+            "image_flags": copy.deepcopy(self._image_meta.get("flags") or {}),
+            "image_description": self.image_description,
         }
 
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """
 IntentAgent — 意图分析子 Agent（LLM 驱动）
 
@@ -103,6 +103,28 @@ class IntentAgent(QObject):
             self._enabled = bool(settings.get("intent_analysis_enabled", True))
         except Exception:
             self._enabled = True
+
+        # 关闭排空：IntentAgentWorker 是 QThread，退出期若仍在跑 LLM 请求，
+        # Qt 会 qFatal("QThread: Destroyed while thread is still running")。
+        try:
+            from core.lifecycle import register_drainable
+            register_drainable("agent.intent", self)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[IntentAgent] 登记关闭排空失败: {exc}")
+
+    def drain(self, timeout_ms: int = 5000) -> bool:
+        """Drainable 契约：等待意图分析线程退出（关闭路径调用）。
+
+        返回 True 表示线程已停止（或本就不在跑）。超时不阻塞关闭，
+        由 ShutdownCoordinator 记入未排空清单。
+        """
+        worker = self._worker
+        if worker is None or not worker.isRunning():
+            return True
+        try:
+            return bool(worker.wait(max(1, int(timeout_ms))))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _load_cooldown(self) -> float:
         """从配置读取意图分析最小间隔（秒），默认 30 秒"""
@@ -220,6 +242,12 @@ class IntentAgent(QObject):
         if prompt is None:
             return
 
+        # 上一次分析还在跑：直接放弃本次。
+        # 覆盖 self._worker 会让旧线程的 finished/error 仍连在同一个槽上，
+        # 过期结果回来时写进新状态（用户看到建议乱跳）；更糟的是旧 worker
+        # 失去 Python 侧唯一引用，QThread 析构时线程仍在跑 → qFatal 直接闪退。
+        if self._worker is not None and self._worker.isRunning():
+            return
         self._worker = IntentAgentWorker(llm, prompt, self)
         self._worker.finished.connect(self._on_analysis_finished)
         self._worker.error.connect(self._on_analysis_error)
@@ -242,6 +270,8 @@ class IntentAgent(QObject):
 
     def _on_analysis_finished(self, result: dict):
         """LLM 分析完成（关闭状态忽略过期结果，避免覆盖"已关闭"UI）"""
+        if self.sender() is not self._worker:
+            return
         if not self.is_enabled():
             return
         self._last_analysis = result
@@ -249,6 +279,8 @@ class IntentAgent(QObject):
 
     def _on_analysis_error(self, error: str):
         """LLM 分析失败（关闭状态忽略过期错误）"""
+        if self.sender() is not self._worker:
+            return
         if not self.is_enabled():
             return
         print(f"[IntentAgent] LLM 分析失败: {error}")

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 """推理 provider 抽象（packaging-plan.md P6）
 
 - InferenceProvider：本地 / 云端推理的统一接口，方法契约与
