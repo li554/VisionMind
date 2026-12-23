@@ -270,6 +270,11 @@ class MainWindow(FramelessWindow):
         # Agent 忙时选择的模型/提供商：先记下，等当前任务结束再真正重建 Agent
         # （旧实现直接 return，配置虽已改但正在跑的 LLM 仍是旧模型 → 「切换无效」）
         self._ai_pending_model = None  # (provider_id, model)
+        # 模型热切换：后台构造 LLM，完成前不阻塞 UI；期间发送的消息排队等切换完成
+        self._ai_model_switch_inflight = False
+        self._ai_model_switch_gen = 0
+        self._ai_model_switch_prev = None  # (provider_id, model)
+        self._pending_ai_send = None
         self._pending_tool_blocks: dict = {}  # 工具名 -> 未回结果的工具块队列
 
     def closeEvent(self, event):
@@ -382,6 +387,19 @@ class MainWindow(FramelessWindow):
         self._ai_agent.tool_result.connect(self._on_ai_tool_result)
         self._ai_agent.token_received.connect(self._on_ai_token)
         self._ai_agent.stopped.connect(self._on_ai_stopped)
+        # 模型热切换结果必须投递回主线程再改 Agent/界面状态
+        self._ai_agent.model_switch_ready.connect(
+            self._on_ai_model_switch_ready,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._ai_agent.model_switch_failed.connect(
+            self._on_ai_model_switch_failed,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._ai_agent.model_switch_finished.connect(
+            self._on_ai_model_switch_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
         # 上下文压缩报告（手动 /compact 或阈值自动触发）→ 以可展开工具卡片展示
         self._ai_agent.compression_report.connect(self._on_compression_report)
         # bash 解锁审批卡:工作线程的申请跨线程投递到侧栏 UI
@@ -831,11 +849,14 @@ class MainWindow(FramelessWindow):
     def _on_sidebar_model_selected(self, provider_id: str, model: str):
         """对话框模型下拉切换（跨提供商即时生效）：重建 Agent 并更新激活配置。"""
         from core.common.ai_providers import (
-            get_provider, set_active_provider, update_provider,
+            get_active_provider, get_provider, set_active_provider, update_provider,
         )
         p = get_provider(provider_id)
         if p is None:
             return
+        previous = get_active_provider()
+        prev_pid = previous.get("id", "")
+        prev_model = previous.get("default_model", "")
         set_active_provider(provider_id)
         update_provider(provider_id, default_model=model)
         # 先立刻回显到徽标：后面的无 Key / 忙碌分支会提前 return，
@@ -843,6 +864,9 @@ class MainWindow(FramelessWindow):
         if model:
             self._ai_sidebar.set_model(model)
         if not p.get("api_key"):
+            self._ai_agent.cancel_model_switches()
+            self._ai_model_switch_inflight = False
+            self._flush_pending_ai_send()
             self._ai_sidebar.add_message(
                 "system", f"提供商「{p.get('name', provider_id)}」未配置 API Key，"
                           f"请先在系统配置中填写。"
@@ -855,15 +879,80 @@ class MainWindow(FramelessWindow):
             )
             return
         base_url = p.get("base_url", "https://api.deepseek.com")
+        api_key = p.get("api_key", "")
+        if self._ai_agent.is_ready():
+            # 后台构造新 LLM，完成后投递回主线程热替换；不重建工具/提示词/历史。
+            generation = self._ai_agent.request_model_switch(
+                api_key, base_url, model
+            )
+            if generation:
+                self._ai_model_switch_gen = generation
+                self._ai_model_switch_inflight = True
+                self._ai_model_switch_prev = (prev_pid, prev_model)
+                return
         try:
             self._ai_agent.initialize(
-                p.get("api_key", ""), base_url, model, main_window=self,
+                api_key, base_url, model, main_window=self,
             )
         except Exception as e:  # noqa: BLE001 - 同上：切换失败不能崩 UI
             self._report_ai_init_error(e, base_url)
             return
         self._ai_sidebar.set_model(model)
         print(f"[MainWindow] 已切换提供商「{p.get('name')}」/ 模型 {model}")
+
+    @Slot(int, object)
+    def _on_ai_model_switch_ready(self, generation: int, llm: object):
+        """后台 LLM 构造完成（主线程槽）：校验代次并热替换当前 Agent。"""
+        if generation != self._ai_model_switch_gen:
+            return
+        applied = self._ai_agent.apply_model_switch(generation, llm)
+        if not applied and not self._ai_agent.has_pending_model_switch():
+            self._ai_model_switch_inflight = False
+            self._flush_pending_ai_send()
+
+    @Slot(int, str)
+    def _on_ai_model_switch_finished(self, generation: int, model: str):
+        """新 LLM 已实际生效：徽标对齐、排空切换期间输入的消息。"""
+        if generation != self._ai_model_switch_gen:
+            return
+        self._ai_model_switch_inflight = False
+        self._ai_model_switch_prev = None
+        self._ai_sidebar.set_model(model)
+        print(f"[MainWindow] 已热切换模型 {model}（{generation}）")
+        self._flush_pending_ai_send()
+
+    @Slot(int, str)
+    def _on_ai_model_switch_failed(self, generation: int, error: str):
+        """后台构造失败：回滚选中的提供商/模型并提示，保留原 LLM。"""
+        if generation != self._ai_model_switch_gen:
+            return
+        self._ai_model_switch_inflight = False
+        previous = self._ai_model_switch_prev
+        self._ai_model_switch_prev = None
+        if previous:
+            prev_pid, prev_model = previous
+            try:
+                from core.common.ai_providers import (
+                    set_active_provider, update_provider,
+                )
+                if prev_pid:
+                    set_active_provider(prev_pid)
+                    if prev_model:
+                        update_provider(prev_pid, default_model=prev_model)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[MainWindow] 回滚模型选择失败: {exc}")
+        self._sync_sidebar_model_badge()
+        print(f"[MainWindow] 模型切换失败（保留原模型）: {error}")
+        self._ai_sidebar.add_message("system", f"模型切换失败：{error}")
+        self._flush_pending_ai_send()
+
+    def _flush_pending_ai_send(self):
+        """模型切换结束后，自动发送切换期间输入并排队的消息。"""
+        text = self._pending_ai_send
+        if text is None:
+            return
+        self._pending_ai_send = None
+        QTimer.singleShot(0, lambda payload=text: self._on_ai_message_sent(payload))
 
     def _apply_pending_model_switch(self):
         """任务结束后补做等待中的模型切换（见 _on_sidebar_model_selected）。"""
@@ -888,6 +977,15 @@ class MainWindow(FramelessWindow):
     @Slot(object)
     def _on_ai_message_sent(self, text: object):
         """用户在 AI 侧栏发送消息（支持 /plan、/compact 指令）"""
+        if self._ai_model_switch_inflight:
+            # 切换通常只需几百毫秒：先排队，避免消息误发给旧模型
+            if self._pending_ai_send is None:
+                self._pending_ai_send = text
+            elif isinstance(self._pending_ai_send, str) and isinstance(text, str):
+                self._pending_ai_send += "\n" + text
+            else:
+                self._pending_ai_send = text
+            return
         print(f"[用户] {text}")
         self._pending_tool_blocks.clear()
 

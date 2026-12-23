@@ -233,29 +233,15 @@ def main():
     # 插件目录在只读资源根（打包态为 <install>\app\plugins）；
     # plugins.json（启停状态）是可写配置：开发态为 core/plugins.json，
     # 打包态为 userdata/config/core/plugins.json（首次从模板复制）。
-    from core.common.app_paths import resource_root, userdata_root, user_config_path
-    # 插件统一放在 plugins/：内置插件与用户安装的 .vm 插件同目录，
-    # 靠 core/plugins.json 的 _sources 标记区分（source=user 才可卸载）。
+    from core.common.app_paths import resource_root, user_config_path, user_plugins_dir
+    # 内置插件随程序放在 plugins/；用户安装的插件独立放用户目录，程序更新
+    # 只替换内置目录时不会覆盖或删除用户插件。插件启停/来源仍记录在
+    # plugins.json（按插件 id 合并两个目录的扫描结果）。
     plugins_dir = os.path.join(resource_root(), "plugins")
-    legacy_user_plugins = os.path.join(userdata_root(), "plugins_user")
-    if os.path.isdir(legacy_user_plugins):
-        import shutil
-        for _name in sorted(os.listdir(legacy_user_plugins)):
-            _src = os.path.join(legacy_user_plugins, _name)
-            _dst = os.path.join(plugins_dir, _name)
-            if os.path.isdir(_src) and not os.path.exists(_dst):
-                try:
-                    shutil.move(_src, _dst)
-                    print(f"[PluginManager] 已把旧目录插件 {_name} 迁移到 {plugins_dir}")
-                except OSError as exc:
-                    print(f"[PluginManager] 迁移旧插件 {_name} 失败: {exc}")
-        try:
-            os.rmdir(legacy_user_plugins)
-        except OSError:
-            pass
+    user_plugins = user_plugins_dir()
     config_path = user_config_path(os.path.join("core", "plugins.json"))
 
-    pm = PluginManager([plugins_dir], config_path, context)
+    pm = PluginManager([plugins_dir, user_plugins], config_path, context)
     pm.load_config()       # 读 core/plugins.json
     pm.discover_plugins()  # 扫描 plugins/ 目录
 
@@ -398,9 +384,18 @@ def main():
     if not test_config:
         from core.common import first_run
         if first_run.is_first_run():
-            from PySide6.QtCore import QTimer as _QTimer
-            print("[FirstRun] 检测到首启动，500ms 后弹出首启动向导")
-            _QTimer.singleShot(500, lambda: _show_first_run_wizard(main_window))
+            if first_run.has_existing_user_data():
+                # 老用户/升级用户：状态标记缺失不代表首次使用，补记完成且不弹向导。
+                try:
+                    first_run.mark_completed({
+                        "inference": "local", "skipped": True, "existing_user": True})
+                    print("[FirstRun] 检测到已有用户数据，跳过首次启动向导")
+                except OSError as _exc:
+                    print(f"[FirstRun] 已有用户数据，但写入完成标记失败（忽略）: {_exc}")
+            else:
+                from PySide6.QtCore import QTimer as _QTimer
+                print("[FirstRun] 检测到首启动，500ms 后弹出首启动向导")
+                _QTimer.singleShot(500, lambda: _show_first_run_wizard(main_window))
 
     # 7. 自动化测试模式
     if test_config:

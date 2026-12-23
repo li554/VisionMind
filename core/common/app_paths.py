@@ -131,12 +131,61 @@ def _user_home() -> str:
     return os.path.abspath(os.path.expanduser("~"))
 
 
-def user_outputs_root() -> str:
-    """读取 core.json 中用户设置的「项目根目录」outputs_root（未配置/损坏时返回 ""）。
+def user_settings_path() -> str:
+    """用户修改的配置覆盖文件：用户主目录下的 ``.vm-settings.json``。
 
-    以文件已存在为前提，读取路径解析阶段不创建/复制任何文件（不产生副作用）；
-    兼容数组 schema 与旧 key-value 两种格式。输出值为空/非字符串时视为未设置。
+    核心 ``core/core.json`` 只是随程序发布的模板，应用运行期间只读它；所有用户
+    修改都写入本文件。``VISIONMIND_SETTINGS_FILE`` 仅用于隔离测试/便携部署。
     """
+    override = _env("VISIONMIND_SETTINGS_FILE")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(_user_home(), ".vm-settings.json")
+
+
+def user_plugins_dir() -> str:
+    """用户自行安装/放置的插件目录，与程序内置的 ``plugins/`` 分离。
+
+    程序升级只替换内置目录时，这里的旧插件不会被覆盖或删除。
+    """
+    override = _env("VISIONMIND_USER_PLUGINS_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(userdata_root(), "plugins_user")
+
+
+def _read_user_settings_entries() -> list:
+    """读取 ``.vm-settings.json`` 中的条目（列表或 key-value 覆盖都归一为列表）。"""
+    path = user_settings_path()
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            loaded = json.load(f)
+    except Exception:
+        return []
+    if isinstance(loaded, dict):
+        return [{"key": k, "value": v} for k, v in loaded.items()]
+    if isinstance(loaded, list):
+        return [it for it in loaded if isinstance(it, dict) and it.get("key")]
+    return []
+
+
+def user_outputs_root() -> str:
+    """读取用户设置的「项目根目录」outputs_root（未配置/损坏时返回 ""）。
+
+    优先读取用户目录的 ``.vm-settings.json``；仅当其中没有 outputs_root 时，才
+    兼容读取旧版 ``core/core.json`` 中遗留的值（自动迁移到用户文件之前）。
+    读取阶段不创建文件；输出值为空/非字符串时视为未设置。
+    """
+    user_path = user_settings_path()
+    if os.path.isfile(user_path):
+        for item in _read_user_settings_entries():
+            if item.get("key") == "outputs_root":
+                value = item.get("value")
+                if isinstance(value, str) and value.strip():
+                    return os.path.abspath(os.path.expanduser(value.strip()))
+                return ""
     path = os.path.join(config_dir(), "core", "core.json")
     if not os.path.isfile(path):
         return ""
@@ -166,7 +215,7 @@ def projects_dir() -> str:
     """项目数据目录。
 
     优先级：VISIONMIND_PROJECTS_DIR 环境变量 >
-    core.json 的 outputs_root（设置页「项目根目录」）>
+    用户 .vm-settings.json（迁移前兼容 core.json）的 outputs_root >
     <用户主目录>/VisionMindProjects（内置默认）。
 
     仅当用户显式设置环境变量或 outputs_root 时才使用其它位置（如旧的

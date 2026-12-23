@@ -49,7 +49,8 @@ def load_models_from_plugins(plugins_dir: str,
     """按客户端同一套清单流程装载插件里的模型类型。
 
     Args:
-        plugins_dir: 插件根目录（通常就是仓库的 `plugins/`）
+        plugins_dir: 插件根目录；可用 os.pathsep 分隔多个目录（用户目录在前，
+            内置 plugins/ 在后），也可直接传目录列表
         only: 只加载这些插件 id（默认全部）
 
     Returns:
@@ -60,33 +61,42 @@ def load_models_from_plugins(plugins_dir: str,
     errors: List[str] = []
     wanted = {str(v).strip() for v in (only or []) if str(v).strip()}
 
-    for folder in iter_plugin_folders(plugins_dir):
-        plugin_id = os.path.basename(folder.rstrip("\\/"))
-        if wanted and plugin_id not in wanted:
-            continue
-        meta = read_manifest_meta(folder)
-        if meta is None:
-            errors.append("%s：plugin.json 不是合法 JSON 对象" % plugin_id)
-            continue
-        manifest, issues = parse_manifest(meta, folder, plugin_id)
-        fatal = [i for i in issues if getattr(i, "level", "error") == "error"]
-        for issue in issues:
-            if getattr(issue, "level", "error") != "error":
-                print("[server] 清单提示 %s.%s：%s"
-                      % (plugin_id, getattr(issue, "field", ""), issue.message))
-        if fatal:
-            errors.append("%s：%s" % (plugin_id, "；".join(i.message for i in fatal[:3])))
-            continue
-        try:
-            handles = contribution_registry.apply_manifest(manifest)
-        except Exception as exc:  # noqa: BLE001
-            errors.append("%s：应用清单失败（%s）" % (plugin_id, exc))
-            continue
-        applied = sorted({h.ident for h in handles if getattr(h, "kind", "") == "models"})
-        if not applied:
-            continue                # 纯界面插件，服务端没有可用模型
-        plugins.append(plugin_id)
-        models.extend(applied)
+    if isinstance(plugins_dir, (list, tuple)):
+        roots = [str(p).strip() for p in plugins_dir if str(p).strip()]
+    else:
+        roots = [p.strip() for p in str(plugins_dir or "").split(os.pathsep) if p.strip()]
+    loaded_ids = set()
+    for root in roots:
+        for folder in iter_plugin_folders(root):
+            plugin_id = os.path.basename(folder.rstrip("\\/"))
+            if plugin_id in loaded_ids:
+                continue            # 先出现的目录优先（用户插件可覆盖同名内置副本）
+            if wanted and plugin_id not in wanted:
+                continue
+            meta = read_manifest_meta(folder)
+            if meta is None:
+                errors.append("%s：plugin.json 不是合法 JSON 对象" % plugin_id)
+                continue
+            manifest, issues = parse_manifest(meta, folder, plugin_id)
+            fatal = [i for i in issues if getattr(i, "level", "error") == "error"]
+            for issue in issues:
+                if getattr(issue, "level", "error") != "error":
+                    print("[server] 清单提示 %s.%s：%s"
+                          % (plugin_id, getattr(issue, "field", ""), issue.message))
+            if fatal:
+                errors.append("%s：%s" % (plugin_id, "；".join(i.message for i in fatal[:3])))
+                continue
+            try:
+                handles = contribution_registry.apply_manifest(manifest)
+            except Exception as exc:  # noqa: BLE001
+                errors.append("%s：应用清单失败（%s）" % (plugin_id, exc))
+                continue
+            applied = sorted({h.ident for h in handles if getattr(h, "kind", "") == "models"})
+            if not applied:
+                continue                # 纯界面插件，服务端没有可用模型
+            loaded_ids.add(plugin_id)
+            plugins.append(plugin_id)
+            models.extend(applied)
 
     if plugins:
         print("[server] 插件模型装载完成：%d 个插件，%d 个类型（%s）"

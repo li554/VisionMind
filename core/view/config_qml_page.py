@@ -217,6 +217,7 @@ class ConfigBridge(QObject):
     statusChanged = Signal()
     panelChanged = Signal()   # 专用面板（项目设置 / 快捷键 / AI 提供商 / 远程服务器）的数据变了
     _localDone = Signal(bool, str)   # 本机服务端启动线程的回调（成功, 提示文本）
+    providerModelsFetched = Signal(str, str)   # (请求键, JSON: {ok,message,models})
     pendingDisableChanged = Signal()  # 需要用户确认「强制停用」的插件变了
 
     def __init__(self, page):
@@ -1177,7 +1178,7 @@ class ConfigBridge(QObject):
             self.reloadPanels()
         self.statusChanged.emit()
 
-    @Slot(str, str, str, str, str, str)
+    @Slot(str, str, str, str, str, str, result=bool)
     def saveProvider(self, pid, name, base_url, api_key, models, default_model):
         from . import config_panels as panels
         # api_key 传空串表示「不修改密钥」（界面留空即保持原值）
@@ -1187,6 +1188,49 @@ class ConfigBridge(QObject):
         if ok:
             self.reloadPanels()
         self.statusChanged.emit()
+        return bool(ok)
+
+    @Slot(str, str, str, str, 'QVariantList', str, result=bool)
+    def saveProviderModels(self, pid, name, base_url, api_key, models, default_model):
+        """逐模型列表版本：models 是 [{name, max_input_tokens, ...}]。"""
+        from . import config_panels as panels
+        key = api_key if (api_key or '').strip() else None
+        items = [dict(m) for m in (models or []) if isinstance(m, dict)]
+        ok, message = panels.save_provider(pid, name, base_url, key, items, default_model)
+        self._status = message
+        if ok:
+            self.reloadPanels()
+        self.statusChanged.emit()
+        return bool(ok)
+
+    @Slot(str, str, str)
+    def fetchModels(self, pid, base_url, api_key):
+        """后台读取 OpenAI 兼容 /models 列表；完成后发 providerModelsFetched。"""
+        import threading
+        key = (api_key or '').strip()
+        if not key and pid:
+            try:
+                from core.common import ai_providers
+                key = ai_providers.get_provider_api_key(pid)
+            except Exception:  # noqa: BLE001
+                key = ''
+        req_key = str(pid or '__new__')
+        threading.Thread(target=self._fetch_models_worker,
+                         args=(req_key, str(base_url or ''), key), daemon=True).start()
+
+    def _fetch_models_worker(self, req_key, base_url, api_key):
+        import json
+        try:
+            from core.common import ai_providers
+            ok, message, names = ai_providers.fetch_models(base_url, api_key, timeout=8.0)
+        except Exception as exc:  # noqa: BLE001
+            ok, message, names = False, '获取失败：%s' % exc, []
+        payload = json.dumps({'ok': bool(ok), 'message': str(message),
+                              'models': list(names or [])}, ensure_ascii=False)
+        try:
+            self.providerModelsFetched.emit(req_key, payload)
+        except RuntimeError:
+            pass
 
     @Slot(str)
     def deleteProvider(self, pid):
@@ -1284,6 +1328,10 @@ class ConfigBridge(QObject):
             self._save_plugin_value(plugin_id, key, final)
         else:
             settings.set(key, final)
+            if key == 'outputs_root':
+                project_service = getattr(self._page, 'project_service', None)
+                if project_service is not None and hasattr(project_service, 'set_projects_root'):
+                    project_service.set_projects_root(final)
         # 主题类改动立即广播给主窗口（与 QWidget 版一致）
         try:
             from core.common.settings import settings as _settings

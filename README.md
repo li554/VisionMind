@@ -195,7 +195,7 @@ VisionMind/
 │   ├── plugin_manager.py        # 插件管理器
 │   ├── main_window.py           # 主窗口
 │   └── main.py                  # 启动入口
-├── plugins/                     # 插件目录（内置与用户安装统一在此）
+├── plugins/                     # 随程序发布的内置插件（只读；升级时整体替换）
 │   ├── annotation/              # 手动标注
 │   ├── annotation_formats/      # 标注格式导入导出
 │   ├── dashboard/               # 项目大厅
@@ -213,10 +213,12 @@ VisionMind/
 ├── outputs/                     # 运行时输出（sessions / logs / states）
 ├── resources/                   # 资源文件（图标、主题、示例、配方）
 ├── scripts/                     # 辅助脚本（run_dialog.py / run_replay.py）
+├── plugins_user/                # 用户安装的插件（开发态，安装用户插件时按需创建；打包态位于 userdata，不随源码提交）
 └── docs/                        # 文档
 ```
 
 > 默认项目数据目录为当前用户主目录下的 `VisionMindProjects/`（如 `C:\Users\<用户名>\VisionMindProjects`），可在配置界面「项目根目录」选择，或通过环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖；旧目录 `D:\VisionMindProjects` 只读保留并提示手动迁移，不会自动搬动。
+> 用户在界面修改的配置统一保存在用户主目录的 `.vm-settings.json`；`core/core.json` 只是随版本发布的只读模板，升级覆盖模板不会丢用户配置。程序内置插件在 `plugins/`，用户自行安装的插件放在独立的用户插件目录（开发态 `plugins_user/`，打包态 `userdata/plugins_user/`），升级不会覆盖或删除。
 > 运行时输出统一在 `outputs/`：`sessions`（Agent 会话、`agent.test_action` / `agent.review` 报告、对话与回放汇总 JSON）、
 > `logs`（`crash_log_*.txt`、`mcp_core.log`）、`states`（`first_run.json`、`mcp_core.json`）。开发期临时产物放
 > `external/tmp/`（例如流程测试项目 `external/tmp/flowtests/projects`）。

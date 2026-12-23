@@ -65,6 +65,9 @@ _test_titlebar.py
 # 运行缓存（模型目录缓存等本机生成文件）
 /cache/
 
+# 用户数据目录的本地插件（开发态运行后生成，不随源码提交）
+/plugins_user/
+
 # 演示视频的 Remotion 生成工程（原始素材体积大；成品见 docs/videos/01-agent-demo.mp4）
 /docs/videos/01-agent-demo/
 

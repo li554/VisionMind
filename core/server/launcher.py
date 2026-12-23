@@ -49,9 +49,38 @@ def _log_path() -> str:
 
 
 def _core_config_path() -> str:
-    """本机那份 core.json：客户端与服务端读同一份实例表。"""
-    from core.common.app_paths import user_config_path
+    """用户配置优先；没有用户设置文件时兼容旧的 userdata/core/core.json。"""
+    from core.common.app_paths import user_config_path, user_settings_path
+    settings_path = user_settings_path()
+    if os.path.isfile(settings_path):
+        return settings_path
     return user_config_path(os.path.join("core", "core.json"))
+
+
+def _plugins_dirs_arg() -> str:
+    """服务端要扫描的插件目录：用户目录优先，内置 plugins/ 随程序分发。
+
+    目录用 ``os.pathsep`` 分隔，由服务端逐个装载。
+    """
+    from core.common.app_paths import resource_root, user_plugins_dir, userdata_root
+    roots = []
+    try:
+        user_dir = user_plugins_dir()
+        if user_dir and os.path.isdir(user_dir):
+            roots.append(user_dir)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        legacy_dir = os.path.join(userdata_root(), "plugins")
+        if os.path.isdir(legacy_dir):
+            roots.append(legacy_dir)
+    except Exception:  # noqa: BLE001
+        pass
+    builtin = os.path.join(str(resource_root()), "plugins")
+    seen = {os.path.normcase(os.path.abspath(p)) for p in roots}
+    if os.path.normcase(os.path.abspath(builtin)) not in seen:
+        roots.append(builtin)
+    return os.pathsep.join(roots)
 
 
 def _read_state() -> Dict[str, Any]:
@@ -192,7 +221,7 @@ class LocalServerController:
             sys.executable, os.path.join(root, "core", "server.py"),
             "--host", host, "--port", str(port),
             "--core-config", _core_config_path(),
-            "--plugins-dir", os.path.join(root, "plugins"),
+            "--plugins-dir", _plugins_dirs_arg(),
         ]
         env = build_service_env(root, token_env=TOKEN_ENV, token=token)
         flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW

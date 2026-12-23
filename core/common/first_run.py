@@ -30,6 +30,41 @@ def is_first_run() -> bool:
         return True
 
 
+def has_existing_user_data() -> bool:
+    """是否已有可识别的用户数据（老用户/升级用户）。
+
+    ``first_run.json`` 只是“向导是否走完”的历史标记：旧版本可能没有它，
+    开发/测试清理状态目录也会把它删掉。此时若用户已经有设置覆盖或项目，
+    再次弹出“首次启动”向导会误导用户。这里只做只读检查，不创建文件。
+    """
+    from core.common.app_paths import projects_dir, user_settings_path
+
+    try:
+        settings_file = user_settings_path()
+        if os.path.isfile(settings_file):
+            with open(settings_file, "r", encoding="utf-8-sig") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded:
+                return True
+            if isinstance(loaded, list) and any(
+                    isinstance(item, dict) and item.get("key") for item in loaded):
+                return True
+    except (OSError, ValueError):
+        pass
+
+    try:
+        root = projects_dir()
+        if os.path.isdir(root):
+            for name in os.listdir(root):
+                if name.startswith("."):
+                    continue
+                if os.path.isdir(os.path.join(root, name)):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def env_json_path() -> str:
     """安装器写入的 env.json 路径（打包态 userdata/config/env.json）。"""
     return os.path.join(config_dir(), "env.json")

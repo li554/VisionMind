@@ -17,7 +17,7 @@
     "type": "string",
     "default": "",
     "value": "",
-    "description": "项目数据根目录路径。所有项目的图片、标注、版本等数据都存放在此目录下（每个项目占一个子目录）。留空则使用当前用户主目录下的 VisionMindProjects 目录；修改后需重启程序生效。"
+    "description": "项目数据根目录路径。所有项目的图片、标注、版本等数据都存放在此目录下（每个项目占一个子目录）。留空则使用当前用户主目录下的 VisionMindProjects 目录；修改后立即生效。"
   },
   {
     "key": "example_model",

@@ -4,10 +4,11 @@
 没有服务端专属的模型表结构：
 
 * **类型** = 插件清单 `contributes.models`（`plugin_loader` 已经应用进注册表）
-* **实例** = 本地 `core.json` 里的 `custom_models.instances`（界面「添加自定义模型」写的）
+* **实例** = 用户配置文件（`~/.vm-settings.json` 的显式覆盖，兼容旧 `core.json`）
+  里的 `custom_models.instances`（界面「添加自定义模型」写的）
 * **创建** = `ModelFactory.create(model_id)`（实例优先、类型次之）
 
-`--core-config` 指向的正是本地那份 core.json；不指定时沿用本机同一份实例表。
+`--core-config` 指向用户配置文件；旧版 core.json 同样兼容。
 """
 
 from __future__ import annotations
@@ -26,19 +27,49 @@ __all__ = ["load_core_config", "available_models", "model_info", "model_ids"]
 
 
 def _rows_of(data: Any) -> List[dict]:
-    """从 core.json 的任意合法形态里取出实例数组。"""
-    if isinstance(data, dict):
-        inner = data.get("custom_models", data)
-        if isinstance(inner, dict):
-            if isinstance(inner.get("instances"), list):
-                return [r for r in inner["instances"] if isinstance(r, dict)]
-            return []               # 旧版 {role: [...]} 分组格式没有顶层实例表
-        if isinstance(inner, list):
-            return [r for r in inner if isinstance(r, dict)]
-        return []
+    """从用户配置覆盖、旧 core.json 或裸实例数组里取出实例数组。
+
+    支持三种合法形态：
+
+    * 新版 `~/.vm-settings.json`：``[{"key": "custom_models", "value": {...}}]``；
+    * 旧版 core.json：``{"custom_models": {"instances": [...]}}``；
+    * 裸实例数组：``[{"name": ..., "type": ...}]``（测试/手工导出）。
+
+    用户覆盖文件只含用户改过的键，因此不能回退去混入模板自带的旧分组配置。
+    """
+    mapping: Any
     if isinstance(data, list):
-        return [r for r in data if isinstance(r, dict)]
-    return []
+        if not data:
+            return []
+        if all(isinstance(item, dict) and "key" in item for item in data):
+            mapping = {}
+            for item in data:
+                if "value" in item:
+                    mapping[str(item["key"])] = item["value"]
+                elif "default" in item:
+                    mapping[str(item["key"])] = item["default"]
+        else:
+            return [r for r in data if isinstance(r, dict)]
+    elif isinstance(data, dict):
+        mapping = data
+    else:
+        return []
+
+    if "custom_models" in mapping:
+        inner = mapping.get("custom_models")
+    elif isinstance(mapping.get("instances"), list):
+        inner = mapping
+    else:
+        return []
+    if isinstance(inner, dict):
+        rows = inner.get("instances")
+        if not isinstance(rows, list):
+            return []               # 旧版 {role: [...]} 分组格式没有顶层实例表
+    elif isinstance(inner, list):
+        rows = inner
+    else:
+        return []
+    return [r for r in rows if isinstance(r, dict)]
 
 
 def load_core_config(path: str) -> Dict[str, Any]:
@@ -53,13 +84,13 @@ def load_core_config(path: str) -> Dict[str, Any]:
                 "message": "未指定 --core-config，沿用本机实例表"}
     if not os.path.isfile(target):
         return {"status": "error", "path": target, "count": 0,
-                "message": "core.json 不存在：%s" % target}
+                "message": "配置文件不存在：%s" % target}
     try:
         with open(target, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "path": target, "count": 0,
-                "message": "core.json 不是合法 JSON：%s" % exc}
+                "message": "配置文件不是合法 JSON：%s" % exc}
     rows = _rows_of(data)
     ok, message = instance_store.set_records(rows)   # 只替换内存，不改这份 core.json
     if not ok:

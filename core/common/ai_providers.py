@@ -7,32 +7,37 @@
       "providers": [
         {
           "id": "p123",
-          "name": "Agnes",
-          "base_url": "https://apihub.agnes-ai.com/v1/chat/completions",
-          "api_key": "sk-...",
+          "name": "示例提供商",
+          "base_url": "https://api.example.com/v1",
           "models": [
             {
-              "name": "agnes-2.0-flash",
+              "name": "example-model",
               "max_input_tokens": 16384,
               "max_output_tokens": 4096,
               "supports_image": true
             }
           ],
-          "default_model": "agnes-2.0-flash"
+          "default_model": "example-model"
         }
       ],
-      "active_provider": "p123"
+      "active_provider": "p123",
+      "legacy_migrated": true
     }
 
 每个模型是独立的配置对象（名称 / 输入上限 / 输出上限 / 是否支持图像），
 而非普通字符串。兼容旧版两个来源自动规范化：
-- 旧版 ai_api_key / ai_base_url / ai_model 单模型配置：首次访问迁移。
+- 旧版 ai_api_key / ai_base_url / ai_model 单模型配置：只在首次创建
+  `ai_providers` 时迁移一次（`legacy_migrated`）；之后删空提供商不会自动复活。
+- API Key 单独存放在 .env / 环境变量，`_resolved()` 读取时临时填入副本。
 - 旧版字符串模型列表（"models": ["a"]）：自动归一化为模型对象。
 """
 import copy
 import hashlib
+import json
 import os
 import time
+import urllib.error
+import urllib.request
 
 from core.common.config import Config
 from core.common.settings import settings
@@ -255,15 +260,20 @@ def _host_name(base_url):
 
 
 def ensure():
-    """读取 provider 数据；无提供商时从旧版单模型配置迁移，并规范化模型结构。"""
+    """读取 provider 数据；仅首次创建时从旧版单模型配置迁移，并规范化模型结构。
+
+    删除最后一个提供商后 providers 为空是用户的明确选择，不能再次用遗留的
+    ai_base_url / ai_model 造出默认提供商（否则 Agnes 等旧配置删不掉）。
+    """
     data = _get_data()
-    if data is None:
-        data = {"providers": [], "active_provider": ""}
+    fresh = data is None
+    if fresh:
+        data = {"providers": [], "active_provider": "", "legacy_migrated": False}
     changed = False
     providers = list(data.get("providers") or [])
 
-    # 尚无任何提供商时，从旧版单模型配置迁移（保留 agnes 等已有配置）
-    if not providers:
+    # 只在首次创建 ai_providers 时迁移一次；已有配置即使为空也视为已初始化
+    if fresh and not data.get("legacy_migrated"):
         api_key = settings.get("ai_api_key", "")
         base_url = settings.get("ai_base_url", DEFAULT_BASE_URL)
         model = settings.get("ai_model", DEFAULT_MODEL)
@@ -273,6 +283,11 @@ def ensure():
                 default_model=model,
             ))
             changed = True
+        data["legacy_migrated"] = True
+        changed = True
+    elif not data.get("legacy_migrated"):
+        data["legacy_migrated"] = True
+        changed = True
 
     # 明文密钥迁移到环境变量 / .env，配置内不再保留明文
     if _migrate_plaintext_keys(providers):
@@ -313,6 +328,65 @@ def ensure():
     if changed:
         _save(data)
     return data
+
+
+def fetch_models(base_url, api_key="", timeout=8.0):
+    """从 OpenAI 兼容的 /models 接口读取模型列表。
+
+    返回 (ok, message, names)。只做网络读取，不修改本地配置；界面拿到 names
+    后再让用户逐个添加/设为默认并保存。密钥为空时请求不携带 Authorization。
+    """
+    text = str(base_url or "").strip()
+    if not text:
+        return False, "请先填写 Base URL", []
+    fixed, err = normalize_base_url(text)
+    if err:
+        return False, err, []
+    text = (fixed or text).rstrip("/")
+    url = text if text.lower().endswith("/models") else text + "/models"
+    headers = {"Accept": "application/json", "User-Agent": "VisionMind/1.0"}
+    key = str(api_key or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=float(timeout or 8.0)) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = exc.read(2048).decode("utf-8", errors="replace")
+            payload = json.loads(body)
+            if isinstance(payload, dict):
+                e = payload.get("error")
+                detail = str((e.get("message") if isinstance(e, dict) else e) or payload.get("message") or "")
+        except Exception:
+            detail = ""
+        return False, "获取失败（HTTP %s）%s" % (exc.code, ("：" + detail) if detail else ""), []
+    except Exception as exc:  # noqa: BLE001 - 网络/证书/超时都转成界面可读错误
+        return False, "获取失败：%s" % exc, []
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return False, "接口返回的不是有效 JSON", []
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if isinstance(payload, dict) and items is None:
+        items = payload.get("models")
+    names = []
+    seen = set()
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                name = item.get("id") or item.get("name") or ""
+            else:
+                name = item
+            name = str(name or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    if not names:
+        return False, "接口未返回可用模型", []
+    return True, "已获取 %d 个模型" % len(names), names
 
 
 def get_providers():

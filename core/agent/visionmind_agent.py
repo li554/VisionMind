@@ -14,7 +14,7 @@ import time
 import traceback
 from typing import List, Optional
 
-from PySide6.QtCore import QObject, Signal, QThread, QCoreApplication
+from PySide6.QtCore import QObject, QTimer, Signal, QThread, QCoreApplication
 from PySide6.QtWidgets import QApplication
 
 
@@ -220,6 +220,10 @@ class VisionMindAgent(QObject):
     ask_user_requested = Signal(str, object)  # 向用户提问 (questionsJson, respond 回调)
     context_stats = Signal(str)  # 上下文用量摘要 (get_summary JSON + max)
     compression_report = Signal(str)  # 上下文压缩完成报告（手动 /compact 或阈值自动触发）
+    # 模型热切换：LLM 在后台线程构造；ready 由主窗口用 QueuedConnection 投递回主线程
+    model_switch_ready = Signal(int, object)  # (generation, llm)
+    model_switch_failed = Signal(int, str)  # (generation, error)
+    model_switch_finished = Signal(int, str)  # (generation, model)，实际生效后发出
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -237,6 +241,146 @@ class VisionMindAgent(QObject):
         self._last_response = ""  # 最近一次 Agent 完整回复（供自动化测试断言）
         self._last_error = ""  # 最近一次 worker 异常（429/网络/未捕获异常），正常结束应清空
         self._plan_mode = False  # 计划模式:仅开放只读工具,产出计划待用户审批
+        # 后台模型切换状态（generation 用于丢弃过期的并发切换）
+        self._model_switch_seq = 0
+        self._pending_llm_switch = None
+
+    def _build_llm(self, api_key: str, base_url: str, model: str, agent=None):
+        """构造 LLM 并装上多模态工具结果包装。
+
+        不触碰 Qt/界面状态，可安全地在后台线程调用（切换模型时避免阻塞 UI 线程）。
+        包装闭包通过 `_vm_agent_holder` 持有 Agent 引用；初始化阶段先创建 LLM，
+        等 Agent 构造后再把 `holder["agent"]` 填上。
+        """
+        from core.corecoder.llm import LLM
+        from core.agent.multimodal import build_image_user_message
+
+        llm = LLM(model=model, api_key=api_key, base_url=base_url)
+        agent_holder = {"agent": agent}
+
+        # 机制 B: 包装 llm.chat — 发送前扫描工具结果中的 [IMG_VIEW] 标记,
+        # 把图片注入为 user 消息(真实持久于 agent.messages 历史)。
+        def multimodal_chat(messages, tools=None, on_token=None, cancel_event=None):
+            active_agent = agent_holder["agent"]
+            if active_agent is not None:
+                pending = []
+                for m in active_agent.messages:
+                    if m.get("role") == "tool":
+                        content = m.get("content", "")
+                        if isinstance(content, str) and "[IMG_VIEW:" in content:
+                            img_msg = build_image_user_message(content)
+                            if img_msg:
+                                # 供 LLM 阅读的 tool 结果保留 [已加载图片: path],
+                                # 收敛时可据此匹配并回填结构化描述(不泄露内部标记)
+                                m["content"] = f"[已加载图片: {content[len('[IMG_VIEW:'):].rstrip(']').strip()}]"
+                                pending.append(img_msg)
+                if pending:
+                    active_agent.messages.extend(pending)
+                    messages = active_agent._full_messages()
+            return original_chat(messages, tools=tools, on_token=on_token,
+                                 cancel_event=cancel_event)
+
+        original_chat = llm.chat
+        llm.chat = multimodal_chat
+        llm._vm_agent_holder = agent_holder
+        return llm
+
+    def request_model_switch(self, api_key: str, base_url: str, model: str) -> int:
+        """后台构造新 LLM，完成后发 model_switch_ready；不重建工具/提示词/历史。
+
+        返回本次切换的 generation（0 表示 Agent 尚未初始化，需要调用 initialize）。
+        构造在后台线程进行，调用方（主窗口）用 QueuedConnection 接收结果并在主线程
+        调用 apply_model_switch 热替换。
+        """
+        if self._agent is None:
+            return 0
+        self._model_switch_seq += 1
+        generation = self._model_switch_seq
+        active_agent = self._agent
+
+        def work():
+            try:
+                llm = self._build_llm(api_key, base_url, model, agent=active_agent)
+            except Exception as exc:  # noqa: BLE001 - 转成主线程可显示的文本
+                if generation == self._model_switch_seq:
+                    try:
+                        self.model_switch_failed.emit(
+                            generation, f"{type(exc).__name__}: {exc}"
+                        )
+                    except RuntimeError:
+                        pass  # 窗口/Agent 已销毁
+                return
+            if generation != self._model_switch_seq:
+                return  # 期间又切换了更新模型，丢弃过期结果
+            try:
+                self.model_switch_ready.emit(generation, llm)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=work, name="agent-model-switch", daemon=True,
+        ).start()
+        return generation
+
+    def apply_model_switch(self, generation: int, llm) -> bool:
+        """主线程调用：把后台构造好的 LLM 热替换进现有 Agent。
+
+        Agent 忙碌时先挂起，等当前任务结束后由 _apply_pending_llm_switch 生效；
+        这样不会在一轮对话中途换模型。工具集、系统提示词、消息历史和 token 预算
+        均保持不变。
+        """
+        if generation != self._model_switch_seq or self._agent is None:
+            return False
+        if self.is_busy():
+            self._pending_llm_switch = (generation, llm)
+            return False
+        self._agent.llm = llm
+        self._message_compressor_llm = llm
+        model = str(getattr(llm, "model", "") or "")
+        print(f"[VisionMindAgent] 已热切换模型: {model}")
+        self.model_switch_finished.emit(generation, model)
+        return True
+
+    def has_pending_model_switch(self) -> bool:
+        return self._pending_llm_switch is not None
+
+    def cancel_model_switches(self) -> None:
+        """作废所有在途/挂起的模型切换（例如切到未配置 Key 的提供商）。"""
+        self._model_switch_seq += 1
+        self._pending_llm_switch = None
+
+    def _apply_pending_llm_switch(self) -> bool:
+        pending = self._pending_llm_switch
+        if not pending:
+            return False
+        generation, llm = pending
+        if generation != self._model_switch_seq or self._agent is None:
+            self._pending_llm_switch = None
+            return False
+        if self.is_busy():
+            return False
+        self._pending_llm_switch = None
+        self._agent.llm = llm
+        self._message_compressor_llm = llm
+        model = str(getattr(llm, "model", "") or "")
+        print(f"[VisionMindAgent] 已热切换模型: {model}")
+        self.model_switch_finished.emit(generation, model)
+        return True
+
+    def _retry_apply_pending_llm_switch(self, attempts: int = 10) -> bool:
+        """worker 发出结束信号时 QThread 可能尚未完全退出（isRunning 仍为真）。
+
+        短延迟重试几次，等线程真正结束后再应用挂起的 LLM 切换，避免切换永久挂起。
+        """
+        if self._pending_llm_switch is None:
+            return False
+        if self._apply_pending_llm_switch():
+            return True
+        if attempts > 0 and self._pending_llm_switch is not None:
+            QTimer.singleShot(
+                20, lambda left=attempts - 1: self._retry_apply_pending_llm_switch(left)
+            )
+        return False
 
     def initialize(self, api_key: str, base_url: str, model: str, main_window=None,
                    exclude_core_tools: Optional[List[str]] = None):
@@ -250,42 +394,17 @@ class VisionMindAgent(QObject):
             main_window: MainWindow 实例（用于动态 tool 管理）
             exclude_core_tools: 需要从核心工具集剔除的工具名列表（benchmark 禁用 search_tools 用）
         """
-        from core.corecoder import Agent, LLM
+        from core.corecoder import Agent
         from core.corecoder.tools import ALL_TOOLS
         from core.agent.dynamic_tool_manager import DynamicToolManager
         from core.agent.tools.get_state import GetStateTool
         from core.agent.token_budget import TokenBudgetManager
 
-        llm = LLM(model=model, api_key=api_key, base_url=base_url)
-
-        # 机制 B: 包装 llm.chat — 发送前扫描工具结果中的 [IMG_VIEW] 标记,
-        # 把图片注入为 user 消息(真实持久于 agent.messages 历史)。
-        from core.agent.multimodal import build_image_user_message
-        agent_holder = {"agent": None}
-
-        def multimodal_chat(messages, tools=None, on_token=None, cancel_event=None):
-            agent = agent_holder["agent"]
-            if agent is not None:
-                pending = []
-                for m in agent.messages:
-                    if m.get("role") == "tool":
-                        content = m.get("content", "")
-                        if isinstance(content, str) and "[IMG_VIEW:" in content:
-                            img_msg = build_image_user_message(content)
-                            if img_msg:
-                                # 供 LLM 阅读的 tool 结果保留 [已加载图片: path],
-                                # 收敛时可据此匹配并回填结构化描述(不泄露内部标记)
-                                m["content"] = f"[已加载图片: {content[len('[IMG_VIEW:'):].rstrip(']').strip()}]"
-                                pending.append(img_msg)
-                if pending:
-                    agent.messages.extend(pending)
-                    messages = agent._full_messages()
-            result = original_chat(messages, tools=tools, on_token=on_token,
-                                   cancel_event=cancel_event)
-            return result
-
-        original_chat = llm.chat
-        llm.chat = multimodal_chat
+        # 任何在途的旧模型切换都作废；初始化完成后使用本次配置
+        self._model_switch_seq += 1
+        self._pending_llm_switch = None
+        llm = self._build_llm(api_key, base_url, model)
+        agent_holder = llm._vm_agent_holder
 
         self._main_window = main_window
 
@@ -840,11 +959,12 @@ class VisionMindAgent(QObject):
         self._worker.tool_called.connect(self._on_tool_called)
         self._worker.tool_result.connect(self._on_tool_result)
         self._worker.token_received.connect(self.token_received.emit)
-        self._worker.stopped.connect(self.stopped.emit)
+        self._worker.stopped.connect(self._on_worker_stopped)
         self._worker.start()
 
     def _on_worker_finished(self, result: str):
         """worker 正常完成：记录最近回复并转发响应信号"""
+        self._retry_apply_pending_llm_switch()
         self._last_response = result
         self._last_error = ""
         self._push_context_stats()
@@ -852,9 +972,14 @@ class VisionMindAgent(QObject):
 
     def _on_worker_error(self, error_msg: str):
         """worker 异常结束（429/网络/未捕获异常）：记录错误，供自测/验收判定失败。"""
+        self._retry_apply_pending_llm_switch()
         self._last_error = error_msg or "unknown worker error"
         self._push_context_stats()
         self.error_occurred.emit(error_msg)
+
+    def _on_worker_stopped(self):
+        self._retry_apply_pending_llm_switch()
+        self.stopped.emit()
 
     def _on_tool_result(self, tool_name: str, result: str):
         """工具结果:消息历史增长,推送上下文统计后转发"""

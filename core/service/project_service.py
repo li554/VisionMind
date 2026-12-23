@@ -40,6 +40,22 @@ class ProjectService:
         """注入事件总线，供发布 dashboard:projects_changed 等事件。"""
         self._event_bus = bus
 
+    def set_projects_root(self, root):
+        """运行时切换项目根目录：更新内存路径并通知首页等界面立即刷新。"""
+        from core.common.app_paths import default_projects_dir
+        text = str(root or "").strip()
+        new_dir = (os.path.abspath(os.path.expanduser(text))
+                   if text else default_projects_dir())
+        if os.path.normcase(new_dir) == os.path.normcase(self.base_dir):
+            return
+        self.base_dir = new_dir
+        try:
+            os.makedirs(self.base_dir, exist_ok=True)
+        except OSError as exc:
+            print(f"[ProjectService] 无法创建项目根目录 {self.base_dir}: {exc}")
+        Config.PROJECTS_DIR = self.base_dir
+        self._publish_projects_changed("root_changed", "")
+
     def _publish_projects_changed(self, project_action, project_name):
         """发布项目列表变更事件，驱动各界面自动刷新。"""
         if self._event_bus is not None:

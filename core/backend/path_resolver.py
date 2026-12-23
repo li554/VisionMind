@@ -42,6 +42,27 @@ def _load_config():
             _data = {"files": files}
         else:
             _data = full_data.get("model_paths", {})
+        # 用户设置覆盖文件（~/.vm-settings.json）优先于只读模板 core.json。
+        # 尤其是 custom_models 实例表/模型路径，运行期间只写用户文件。
+        from core.common.app_paths import user_settings_path
+        user_path = user_settings_path()
+        if os.path.normcase(os.path.abspath(user_path)) != os.path.normcase(os.path.abspath(_CONFIG_PATH)):
+            if os.path.isfile(user_path):
+                try:
+                    with open(user_path, "r", encoding="utf-8-sig") as uf:
+                        user_loaded = json.load(uf)
+                    entries = []
+                    if isinstance(user_loaded, list):
+                        entries = [it for it in user_loaded
+                                   if isinstance(it, dict) and it.get("key")]
+                    elif isinstance(user_loaded, dict):
+                        entries = [{"key": k, "value": v}
+                                   for k, v in user_loaded.items()]
+                    files = _data.setdefault("files", {})
+                    for item in entries:
+                        files[item["key"]] = item.get("value", item.get("default"))
+                except Exception as exc:
+                    print(f"[path_resolver] 加载用户设置失败: {exc}")
     except Exception as e:
         print(f"[path_resolver] 加载配置失败: {e}")
 
@@ -131,37 +152,16 @@ def get_custom_models_value() -> dict:
 
 
 def save_custom_models_value(value: dict) -> None:
-    """把 custom_models 的完整值写回 core.json（原子写，保留文件原有格式）。"""
+    """把 custom_models 的完整值写入用户设置覆盖文件（绝不改写 core.json）。"""
     _load_config()
-    path = _config_path()
-    try:
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            full_data = json.load(f)
-    except Exception:
-        full_data = {}
-
-    if isinstance(full_data, list):
-        item = None
-        for it in full_data:
-            if isinstance(it, dict) and it.get("key") == "custom_models":
-                item = it
-                break
-        if item is None:
-            item = {"key": "custom_models", "title": "自定义模型", "type": "object",
-                    "value": {"instances": []}}
-            full_data.append(item)
-        item["value"] = value
-        files = _data.setdefault("files", {})
-        files["custom_models"] = value
-    else:
-        model_paths = full_data.setdefault("model_paths", {})
-        model_paths["custom_models"] = value
-        _data["custom_models"] = value
-
-    tmp = path + ".tmp"
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(full_data, f, indent=4, ensure_ascii=False)
-    os.replace(tmp, path)
+    from core.common.settings import settings
+    settings.last_error = ""
+    settings.set("custom_models", value)
+    if settings.last_error:
+        raise RuntimeError(settings.last_error or "保存用户设置失败")
+    files = _data.setdefault("files", {})
+    files["custom_models"] = value
+    _data["custom_models"] = value
 
 
 def get_custom_models(role: str = "interactive") -> list:
@@ -253,6 +253,3 @@ def get_all_download_urls() -> Dict[str, str]:
         if isinstance(dl, dict):
             return dl
     return urls
-
-
-

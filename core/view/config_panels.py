@@ -310,11 +310,15 @@ def provider_rows():
     try:
         from core.common import ai_providers
         active = (ai_providers.get_active_provider() or {}).get('id', '')
+        # get_providers 会把环境变量/.env 中的密钥解析进副本，界面据此显示“已配置”；
+        # 直接读 ensure() 的原始条目时 api_key 恒为空，已保存密钥的卡片会误显示为未配置。
         for p in ai_providers.get_providers():
+            model_list = ai_providers.normalize_models(p.get('models') or [])
             rows.append({
                 'pid': p.get('id', ''),
                 'name': p.get('name') or p.get('id') or '',
                 'base_url': p.get('base_url') or '',
+                'model_list': model_list,
                 'models': '，'.join(ai_providers.model_names(p.get('models') or [])),
                 'default_model': p.get('default_model') or '',
                 'active': p.get('id') == active,
@@ -337,19 +341,27 @@ def save_provider(pid, name='', base_url='', api_key=None,
         from core.common import ai_providers
     except Exception as exc:  # noqa: BLE001
         return False, '提供商服务不可用：%s' % exc
-    names = _split_models(models)
+    if isinstance(models, (list, tuple)):
+        # 新界面逐个模型提交对象（名称/上下文/是否支持图片）；保留用户已有元数据
+        model_items = ai_providers.normalize_models(models)
+    else:
+        model_items = ai_providers.normalize_models(_split_models(models))
+    names = ai_providers.model_names(model_items)
     if not (name or '').strip():
         return False, '请填写名称'
     if not names:
-        return False, '请至少填写一个模型名'
+        return False, '请至少添加一个模型'
+    default = default_model if default_model in names else names[0]
     try:
         if pid:
-            ai_providers.update_provider(
+            updated = ai_providers.update_provider(
                 pid, name=name.strip(), base_url=base_url, api_key=api_key,
-                models=names, default_model=default_model or names[0])
+                models=model_items, default_model=default)
+            if updated is None:
+                return False, '保存失败：提供商不存在'
             return True, '已保存提供商：%s' % name.strip()
         created = ai_providers.add_provider(
-            name.strip(), base_url, api_key or '', names, default_model or names[0])
+            name.strip(), base_url, api_key or '', model_items, default)
         return True, '已新增提供商：%s' % (created or {}).get('name', name.strip())
     except Exception as exc:  # noqa: BLE001
         return False, '保存失败：%s' % exc
@@ -358,7 +370,8 @@ def save_provider(pid, name='', base_url='', api_key=None,
 def delete_provider(pid):
     try:
         from core.common import ai_providers
-        ai_providers.delete_provider(pid)
+        if not ai_providers.delete_provider(pid):
+            return False, '删除失败：提供商不存在'
         return True, '已删除提供商'
     except Exception as exc:  # noqa: BLE001
         return False, '删除失败：%s' % exc
@@ -367,7 +380,8 @@ def delete_provider(pid):
 def activate_provider(pid):
     try:
         from core.common import ai_providers
-        ai_providers.set_active_provider(pid)
+        if not ai_providers.set_active_provider(pid):
+            return False, '切换失败：提供商不存在'
         return True, '已切换激活提供商'
     except Exception as exc:  # noqa: BLE001
         return False, '切换失败：%s' % exc

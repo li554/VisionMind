@@ -2,7 +2,7 @@
 """启动服务端：python core/server.py。
 
 示例：
-    python core/server.py                                  # 用仓库 plugins/ 与本机 core.json
+    python core/server.py                                  # 用仓库 plugins/ 与用户配置
     VISIONMIND_REMOTE_TOKEN=secret python core/server.py --port 8931
     python core/server.py --core-config core/core.json --plugins-dir plugins
     python -m core.server.run --port 8931                  # 等价
@@ -38,7 +38,8 @@ def main(argv=None) -> int:
                         help="本地 core.json 路径（custom_models.instances 就是模型实例表）；"
                              "留空则沿用本机那份")
     parser.add_argument("--plugins-dir", default=os.environ.get("VISIONMIND_SERVER_PLUGINS_DIR", ""),
-                        help="插件目录（读取 contributes.models；默认仓库 plugins/）")
+                        help="插件目录，多个用 os.pathsep 分隔（读取 contributes.models；"
+                             "默认仓库 plugins/）")
     parser.add_argument("--host", default="127.0.0.1",
                         help="默认仅回环 127.0.0.1；监听非回环地址必须显式提供 token")
     parser.add_argument("--port", type=int, default=8931)

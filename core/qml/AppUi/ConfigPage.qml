@@ -799,13 +799,400 @@ Rectangle {
         }
     }
 
+    // 单个提供商的模型编辑器：逐条显示模型，支持手动添加一个、移除、设默认与异步获取列表。
+    component ProviderModelsEditor: ColumnLayout {
+        id: editor
+        property string keyName: ''
+        property var items: []
+        property string defaultName: ''
+        property bool fetching: false
+        property string fetchMessage: ''
+        property bool fetchOk: true
+        signal addRequested(string modelName)
+        signal removeRequested(string modelName)
+        signal setDefaultRequested(string modelName)
+        signal fetchRequested()
+
+        Layout.fillWidth: true
+        spacing: 8
+
+        function submitNewModel() {
+            var nm = addModelInput.text.trim();
+            if (nm) {
+                editor.addRequested(nm);
+                addModelInput.text = '';
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Button {
+                objectName: 'providerFetchButton_' + editor.keyName
+                variant: Button.Outline
+                size: Button.Sm
+                text: editor.fetching ? '获取中…' : '获取模型列表'
+                enabled: !editor.fetching
+                onClicked: editor.fetchRequested()
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: editor.fetchMessage.length > 0
+                text: editor.fetchMessage
+                color: editor.fetchOk ? Tokens.sub : Tokens.err
+                font.family: 'Microsoft YaHei UI'
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Text {
+            visible: editor.items.length === 0
+            text: '还没有模型，请在下方逐个添加，或点击「获取模型列表」'
+            color: Tokens.faint
+            font.family: 'Microsoft YaHei UI'
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+
+        Repeater {
+            model: editor.items
+            delegate: Rectangle {
+                id: modelRow
+                required property var modelData
+                objectName: 'providerModelRow_' + editor.keyName + '_' + modelRow.modelData.name
+                Layout.fillWidth: true
+                implicitHeight: 38
+                radius: 8
+                color: Tokens.bg
+                border.width: 1
+                border.color: Tokens.border
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    spacing: 8
+                    Text {
+                        Layout.fillWidth: true
+                        text: modelRow.modelData.name
+                        color: Tokens.text
+                        font.family: 'Consolas'
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                    }
+                    Rectangle {
+                        visible: modelRow.modelData.name === editor.defaultName
+                        Layout.preferredWidth: defaultBadge.implicitWidth + 14
+                        Layout.preferredHeight: 20
+                        radius: 10
+                        color: Tokens.okSoft
+                        Text {
+                            id: defaultBadge
+                            anchors.centerIn: parent
+                            text: '默认'
+                            color: Tokens.ok
+                            font.family: 'Microsoft YaHei UI'
+                            font.pixelSize: 10
+                        }
+                    }
+                    Button {
+                        objectName: 'providerModelDefaultButton_' + editor.keyName + '_' + modelRow.modelData.name
+                        variant: Button.Ghost
+                        size: Button.Xs
+                        text: modelRow.modelData.name === editor.defaultName ? '设为当前默认' : '设为默认'
+                        enabled: modelRow.modelData.name !== editor.defaultName
+                        onClicked: editor.setDefaultRequested(modelRow.modelData.name)
+                    }
+                    Button {
+                        objectName: 'providerModelRemoveButton_' + editor.keyName + '_' + modelRow.modelData.name
+                        variant: Button.Ghost
+                        size: Button.Xs
+                        text: '移除'
+                        onClicked: editor.removeRequested(modelRow.modelData.name)
+                    }
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Input {
+                id: addModelInput
+                objectName: 'providerAddModelInput_' + editor.keyName
+                Layout.fillWidth: true
+                Layout.maximumWidth: 360
+                placeholderText: '输入一个模型名，例如 deepseek-chat'
+                font.family: 'Consolas'
+                onAccepted: editor.submitNewModel()
+            }
+            Button {
+                objectName: 'providerAddModelButton_' + editor.keyName
+                variant: Button.Outline
+                size: Button.Sm
+                text: '添加模型'
+                onClicked: editor.submitNewModel()
+            }
+        }
+    }
+
+    // 单个 AI 提供商编辑卡：已有提供商（Repeater 内）与固定新增卡共用。
+    // 新增卡不随 bridge.providers 重载而销毁，避免编辑其他提供商时丢失未保存的草稿。
+    component ProviderEditorCard: PanelCard {
+        id: providerCard
+        property var provider: ({ pid: '', name: '', base_url: '', active: false,
+                                  has_key: false, model_list: [] })
+        property bool isNew: true
+        readonly property string providerPid: isNew ? '' : (provider.pid || '')
+        readonly property string requestKey: providerPid || '__new__'
+        property var modelItems: provider.model_list || []
+        property string defaultModel: provider.default_model || ''
+        property bool fetching: false
+        property string fetchMessage: ''
+        property bool fetchOk: true
+        objectName: isNew ? 'providerCardNew' : ('providerCard_' + providerPid)
+
+        collapsible: true
+        collapsed: isNew ? true : false
+        title: isNew ? '新增提供商' : (provider.name || '未命名提供商')
+        hint: isNew ? '保存后可在「AI 助手」里选择'
+                      : (provider.active ? '当前激活' : '')
+
+        function addModel(rawName) {
+            var nm = String(rawName || '').trim();
+            if (!nm) return;
+            for (var i = 0; i < modelItems.length; i++) {
+                if (modelItems[i].name === nm) {
+                    fetchOk = false;
+                    fetchMessage = '模型已存在：' + nm;
+                    return;
+                }
+            }
+            modelItems = modelItems.concat([{
+                name: nm, max_input_tokens: 16384,
+                max_output_tokens: 4096, supports_image: false
+            }]);
+            if (!defaultModel) defaultModel = nm;
+            fetchOk = true;
+            fetchMessage = '已添加模型：' + nm;
+        }
+
+        function removeModel(name) {
+            var kept = [];
+            for (var i = 0; i < modelItems.length; i++) {
+                if (modelItems[i].name !== name) kept.push(modelItems[i]);
+            }
+            modelItems = kept;
+            if (defaultModel === name) {
+                defaultModel = kept.length > 0 ? kept[0].name : '';
+            }
+        }
+
+        function mergeFetched(names) {
+            var list = modelItems.slice();
+            var have = {};
+            for (var i = 0; i < list.length; i++) have[list[i].name] = true;
+            var added = 0;
+            for (var j = 0; j < names.length; j++) {
+                var nm = String(names[j] || '').trim();
+                if (!nm || have[nm]) continue;
+                have[nm] = true;
+                list.push({ name: nm, max_input_tokens: 16384,
+                            max_output_tokens: 4096, supports_image: false });
+                added += 1;
+            }
+            modelItems = list;
+            if (!defaultModel && list.length > 0) defaultModel = list[0].name;
+            return added;
+        }
+
+        function requestFetchModels() {
+            fetching = true;
+            fetchOk = true;
+            fetchMessage = '正在从接口读取模型列表…';
+            bridge.fetchModels(providerPid, baseEdit.text.trim(), keyEdit.text);
+        }
+
+        Connections {
+            target: bridge
+            function onProviderModelsFetched(requestKey, payloadJson) {
+                if (requestKey !== providerCard.requestKey) return;
+                providerCard.fetching = false;
+                var res = null;
+                try {
+                    res = JSON.parse(payloadJson);
+                } catch (e) {
+                    providerCard.fetchOk = false;
+                    providerCard.fetchMessage = '获取失败：接口返回无法解析';
+                    return;
+                }
+                if (!res || !res.ok) {
+                    providerCard.fetchOk = false;
+                    providerCard.fetchMessage = (res && res.message) || '获取失败';
+                    return;
+                }
+                var added = providerCard.mergeFetched(res.models || []);
+                providerCard.fetchOk = true;
+                providerCard.fetchMessage = (res.message || '获取成功')
+                        + (added > 0 ? '，已加入 ' + added + ' 个模型，请保存' : '，没有新模型');
+            }
+        }
+
+        PanelRow {
+            label: '名称'
+            Input {
+                id: nameEdit
+                objectName: 'providerNameInput_' + providerCard.requestKey
+                Layout.preferredWidth: 400
+                text: providerCard.provider.name || ''
+                placeholderText: '例如 DeepSeek'
+            }
+        }
+
+        PanelRow {
+            label: '接口地址'
+            note: 'OpenAI 兼容的 /v1 端点'
+            Input {
+                id: baseEdit
+                objectName: 'providerBaseInput_' + providerCard.requestKey
+                Layout.preferredWidth: 400
+                text: providerCard.provider.base_url || ''
+                placeholderText: 'https://api.example.com/v1'
+                font.family: 'Consolas'
+            }
+        }
+
+        PanelRow {
+            label: 'API Key'
+            note: providerCard.isNew ? '保存后写入 .env 环境变量'
+                                    : (providerCard.provider.has_key ? '已配置，留空表示不修改' : '尚未配置')
+            Input {
+                id: keyEdit
+                objectName: 'providerKeyInput_' + providerCard.requestKey
+                Layout.preferredWidth: 400
+                echoMode: TextInput.Password
+                placeholderText: providerCard.isNew ? '输入密钥（写入 .env 环境变量）'
+                                                     : (providerCard.provider.has_key ? '留空表示保持原值' : '输入密钥')
+                font.family: 'Consolas'
+            }
+        }
+
+        Item {
+            width: parent ? parent.width : 0
+            height: modelEditor.implicitHeight + 32
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                anchors.topMargin: 16
+                anchors.bottomMargin: 16
+                spacing: 16
+                Column {
+                    Layout.preferredWidth: 260
+                    Layout.maximumWidth: 320
+                    Layout.alignment: Qt.AlignTop
+                    spacing: 4
+                    Text {
+                        text: '模型列表'
+                        color: Tokens.text
+                        font.family: 'Microsoft YaHei UI'
+                        font.pixelSize: 13
+                        font.bold: true
+                    }
+                    Text {
+                        text: '逐个添加模型，或从接口获取列表后选择默认模型并保存'
+                        color: Tokens.sub
+                        font.family: 'Microsoft YaHei UI'
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        width: parent.width
+                    }
+                }
+                ProviderModelsEditor {
+                    id: modelEditor
+                    keyName: providerCard.requestKey
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 560
+                    items: providerCard.modelItems
+                    defaultName: providerCard.defaultModel
+                    fetching: providerCard.fetching
+                    fetchMessage: providerCard.fetchMessage
+                    fetchOk: providerCard.fetchOk
+                    onAddRequested: function (name) { providerCard.addModel(name) }
+                    onRemoveRequested: function (name) { providerCard.removeModel(name) }
+                    onSetDefaultRequested: function (name) { providerCard.defaultModel = name }
+                    onFetchRequested: providerCard.requestFetchModels()
+                }
+            }
+        }
+
+        PanelRow {
+            label: '操作'
+            Item { Layout.fillWidth: true }
+            Button {
+                objectName: 'providerSaveButton_' + providerCard.requestKey
+                variant: Button.Default
+                size: Button.Sm
+                text: providerCard.isNew ? '添加' : '保存'
+                onClicked: {
+                    var ok = bridge.saveProviderModels(
+                                providerCard.providerPid, nameEdit.text, baseEdit.text,
+                                keyEdit.text, providerCard.modelItems,
+                                providerCard.defaultModel);
+                    if (ok && providerCard.isNew) {
+                        nameEdit.text = '';
+                        baseEdit.text = '';
+                        keyEdit.text = '';
+                        providerCard.modelItems = [];
+                        providerCard.defaultModel = '';
+                        providerCard.fetchMessage = '';
+                        providerCard.fetchOk = true;
+                        providerCard.collapsed = true;
+                    }
+                }
+            }
+            Button {
+                objectName: 'providerActivateButton_' + providerCard.requestKey
+                visible: !providerCard.isNew
+                variant: Button.Outline
+                size: Button.Sm
+                text: '设为当前'
+                enabled: !providerCard.provider.active
+                onClicked: bridge.activateProvider(providerCard.provider.pid)
+            }
+            Button {
+                objectName: 'providerDeleteButton_' + providerCard.requestKey
+                visible: !providerCard.isNew
+                variant: Button.Ghost
+                size: Button.Sm
+                text: '删除'
+                onClicked: bridge.deleteProvider(providerCard.providerPid)
+            }
+        }
+    }
+
     component ProvidersPanel: Flickable {
         id: provPanel
+        objectName: 'providersPanel'
         clip: true
         contentWidth: width
         contentHeight: provCol.height
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        // 仅已有提供商；新增卡片固定在 Repeater 外，重载列表不销毁未保存草稿。
+        readonly property var cardModels: {
+            var out = [];
+            var src = bridge.providers || [];
+            for (var i = 0; i < src.length; i++) {
+                var item = {};
+                for (var k in src[i]) item[k] = src[i][k];
+                item.is_new = false;
+                out.push(item);
+            }
+            return out;
+        }
 
         Column {
             id: provCol
@@ -814,174 +1201,19 @@ Rectangle {
 
             // 已登记的提供商
             Repeater {
-                model: bridge.providers
+                model: provPanel.cardModels
 
-                PanelCard {
+                ProviderEditorCard {
                     width: provCol.width
-                    collapsible: true
-                    title: modelData.name || '未命名提供商'
-                    hint: modelData.active ? '当前激活' : ''
-
-                    PanelRow {
-                        label: '名称'
-                        Input {
-                            id: nameEdit
-                            Layout.preferredWidth: 400
-                            text: modelData.name
-                            placeholderText: '例如 DeepSeek'
-                        }
-                    }
-
-                    PanelRow {
-                        label: '接口地址'
-                        note: 'OpenAI 兼容的 /v1 端点'
-                        Input {
-                            id: baseEdit
-                            Layout.preferredWidth: 400
-                            text: modelData.base_url
-                            placeholderText: 'https://api.example.com/v1'
-                            font.family: 'Consolas'
-                        }
-                    }
-
-                    PanelRow {
-                        label: 'API Key'
-                        note: modelData.has_key ? '已配置，留空表示不修改' : '尚未配置'
-                        Input {
-                            id: keyEdit
-                            Layout.preferredWidth: 400
-                            echoMode: TextInput.Password
-                            placeholderText: modelData.has_key ? '留空表示保持原值' : '输入密钥'
-                            font.family: 'Consolas'
-                        }
-                    }
-
-                    PanelRow {
-                        label: '模型列表'
-                        note: '多个模型用逗号分隔'
-                        Input {
-                            id: modelsEdit
-                            Layout.preferredWidth: 400
-                            text: modelData.models
-                            placeholderText: 'deepseek-chat, deepseek-reasoner'
-                            font.family: 'Consolas'
-                        }
-                    }
-
-                    PanelRow {
-                        label: '默认模型'
-                        Input {
-                            id: defaultEdit
-                            Layout.preferredWidth: 400
-                            text: modelData.default_model
-                            placeholderText: '留空用第一个'
-                            font.family: 'Consolas'
-                        }
-                    }
-
-                    PanelRow {
-                        label: '操作'
-                        Item { Layout.fillWidth: true }
-                        Button {
-                            variant: Button.Default
-                            size: Button.Sm
-                            text: '保存'
-                            onClicked: bridge.saveProvider(modelData.pid, nameEdit.text, baseEdit.text,
-                                                           keyEdit.text, modelsEdit.text, defaultEdit.text)
-                        }
-                        Button {
-                            variant: Button.Outline
-                            size: Button.Sm
-                            text: '设为当前'
-                            enabled: !modelData.active
-                            onClicked: bridge.activateProvider(modelData.pid)
-                        }
-                        Button {
-                            variant: Button.Ghost
-                            size: Button.Sm
-                            text: '删除'
-                            onClicked: bridge.deleteProvider(modelData.pid)
-                        }
-                    }
+                    provider: modelData
+                    isNew: false
                 }
             }
 
-            // 新增提供商
-            PanelCard {
+            // 新增提供商：独立实例持久保留展开状态、输入内容与尚未保存的模型列表
+            ProviderEditorCard {
                 width: provCol.width
-                collapsible: true
-                collapsed: true
-                title: '新增提供商'
-                hint: '保存后可在「AI 助手」里选择'
-
-                PanelRow {
-                    label: '名称'
-                    Input {
-                        id: newName
-                        Layout.preferredWidth: 400
-                        placeholderText: '例如 DeepSeek'
-                    }
-                }
-
-                PanelRow {
-                    label: '接口地址'
-                    Input {
-                        id: newBase
-                        Layout.preferredWidth: 400
-                        placeholderText: 'https://api.deepseek.com/v1'
-                        font.family: 'Consolas'
-                    }
-                }
-
-                PanelRow {
-                    label: 'API Key'
-                    Input {
-                        id: newKey
-                        Layout.preferredWidth: 400
-                        echoMode: TextInput.Password
-                        placeholderText: '输入密钥（写入 .env 环境变量）'
-                        font.family: 'Consolas'
-                    }
-                }
-
-                PanelRow {
-                    label: '模型列表'
-                    Input {
-                        id: newModels
-                        Layout.preferredWidth: 400
-                        placeholderText: 'deepseek-chat, deepseek-reasoner'
-                        font.family: 'Consolas'
-                    }
-                }
-
-                PanelRow {
-                    label: '默认模型'
-                    Input {
-                        id: newDefault
-                        Layout.preferredWidth: 400
-                        placeholderText: '留空用第一个'
-                        font.family: 'Consolas'
-                    }
-                }
-
-                PanelRow {
-                    label: '操作'
-                    Item { Layout.fillWidth: true }
-                    Button {
-                        variant: Button.Default
-                        size: Button.Sm
-                        text: '添加'
-                        onClicked: {
-                            bridge.saveProvider('', newName.text, newBase.text, newKey.text,
-                                                newModels.text, newDefault.text);
-                            newName.text = '';
-                            newBase.text = '';
-                            newKey.text = '';
-                            newModels.text = '';
-                            newDefault.text = '';
-                        }
-                    }
-                }
+                isNew: true
             }
         }
     }

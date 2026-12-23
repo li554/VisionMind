@@ -83,7 +83,17 @@ class ChatModel(QAbstractListModel):
             return
         row = self._rows[index]
         blocks = row.setdefault('blocks', [])
+        block['_blockIndex'] = len(blocks)
         blocks.append(block)
+        row.setdefault('timeline', []).append(block)
+        idx = self.index(index, 0)
+        self.dataChanged.emit(idx, idx, [self.RowRole])
+
+    def append_text_block(self, index, block):
+        if not (0 <= index < len(self._rows)):
+            return
+        row = self._rows[index]
+        row.setdefault('timeline', []).append(block)
         idx = self.index(index, 0)
         self.dataChanged.emit(idx, idx, [self.RowRole])
 
@@ -134,6 +144,7 @@ class AgentQmlBridge(QObject):
         self._model_name = ''
         self._assistant_index = -1
         self._reasoning_index = -1
+        self._active_text_block = None
         self._images = []
         self._ctx_text = ''
         self._ctx_percent = 0
@@ -197,6 +208,7 @@ class AgentQmlBridge(QObject):
             self.sessionChanged.emit()
         # 每条用户消息后开一个新的助手段（与 Web 前端一致：一次提问一段回复）
         self._assistant_index = -1
+        self._active_text_block = None
         self._chat.append_row({'kind': 'user', 'text': text, 'images': images,
                                'blocks': []})
 
@@ -214,19 +226,31 @@ class AgentQmlBridge(QObject):
         index = self._assistant_index
         if 0 <= index < self._chat.rowCount() and \
                 self._chat.row(index).get('kind') == 'assistant':
+            # 工具调用前后的两段正文属于不同时间点，必须各起一段文本块。
+            self._active_text_block = None
             self._chat.update_row(index, done=False)
             return
+        self._active_text_block = None
         self._assistant_index = self._chat.append_row(
-            {'kind': 'assistant', 'text': '', 'md': [], 'blocks': [], 'done': False})
+            {'kind': 'assistant', 'text': '', 'md': [], 'blocks': [],
+             'timeline': [], 'done': False})
 
     def _on_assistant_token(self, text):
         index = self._assistant_index
         if index < 0 or index >= self._chat.rowCount():
             index = self._chat.append_row(
                 {'kind': 'assistant', 'text': '', 'md': [], 'blocks': [],
-                 'done': False})
+                 'timeline': [], 'done': False})
             self._assistant_index = index
+            self._active_text_block = None
         row = self._chat.row(index)
+        block = self._active_text_block
+        if block is None:
+            block = {'type': 'text', 'text': text, 'md': []}
+            self._chat.append_text_block(index, block)
+            self._active_text_block = block
+        else:
+            block['text'] = (block.get('text') or '') + text
         self._chat.update_row(index, text=row.get('text', '') + text)
         if not self._md_timer.isActive():
             self._md_timer.start()
@@ -238,6 +262,12 @@ class AgentQmlBridge(QObject):
             return
         row = self._chat.row(index)
         text = row.get('text', '')
+        for block in row.get('timeline') or []:
+            if block.get('type') != 'text':
+                continue
+            mds = render_markdown(block.get('text') or '')
+            if mds != block.get('md'):
+                block['md'] = mds
         block_list = render_markdown(text)
         if block_list != row.get('md'):
             self._chat.update_row(index, md=block_list)
@@ -273,6 +303,7 @@ class AgentQmlBridge(QObject):
                 self._chat.patch_block(i, j, status='unknown', summary=summary)
         self._assistant_index = -1
         self._reasoning_index = -1
+        self._active_text_block = None
 
     @Slot(str)
     def copyText(self, text):
@@ -286,6 +317,7 @@ class AgentQmlBridge(QObject):
         self._chat.clear_rows()
         self._assistant_index = -1
         self._reasoning_index = -1
+        self._active_text_block = None
 
     def _on_history_cleared(self, mode):
         if mode in ('new', 'load'):
@@ -293,6 +325,7 @@ class AgentQmlBridge(QObject):
             self._chat.clear_rows()
             self._assistant_index = -1
             self._reasoning_index = -1
+            self._active_text_block = None
         if mode == 'new':
             self._session_title = '新会话'
             self.sessionChanged.emit()
@@ -318,8 +351,11 @@ class AgentQmlBridge(QObject):
         index = self._assistant_index
         if index < 0 or index >= self._chat.rowCount():
             index = self._chat.append_row(
-                {'kind': 'assistant', 'text': '', 'blocks': [], 'done': False})
+                {'kind': 'assistant', 'text': '', 'md': [], 'blocks': [],
+                 'timeline': [], 'done': False})
             self._assistant_index = index
+        # 工具行是时间线分界：此后的正文另起 text 块，不能并回工具调用前。
+        self._active_text_block = None
         self._chat.append_block(index, {
             'type': 'tool', 'id': tool_id, 'name': name,
             'summary': summary, 'payload': payload_json,
@@ -342,15 +378,21 @@ class AgentQmlBridge(QObject):
             kept = [b for b in blocks
                     if not (b.get('type') == 'tool' and b.get('id') == tool_id)]
             if len(kept) != len(blocks):
-                self._chat.update_row(i, blocks=kept)
+                for j, b in enumerate(kept):
+                    b['_blockIndex'] = j
+                timeline = [b for b in (row.get('timeline') or [])
+                            if not (b.get('type') == 'tool' and b.get('id') == tool_id)]
+                self._chat.update_row(i, blocks=kept, timeline=timeline)
                 return
 
     def _on_reasoning_started(self):
         index = self._assistant_index
         if index < 0 or index >= self._chat.rowCount():
             index = self._chat.append_row(
-                {'kind': 'assistant', 'text': '', 'blocks': [], 'done': False})
+                {'kind': 'assistant', 'text': '', 'md': [], 'blocks': [],
+                 'timeline': [], 'done': False})
             self._assistant_index = index
+        self._active_text_block = None
         self._chat.append_block(index, {
             'type': 'reasoning', 'text': '', 'open': False, 'done': False,
         })

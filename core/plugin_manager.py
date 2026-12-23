@@ -946,15 +946,14 @@ class PluginManager:
         """
         # 损坏的 plugins.json 不触发旧来源迁移（避免清掉旧 plugin_meta 却无法落盘）
         changed = False if self.load_failed else self._migrate_legacy_meta()
+        if not self.load_failed:
+            self._migrate_user_plugins_from_builtin()
 
         for index, base_dir in enumerate(self.plugin_dirs):
             default_source = "builtin" if index == 0 else "user"
             if not os.path.exists(base_dir):
-                try:
-                    os.makedirs(base_dir, exist_ok=True)
-                except OSError as exc:
-                    print(f"[PluginManager] 无法创建插件目录 {base_dir}: {exc}")
-                    continue
+                # 用户插件目录按需创建：没有安装/迁移用户插件时不留下空目录
+                continue
 
             for folder_name in sorted(os.listdir(base_dir)):
                 folder_path = os.path.join(base_dir, folder_name)
@@ -977,6 +976,15 @@ class PluginManager:
 
                 # 来源：plugins.json 的 _sources 标记优先（插件统一放在 plugins/，靠标记区分内置/用户安装）
                 source = self._sources.get(folder_name) or default_source
+                # 旧版用户插件可能仍留在内置目录；若用户目录已有同名版本，
+                # 以内置目录优先的旧逻辑会错误加载旧位置，这里跳过它。
+                if index == 0 and source == "user" and any(
+                    os.path.isfile(os.path.join(base, folder_name, "plugin.json"))
+                    for base in self.plugin_dirs[1:]
+                ):
+                    print(f"[PluginManager] 跳过内置目录中的旧用户插件 {folder_name}，"
+                          "改用用户目录版本")
+                    continue
 
                 # 新发现的插件，默认启用；但配置损坏时无法得知用户原来的开关，
                 # 只在内存中记为禁用，既不加载也不回写（不能把用户禁用过的插件全启用）。
@@ -1799,13 +1807,23 @@ class PluginManager:
     # 安装 / 卸载 / 导出（plugin.vm 包）
     # ------------------------------------------------------------------
     def _install_base(self) -> str:
-        """插件安装根目录：优先可写的插件目录（开发态就是 plugins/）。
+        """插件安装根目录：优先独立的用户插件目录，绝不往内置 plugins/ 安装。
 
         只读安装包（打包态）下回退到 userdata/plugins，并把该目录追加进
         plugin_dirs，使下次启动仍能发现已安装插件。
         """
-        for base in reversed(self.plugin_dirs):
-            if os.path.isdir(base) and os.access(base, os.W_OK):
+        candidates = list(reversed(self.plugin_dirs))
+        if len(self.plugin_dirs) > 1:
+            # plugin_dirs[0] 是随程序发布的内置目录，不作为用户安装落点。
+            candidates = [base for base in candidates
+                          if os.path.normcase(os.path.abspath(base)) !=
+                          os.path.normcase(os.path.abspath(self.plugin_dirs[0]))]
+        for base in candidates:
+            try:
+                os.makedirs(base, exist_ok=True)
+            except OSError:
+                continue
+            if os.access(base, os.W_OK):
                 return base
         extra = os.path.join(userdata_root(), "plugins")
         try:
@@ -1860,6 +1878,43 @@ class PluginManager:
             self.save_config()
             print(f"[PluginManager] 已把 {migrated} 个插件来源标记并入 {self.config_path}")
         return bool(migrated)
+
+    def _migrate_user_plugins_from_builtin(self) -> bool:
+        """把旧版标成 user、但还放在内置 plugins/ 的插件搬到用户插件目录。
+
+        历史版本把用户安装的插件和内置插件放在同一目录，只靠 ``_sources``
+        区分。升级后内置目录随程序覆盖，留在那里的用户插件既可能升级时丢失，
+        也不能保证只读目录可写。这里只搬来源明确为 ``user`` 且带 plugin.json
+        的目录；若用户目录已有同名插件则保留两份并让扫描优先用户目录版本。
+        目录搬移失败只记录日志，不阻塞其他插件发现。
+        """
+        if len(self.plugin_dirs) < 2:
+            return False
+        builtin_root = os.path.abspath(self.plugin_dirs[0])
+        user_root = os.path.abspath(self.plugin_dirs[1])
+        if os.path.normcase(builtin_root) == os.path.normcase(user_root):
+            return False
+        moved = False
+        for plugin_id, source in sorted(self._sources.items()):
+            if source != "user":
+                continue
+            if (not plugin_id or os.path.basename(plugin_id) != plugin_id
+                    or plugin_id in (".", "..")):
+                continue
+            source_dir = os.path.join(builtin_root, plugin_id)
+            if not os.path.isfile(os.path.join(source_dir, "plugin.json")):
+                continue
+            target_dir = os.path.join(user_root, plugin_id)
+            if os.path.exists(target_dir):
+                continue
+            try:
+                os.makedirs(user_root, exist_ok=True)
+                shutil.move(source_dir, target_dir)
+                moved = True
+                print(f"[PluginManager] 已将旧用户插件 {plugin_id} 从内置目录迁移到 {target_dir}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[PluginManager] 迁移旧用户插件 {plugin_id} 失败: {exc}")
+        return moved
 
     def _source_of(self, plugin_id: str, fallback: str = "builtin") -> str:
         return self._sources.get(plugin_id) or self._source.get(plugin_id) or fallback
