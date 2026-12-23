@@ -1572,7 +1572,8 @@ Rectangle {
                                                     Button {
                                                         variant: Button.Outline
                                                         size: Button.Sm
-                                                        text: '浏览'
+                                                        text: modelData.rkey && String(modelData.rkey).endsWith('_path')
+                                                              ? '选择文件' : '选择目录'
                                                         onClicked: bridge.pickPath(modelData.rkey)
                                                     }
                                                 }

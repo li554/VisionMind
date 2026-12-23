@@ -39,6 +39,20 @@ def _show_dev_plugins() -> bool:
         '1', 'true', 'yes', 'on')
 
 
+def _browse_directory(parent, start):
+    """只弹出目录选择框（取消返回空串，不回落文件选择框）。"""
+    from PySide6.QtWidgets import QFileDialog
+    return QFileDialog.getExistingDirectory(
+        parent, '选择目录', start, QFileDialog.Option.ShowDirsOnly)
+
+
+def _browse_file(parent, start):
+    """弹出单文件选择框（取消返回空串）。"""
+    from PySide6.QtWidgets import QFileDialog
+    path, _ = QFileDialog.getOpenFileName(parent, '选择文件', start)
+    return path
+
+
 def _index_of(values, target):
     try:
         return list(values or []).index(target)
@@ -1284,17 +1298,38 @@ class ConfigBridge(QObject):
 
     @Slot(str)
     def pickPath(self, key):
-        from PySide6.QtWidgets import QFileDialog
+        key = str(key or '')
+        is_file = key.endswith('_path')
         start = ''
         try:
-            start = str(settings.get(key) or '')
+            start = str(settings.get(key) or '').strip()
         except Exception:  # noqa: BLE001
             start = ''
-        path = QFileDialog.getExistingDirectory(self._page, '选择目录', start)
-        if not path:
-            path, _ = QFileDialog.getOpenFileName(self._page, '选择文件', start)
+        if not start and not is_file:
+            try:
+                if key == 'outputs_root':
+                    from core.common.app_paths import default_projects_dir
+                    start = default_projects_dir()
+                else:
+                    start = os.path.expanduser('~')
+            except Exception:  # noqa: BLE001
+                start = ''
+        if not is_file:
+            # 目录选择框的起点必须存在；配置值首次使用（或已失效）时向上找最近的父目录。
+            start = os.path.abspath(os.path.expanduser(start)) if start else ''
+            while start and not os.path.isdir(start):
+                parent = os.path.dirname(start)
+                if parent == start:
+                    start = ''
+                    break
+                start = parent
+        if is_file:
+            path = _browse_file(self._page, start)
+        else:
+            path = _browse_directory(self._page, start)
         if path:
             self.setValue(key, path)
+            self._rebuild_rows()
 
     def reloadPlugins(self):
         manager = getattr(self._page, 'plugin_manager', None)

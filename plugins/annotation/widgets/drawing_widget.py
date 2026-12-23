@@ -124,6 +124,8 @@ class DrawingWidget(QWidget):
         # Interaction state
         self.hover_point = None # (ann_idx, poly_idx, pt_idx)
         self.dragging_point = None # (ann_idx, poly_idx, pt_idx)
+        self.hover_pending_point = -1  # 关键点模式下当前未提交点的悬停下标
+        self.dragging_pending_point = None  # 正在拖动的未提交关键点下标
         self.dragging_annotation = -1 # index of annotation being moved
         self.drag_start_img_pos = None
         self.last_drawing_mode = DrawingMode.RECT # Remember last non-edit mode
@@ -716,6 +718,8 @@ class DrawingWidget(QWidget):
         self.dragging_annotation = None
         self.drag_start_img_pos = None
         self.dragging_point = None
+        self.hover_pending_point = -1
+        self.dragging_pending_point = None
         self.batch_selecting = False
         self.batch_selection_start = None
         self.batch_selection_end = None
@@ -976,6 +980,8 @@ class DrawingWidget(QWidget):
             return "错误: 不支持的模式 '%s'" % mode
         self.mode = mode
         self.mode_behavior = annotation_modes.behavior_of(mode)
+        self.dragging_pending_point = None
+        self.hover_pending_point = -1
         self._sync_behavior_handler(annotation_behaviors)
         if self.mode_behavior in ("rect", "polygon", "obb", "point"):
             self.last_drawing_mode = mode
@@ -1182,16 +1188,32 @@ class DrawingWidget(QWidget):
                 if self._is_point_annotation(ann):
                     pts = self._annotation_points(ann)
                     if pts:
-                        radius = (6 if is_selected_or_hover else 4) / safe_zoom
-                        painter.setBrush(QColor(255, 255, 0) if is_selected_or_hover else base_color)
-                        painter.setPen(QPen(edge_color, 1.5 / safe_zoom))
-                        for px_, py_ in pts:
+                        for pt_idx, (px_, py_) in enumerate(pts):
+                            point_hovered = (
+                                (self.hover_point is not None
+                                 and self.hover_point[0] == i and self.hover_point[2] == pt_idx)
+                                or (self.dragging_point is not None
+                                    and self.dragging_point[0] == i and self.dragging_point[2] == pt_idx))
+                            is_active_point = point_hovered or is_selected
+                            radius = (7 if point_hovered else (6 if is_selected else 4)) / safe_zoom
+                            if point_hovered:
+                                painter.setBrush(QColor(255, 190, 0))
+                                painter.setPen(QPen(QColor(255, 255, 255, 240), 2.0 / safe_zoom))
+                            else:
+                                painter.setBrush(QColor(255, 255, 0) if is_active_point else base_color)
+                                painter.setPen(QPen(edge_color, 1.5 / safe_zoom))
                             qp = QPointF(px_, py_)
                             painter.drawEllipse(qp, radius, radius)
                             painter.drawLine(QPointF(qp.x() - radius * 1.8, qp.y()),
                                              QPointF(qp.x() + radius * 1.8, qp.y()))
                             painter.drawLine(QPointF(qp.x(), qp.y() - radius * 1.8),
                                              QPointF(qp.x(), qp.y() + radius * 1.8))
+                            if point_hovered:
+                                # 再加一圈外环，明确告诉用户“已对准这个点，按住可拖”
+                                painter.setBrush(Qt.BrushStyle.NoBrush)
+                                painter.setPen(QPen(QColor(255, 190, 0, 230), 1.5 / safe_zoom))
+                                painter.drawEllipse(qp, radius + 3.0 / safe_zoom,
+                                                    radius + 3.0 / safe_zoom)
                         if self.show_labels:
                             painter.save()
                             painter.translate(pts[0][0] + 6 / safe_zoom, pts[0][1] - 6 / safe_zoom)
@@ -1466,15 +1488,27 @@ class DrawingWidget(QWidget):
             painter.drawRect(r)
         elif self.mode_behavior == "point" and self.current_annotation.get("points"):
             # 当前正在点选的关键点
-            painter.setPen(QPen(QColor(255, 255, 0), 1.5 / safe_zoom))
-            painter.setBrush(QColor(255, 255, 0))
-            for px_, py_ in self._annotation_points(self.current_annotation):
+            for pt_idx, (px_, py_) in enumerate(self._annotation_points(self.current_annotation)):
+                is_hovered = (pt_idx == self.hover_pending_point
+                              or pt_idx == self.dragging_pending_point)
+                radius = (7 if is_hovered else 4) / safe_zoom
                 qp = QPointF(px_, py_)
-                painter.drawEllipse(qp, 4 / safe_zoom, 4 / safe_zoom)
-                painter.drawLine(QPointF(qp.x() - 7 / safe_zoom, qp.y()),
-                                 QPointF(qp.x() + 7 / safe_zoom, qp.y()))
-                painter.drawLine(QPointF(qp.x(), qp.y() - 7 / safe_zoom),
-                                 QPointF(qp.x(), qp.y() + 7 / safe_zoom))
+                if is_hovered:
+                    painter.setBrush(QColor(255, 190, 0))
+                    painter.setPen(QPen(QColor(255, 255, 255, 240), 2.0 / safe_zoom))
+                else:
+                    painter.setBrush(QColor(255, 255, 0))
+                    painter.setPen(QPen(QColor(255, 255, 0), 1.5 / safe_zoom))
+                painter.drawEllipse(qp, radius, radius)
+                painter.drawLine(QPointF(qp.x() - radius * 1.8, qp.y()),
+                                 QPointF(qp.x() + radius * 1.8, qp.y()))
+                painter.drawLine(QPointF(qp.x(), qp.y() - radius * 1.8),
+                                 QPointF(qp.x(), qp.y() + radius * 1.8))
+                if is_hovered:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(255, 190, 0, 230), 1.5 / safe_zoom))
+                    painter.drawEllipse(qp, radius + 3.0 / safe_zoom,
+                                        radius + 3.0 / safe_zoom)
         elif self.mode_behavior == "polygon" and self.current_poly:
             qpoly = QPolygonF()
             for pt in self.current_poly:
@@ -1874,6 +1908,13 @@ class DrawingWidget(QWidget):
                     # 关键点同样受 ROI 约束
                     if not self.is_inside_roi(img_pos):
                         return
+                    # 点到已放置但尚未提交的点：进入拖动，而不是重复追加一个点
+                    pending_idx = self.find_near_pending_point(img_pos)
+                    if pending_idx >= 0:
+                        self.dragging_pending_point = pending_idx
+                        self.hover_pending_point = pending_idx
+                        self.update()
+                        return
                     # 只在按下时追加一个点：拖拽（move/release）不产生新点
                     self.add_keypoint(img_pos.x(), img_pos.y())
 
@@ -2054,6 +2095,14 @@ class DrawingWidget(QWidget):
             ann = self.annotations[i]
             if not isinstance(ann, dict):
                 continue
+            # 关键点：显式按 points 命中，返回 (ann_idx, -1, pt_idx)
+            if self._is_point_annotation(ann):
+                for pt_idx, (px, py) in enumerate(self._annotation_points(ann)):
+                    dist = ((img_pos.x() - px) ** 2 + (img_pos.y() - py) ** 2) ** 0.5
+                    if dist < best_dist:
+                        best_dist = dist
+                        found = (i, -1, pt_idx)
+                continue
             # rectangle类型即使有polygons也使用bbox角点交互
             is_rectangle = ann.get('shape_type') == 'rectangle'
             # 1. Check polygons (for any annotation that has polygons, except rectangle type)
@@ -2085,6 +2134,38 @@ class DrawingWidget(QWidget):
                         found = (i, -1, pt_idx)
         return found
 
+    def find_near_pending_point(self, img_pos, max_dist_screen=12.0):
+        """关键点模式下返回鼠标附近未提交点的下标，没有则返回 -1。"""
+        if img_pos is None or self.mode_behavior != "point":
+            return -1
+        points = self.current_annotation.get("points")
+        if not isinstance(points, list) or not points:
+            return -1
+        safe_zoom = max(0.0001, self.zoom)
+        max_dist = float(max_dist_screen) / safe_zoom
+        best_index = -1
+        best_dist = max_dist
+        for idx, pt in enumerate(points):
+            try:
+                px, py = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            dist = ((img_pos.x() - px) ** 2 + (img_pos.y() - py) ** 2) ** 0.5
+            if dist <= best_dist:
+                best_dist = dist
+                best_index = idx
+        return best_index
+
+    def move_pending_point(self, point_idx, img_pos):
+        """拖动画布上尚未提交的关键点（按 Enter 后整体提交）。"""
+        if img_pos is None or point_idx is None:
+            return False
+        points = self.current_annotation.get("points")
+        if not isinstance(points, list) or not (0 <= point_idx < len(points)):
+            return False
+        points[point_idx] = [float(img_pos.x()), float(img_pos.y())]
+        return True
+
     def move_point(self, point_info, img_pos):
         """Moves a specific vertex or bbox corner to a new position."""
         if not point_info or not img_pos: return
@@ -2093,6 +2174,17 @@ class DrawingWidget(QWidget):
         if ann_idx >= len(self.annotations): return
 
         ann = self.annotations[ann_idx]
+
+        if poly_idx == -1 and self._is_point_annotation(ann):
+            pts = ann.get('points')
+            if not isinstance(pts, list) or not pts:
+                return
+            if not (0 <= pt_idx < len(pts)):
+                return
+            x, y = float(img_pos.x()), float(img_pos.y())
+            pts[pt_idx] = [x, y]
+            ann['bbox'] = [x, y, 0.0, 0.0]
+            return
 
         if poly_idx == -1:
             # Dragging bbox corner - 保留浮点数精度
@@ -2403,6 +2495,12 @@ class DrawingWidget(QWidget):
 
         # 1. Handle Point or Annotation Dragging
         if event.buttons() & Qt.MouseButton.LeftButton:
+            if self.dragging_pending_point is not None and img_pos:
+                if self.move_pending_point(self.dragging_pending_point, img_pos):
+                    self.hover_pending_point = self.dragging_pending_point
+                    self.update()
+                self.last_mouse_pos = curr_pos
+                return
             if self.dragging_point and img_pos:
                 self.move_point(self.dragging_point, img_pos)
                 self.update()
@@ -2444,6 +2542,7 @@ class DrawingWidget(QWidget):
         # 2. Update Hover State
         self.hover_index = -1
         self.hover_point = None
+        self.hover_pending_point = -1
 
         if img_pos:
             # Check for point hover first (higher priority)
@@ -2453,18 +2552,28 @@ class DrawingWidget(QWidget):
                 self.hover_index = self.hover_point[0]
                 self.setCursor(Qt.PointingHandCursor)
             else:
+                if self.mode_behavior == "point":
+                    self.hover_pending_point = self.find_near_pending_point(img_pos)
+                if self.hover_pending_point >= 0:
+                    self.setCursor(Qt.PointingHandCursor)
                 # Check for bbox hover
-                for i in range(len(self.annotations)-1, -1, -1):
-                    ann = self.annotations[i]
-                    if 'bbox' not in ann or not ann['bbox']:
-                        continue
-                    bx, by, bw, bh = ann['bbox']
-                    if bx <= img_pos.x() <= bx + bw and by <= img_pos.y() <= by + bh:
-                        self.hover_index = i
-                        break
+                if self.hover_pending_point < 0:
+                    for i in range(len(self.annotations)-1, -1, -1):
+                        ann = self.annotations[i]
+                        if self._is_point_annotation(ann):
+                            continue
+                        if 'bbox' not in ann or not ann['bbox']:
+                            continue
+                        bx, by, bw, bh = ann['bbox']
+                        if bx <= img_pos.x() <= bx + bw and by <= img_pos.y() <= by + bh:
+                            self.hover_index = i
+                            break
 
-                if self.mode_behavior == "edit" or self.hover_point:
-                    self.setCursor(Qt.ArrowCursor if self.hover_index == -1 else Qt.PointingHandCursor)
+                    if self.mode_behavior == "edit":
+                        self.setCursor(Qt.ArrowCursor if self.hover_index == -1 else Qt.PointingHandCursor)
+                    elif self.mode_behavior != "sam":
+                        # 绘制模式从顶点移开后要恢复绘制光标，不能卡在“可拖拽”手型上
+                        self.setCursor(Qt.CrossCursor)
 
         # 3. Handle Polygon Snapping and Cursor
         self.is_near_first_point = False
@@ -2488,6 +2597,10 @@ class DrawingWidget(QWidget):
         if self.mode_behavior == "obb" and not self.hover_point:
             self.setCursor(Qt.CrossCursor)
             self.update()
+
+        # 点在空白画布上、但不在任何点/框上时，确保关键点模式仍显示十字光标
+        if not img_pos and self.mode_behavior != "edit":
+            self.setCursor(Qt.CrossCursor)
 
         # 4. Handle Panning
         if event.buttons() & Qt.MouseButton.RightButton:
@@ -2559,6 +2672,11 @@ class DrawingWidget(QWidget):
                 self.update()
                 return
 
+            if self.dragging_pending_point is not None:
+                # 未提交关键点只是移动了画布上的草稿，等 Enter 提交时再统一保存
+                self.dragging_pending_point = None
+                self.update()
+                return
             if self.dragging_point:
                 # Point was dragged, notify about update if needed
                 self.dragging_point = None

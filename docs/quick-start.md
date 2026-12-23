@@ -46,9 +46,9 @@
 
 ## 4. 备份与恢复
 
-- **备份**：退出软件后，整体复制 `userdata\` 目录（含 `config\` 配置、`projects\` 项目数据、`outputs\` 日志与状态）
-  到安全位置。开发态等同复制仓库根的 `outputs\`、`projects\` 与配置文件。
-- **恢复**：退出软件，将备份的 `userdata\` 放回原位置（安装版可在安装目录或 `%LOCALAPPDATA%\VisionMind` 下）。
+- **备份**：退出软件后，整体复制 `userdata\` 目录（含 `config\` 配置、`outputs\` 日志与状态）以及用户主目录下的
+  `VisionMindProjects\` 项目数据（若在配置界面改过「项目根目录」，复制该目录）到安全位置。
+- **恢复**：退出软件，将备份的 `userdata\` 与 `VisionMindProjects\` 放回原位置（`userdata\` 安装版可在安装目录或 `%LOCALAPPDATA%\VisionMind` 下）。
 - 模型权重较大，位于独立的 `weights\` / 缓存目录，可按需另行备份，不必随每次备份复制。
 - 卸载默认不会删除 `userdata\`、`deps\` 或项目数据；需要彻底清理时请先备份再手动删除。
 

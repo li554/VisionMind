@@ -92,6 +92,7 @@ class AppIcon:
 
 # ---- 标注工具栏 ----
 POINT = AppIcon("point")        # AI 点工具（SAM 交互打点）：十字准星 + 中心圆点
+KEYPOINT = AppIcon("keypoint")  # 关键点标注：定位针 + 中心点
 AI_RECT = AppIcon("ai_rect")    # AI 矩形框工具：矩形 + 星芒（AI 魔棒）
 RECT = AppIcon("rect")          # 矩形标注：圆角矩形
 POLYGON = AppIcon("polygon")    # 多边形标注：五边形轮廓
@@ -105,6 +106,7 @@ MODEL = AppIcon("model")        # 模型管理：芯片
 
 # 类级别名：两种用法均可（AppIcon.RECT / 直接导入 RECT）
 AppIcon.POINT = POINT
+AppIcon.KEYPOINT = KEYPOINT
 AppIcon.AI_RECT = AI_RECT
 AppIcon.RECT = RECT
 AppIcon.POLYGON = POLYGON

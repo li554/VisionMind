@@ -223,117 +223,6 @@ Rectangle {
                     }
                 }
 
-                // ── 整图标注：分类（整图类别）/ 描述（整图文字描述）──
-                // cls 存 LabelMe flags["class"]，caption 存 imageAnnotations.description；
-                // 两个任务都不画形状，因此画布工具全部隐藏，操作集中在这张卡片。
-                SidebarCard {
-                    id: imageMetaCard
-                    visible: bridge.imageMetaMode !== ""
-                    titleText: bridge.imageMetaMode === "cls" ? "整图分类" : "图像描述"
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        visible: bridge.imageMetaMode === "cls"
-
-                        Text {
-                            text: "整图类别"
-                            color: Tokens.sub
-                            font.family: "Microsoft YaHei UI"
-                            font.pixelSize: 11
-                        }
-                        Select {
-                            id: imageClassSelect
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 32
-                            enabled: bridge.imageMetaEditable
-                            model: bridge.imageClassOptions
-                            currentIndex: bridge.imageClassIndex
-                            onActivated: bridge.setImageClassIndex(index)
-                            Connections {
-                                target: bridge
-                                function onChanged() {
-                                    imageClassSelect.currentIndex = bridge.imageClassIndex
-                                }
-                            }
-                        }
-                        Text {
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            text: bridge.imageMetaEditable
-                                  ? "选择这张图的整体类别；一个类别只对应一张图"
-                                  : "请先选择图片"
-                            color: Tokens.faint
-                            font.family: "Microsoft YaHei UI"
-                            font.pixelSize: 10
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        visible: bridge.imageMetaMode === "caption"
-
-                        Text {
-                            text: "整图描述"
-                            color: Tokens.sub
-                            font.family: "Microsoft YaHei UI"
-                            font.pixelSize: 11
-                        }
-                        TextArea {
-                            id: imageDescEdit
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 92
-                            enabled: bridge.imageMetaEditable
-                            placeholderText: "输入这张图的整体描述…"
-                            wrapMode: TextEdit.Wrap
-                            color: Tokens.text
-                            placeholderTextColor: Tokens.faint
-                            font.family: "Microsoft YaHei UI"
-                            font.pixelSize: 11
-                            topPadding: 6
-                            bottomPadding: 6
-                            leftPadding: 8
-                            rightPadding: 8
-                            background: Rectangle {
-                                color: Tokens.bg
-                                border.width: 1
-                                border.color: Tokens.border
-                                radius: 4
-                            }
-                            text: bridge.imageDescriptionText
-                            Connections {
-                                target: bridge
-                                function onChanged() {
-                                    if (!imageDescEdit.activeFocus
-                                            && imageDescEdit.text !== bridge.imageDescriptionText)
-                                        imageDescEdit.text = bridge.imageDescriptionText
-                                }
-                            }
-                        }
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Text {
-                                Layout.fillWidth: true
-                                wrapMode: Text.WordWrap
-                                text: bridge.imageMetaEditable
-                                      ? "点击「应用描述」保存，自动保存开启时同步落盘"
-                                      : "请先选择图片"
-                                color: Tokens.faint
-                                font.family: "Microsoft YaHei UI"
-                                font.pixelSize: 10
-                            }
-                            Button {
-                                id: imageDescApply
-                                enabled: bridge.imageMetaEditable
-                                text: "应用描述"
-                                onClicked: bridge.setImageDescription(imageDescEdit.text)
-                            }
-                        }
-                    }
-                }
-
                 // ── 数据集划分：原版 ComboBox 高 32 ──
                 SidebarCard {
                     titleText: "数据集划分"
@@ -524,6 +413,7 @@ Rectangle {
                 // 占满其余空间（原版对象列表是唯一 stretch 的卡片）
                 SidebarCard {
                     Layout.fillHeight: true
+                    visible: bridge.imageMetaMode === ""
                     titleText: "对象列表"
 
                     trailing: Text {
@@ -673,6 +563,147 @@ Rectangle {
                             color: Tokens.faint
                             font.family: "Microsoft YaHei UI"
                             font.pixelSize: 11
+                        }
+                    }
+                }
+
+                // ── 整图标注：分类（整图类别）/ 描述（整图文字描述）──
+                // cls 存 LabelMe flags["class"]，caption 存 imageAnnotations.description；
+                // 这两个任务不画形状，卡片占据原对象列表的位置并吃满剩余空间。
+                SidebarCard {
+                    id: imageMetaCard
+                    visible: bridge.imageMetaMode !== ""
+                    Layout.fillHeight: true
+                    titleText: bridge.imageMetaMode === "cls" ? "整图分类" : "图像描述"
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        visible: bridge.imageMetaMode === "cls"
+
+                        Text {
+                            text: "整图类别"
+                            color: Tokens.sub
+                            font.family: "Microsoft YaHei UI"
+                            font.pixelSize: 11
+                        }
+                        Select {
+                            id: imageClassSelect
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 32
+                            enabled: bridge.imageMetaEditable
+                            model: bridge.imageClassOptions
+                            currentIndex: bridge.imageClassIndex
+                            onActivated: bridge.setImageClassIndex(index)
+                            Connections {
+                                target: bridge
+                                function onChanged() {
+                                    imageClassSelect.currentIndex = bridge.imageClassIndex
+                                }
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: bridge.imageMetaEditable
+                                  ? "选择这张图的整体类别；一个类别只对应一张图"
+                                  : "请先选择图片"
+                            color: Tokens.faint
+                            font.family: "Microsoft YaHei UI"
+                            font.pixelSize: 10
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 4
+                        visible: bridge.imageMetaMode === "caption"
+
+                        Text {
+                            text: "整图描述"
+                            color: Tokens.sub
+                            font.family: "Microsoft YaHei UI"
+                            font.pixelSize: 11
+                        }
+                        TextArea {
+                            id: imageDescEdit
+                            objectName: "imageDescEdit"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 92
+                            enabled: bridge.imageMetaEditable
+                            placeholderText: "输入这张图的整体描述…"
+                            wrapMode: TextEdit.Wrap
+                            color: Tokens.text
+                            placeholderTextColor: Tokens.faint
+                            font.family: "Microsoft YaHei UI"
+                            font.pixelSize: 11
+                            topPadding: 6
+                            bottomPadding: 6
+                            leftPadding: 8
+                            rightPadding: 8
+                            property string editingPath: ""
+                            background: Rectangle {
+                                color: Tokens.bg
+                                border.width: 1
+                                border.color: Tokens.border
+                                radius: 4
+                            }
+                            text: bridge.imageDescriptionText
+                            function flushDescriptionEdit() {
+                                if (editingPath.length === 0)
+                                    return
+                                var targetPath = editingPath
+                                editingPath = ""
+                                if (targetPath !== bridge.imagePath)
+                                    return
+                                if (imageDescEdit.text === bridge.imageDescriptionText)
+                                    return
+                                bridge.commitImageDescription(imageDescEdit.text, targetPath)
+                            }
+                            onTextChanged: {
+                                if (activeFocus && bridge.imageMetaEditable
+                                        && text !== bridge.imageDescriptionText) {
+                                    if (editingPath.length === 0)
+                                        editingPath = bridge.imagePath
+                                    imageDescSaveTimer.restart()
+                                }
+                            }
+                            onActiveFocusChanged: {
+                                if (!activeFocus) {
+                                    imageDescSaveTimer.stop()
+                                    if (editingPath.length > 0)
+                                        flushDescriptionEdit()
+                                    if (text !== bridge.imageDescriptionText)
+                                        text = bridge.imageDescriptionText
+                                }
+                            }
+                            Connections {
+                                target: bridge
+                                function onChanged() {
+                                    if (!imageDescEdit.activeFocus
+                                            && imageDescEdit.text !== bridge.imageDescriptionText)
+                                        imageDescEdit.text = bridge.imageDescriptionText
+                                }
+                            }
+                        }
+                        Timer {
+                            id: imageDescSaveTimer
+                            interval: 450
+                            repeat: false
+                            onTriggered: imageDescEdit.flushDescriptionEdit()
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: bridge.imageMetaEditable
+                                  ? (bridge.saveHint === "自动保存已开启"
+                                     ? "输入内容会自动保存" : "输入内容会自动写入，按 Ctrl+S 保存到磁盘")
+                                  : "请先选择图片"
+                            color: Tokens.faint
+                            font.family: "Microsoft YaHei UI"
+                            font.pixelSize: 10
                         }
                     }
                 }

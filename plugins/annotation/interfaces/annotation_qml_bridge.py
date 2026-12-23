@@ -218,6 +218,8 @@ class AnnotationBridge(QObject):
     imageClassText = Property(str, lambda self: self._image_class_name(), notify=changed)
     imageDescriptionText = Property(str, lambda self: str(self._image_meta().get("description") or ""),
                                     notify=changed)
+    imagePath = Property(str, lambda self: str(getattr(self._page, "current_image_path", "") or ""),
+                         notify=changed)
 
     def _image_class_index(self):
         if self._task_id() != "cls":
@@ -337,6 +339,7 @@ class AnnotationBridge(QObject):
             self._image_class_name(),
             tuple(self._image_class_names()),
             str(self._image_meta().get("description") or ""),
+            str(getattr(page, "current_image_path", "") or ""),
             bool(getattr(self._page, "current_image_path", "")),
         )
 
@@ -732,6 +735,36 @@ class AnnotationBridge(QObject):
         ok = self._page.set_image_description(str(text))
         self.refresh_all()
         return ok
+
+    @Slot(str, str)
+    def commitImageDescription(self, text, image_path):
+        """图像描述自动保存：只有仍停留在原图片时才写入，避免串写到新图片。"""
+        ok = self._page.set_image_description(str(text), image_path=str(image_path or ""))
+        self.refresh_all()
+        return ok
+
+    @Slot()
+    def flushPendingDescription(self):
+        """提交 QML 描述框里尚未等到防抖的文本（返回是否真的调用了 QML 刷新）。"""
+        if getattr(self, "_flushing_description", False):
+            return False
+        page = self._page
+        host = getattr(page, "_qml_right_panel", None)
+        root = host.root_object() if host is not None and hasattr(host, "root_object") else None
+        if root is None:
+            return False
+        from PySide6.QtCore import QMetaObject
+        target = root.findChild(QObject, "imageDescEdit")
+        if target is None:
+            return False
+        self._flushing_description = True
+        try:
+            QMetaObject.invokeMethod(target, "flushDescriptionEdit", Qt.ConnectionType.DirectConnection)
+        except Exception:
+            return False
+        finally:
+            self._flushing_description = False
+        return True
 
 
 __all__ = ["AnnotationBridge"]

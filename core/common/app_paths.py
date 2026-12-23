@@ -13,9 +13,8 @@
 - 本模块无状态、实时计算，任何 import 顺序下结果一致；
 - 启动器/命令行在进程最早期设置环境变量（--userdata 由 main() 最先调用
   init_paths()，必须早于 settings 等模块的 import）。
-- 项目目录默认与其它可写数据一致：<userdata>/projects（打包态即
-  %LOCALAPPDATA%\\VisionMind\\userdata\\projects 或安装目录 userdata/projects），
-  不再默认依赖 D 盘；可用 VISIONMIND_PROJECTS_DIR 环境变量或 core.json 的
+- 项目目录默认位于当前用户主目录下的 VisionMindProjects（开发态与打包态一致），
+  不再依赖 D 盘或 userdata 位置；可用 VISIONMIND_PROJECTS_DIR 环境变量或 core.json 的
   outputs_root（设置页「项目根目录」）显式覆盖。旧的 D:\\VisionMindProjects 仅作为
   历史数据位置保留（legacy_projects_dir()/migrate_legacy_projects()），不会自动搬动。
 """
@@ -123,8 +122,13 @@ def cache_dir() -> str:
 
 
 def default_projects_dir() -> str:
-    """项目数据的内置默认目录：<userdata>/projects（与安装盘符无关）。"""
-    return os.path.join(userdata_root(), "projects")
+    """项目数据的内置默认目录：当前用户主目录下的 VisionMindProjects。"""
+    return os.path.join(_user_home(), "VisionMindProjects")
+
+
+def _user_home() -> str:
+    """当前用户主目录（独立成函数便于测试隔离真实用户目录）。"""
+    return os.path.abspath(os.path.expanduser("~"))
 
 
 def user_outputs_root() -> str:
@@ -163,7 +167,7 @@ def projects_dir() -> str:
 
     优先级：VISIONMIND_PROJECTS_DIR 环境变量 >
     core.json 的 outputs_root（设置页「项目根目录」）>
-    <userdata>/projects（内置默认，与盘符无关）。
+    <用户主目录>/VisionMindProjects（内置默认）。
 
     仅当用户显式设置环境变量或 outputs_root 时才使用其它位置（如旧的
     D:\\VisionMindProjects）；不会因为 D: 盘存在或旧目录有数据而自动切回。

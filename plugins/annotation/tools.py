@@ -78,7 +78,7 @@ BUILTIN_TOOLS: List[ToolSpec] = [
              ["polygon", "mask"], "P", 50, owner="annotation"),
     ToolSpec("obb", "旋转检测", "旋转检测 (X/5)", "OBB", "OBB", ["rotation"], "X", 60,
              owner="annotation"),
-    ToolSpec("point", "关键点标注", "关键点标注 (K/8)", "POINT", "POINT", ["point"], "K", 70,
+    ToolSpec("point", "关键点标注", "关键点标注 (K/8)", "KEYPOINT", "POINT", ["point"], "K", 70,
              owner="annotation"),
     ToolSpec("edit", "编辑模式", "编辑模式 (E/6)", "CURSOR", "EDIT",
              ["rectangle", "polygon", "rotation", "point"], "E", 80, owner="annotation"),

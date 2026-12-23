@@ -61,11 +61,10 @@ VisionMind\
 ├─ app\                    # 程序本体（bootstrap.py、core\、core\server\、plugins\、resources\、weights\ 内置模型）
 ├─ deps\                   # 私有补齐依赖（删除该目录 = 还原依赖）
 ├─ userdata\               # 安装目录可写时在此；否则在 %LOCALAPPDATA%\VisionMind\userdata
-│                          # 说明：项目数据默认保存在 userdata\projects（可用 VISIONMIND_PROJECTS_DIR 覆盖）
+│                          # 说明：项目数据默认保存在 %USERPROFILE%\VisionMindProjects（可在配置界面选择）
 │   ├─ config\env.json     # 启动器与安装器的唯一契约
 │   ├─ config\core\plugins.json  # 插件启停与来源标记（source=user 才可卸载）
 │   ├─ outputs\            # 运行输出：sessions（会话/测试报告）、logs（崩溃与 MCP 日志）、states（运行状态）
-│   └─ projects\           # 默认项目数据
 └─ docs\                   # 本文档
 ```
 
@@ -147,8 +146,8 @@ python -m core.main
 
 开始菜单 → VisionMind → **卸载 VisionMind**。
 
-- 卸载会移除程序文件；**`deps\`、`userdata\`（配置、`outputs\` 输出与日志、`projects\` 项目数据）保留**。
-- 备份时退出软件后整体复制 `userdata\` 即可（项目、配置与日志）；恢复时关闭软件后放回原位置。
+- 卸载会移除程序文件；**`deps\`、`userdata\`（配置、`outputs\` 输出与日志）以及用户主目录下的 `VisionMindProjects\` 项目数据保留**。
+- 备份时退出软件后整体复制 `userdata\` 与用户主目录下的 `VisionMindProjects\`（如自定义了项目根目录则复制该目录）即可；恢复时关闭软件后放回原位置。
 - 需要彻底清理：手动删除安装目录，以及（如在）`%LOCALAPPDATA%\VisionMind`。
 
 ---

@@ -58,7 +58,7 @@ def _drawing_mode_ids():
 
 
 def _projects_dir_default():
-    """项目数据目录默认值（开发态为项目根 projects/；打包态落 userdata/projects/）。"""
+    """项目数据目录默认值（用户主目录下的 VisionMindProjects）。"""
     from core.common.app_paths import projects_dir
     return projects_dir()
 
@@ -627,9 +627,32 @@ class AnnotationInterface(Interface):
             if settings.DEBUG:
                 raise
 
-    def _commit_image_meta(self, flags, description):
+    def _flush_pending_image_description(self):
+        """把描述框里尚未等到防抖的文本先提交，避免切图/保存时丢失最后输入。"""
+        bridge = getattr(self, "_bridge", None)
+        if bridge is None:
+            return
+        try:
+            bridge.flushPendingDescription()
+        except Exception:
+            if settings.DEBUG:
+                raise
+
+    @staticmethod
+    def _same_image_path(left, right):
+        if not left or not right:
+            return False
+        try:
+            return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+                os.path.abspath(str(right)))
+        except Exception:  # noqa: BLE001
+            return str(left) == str(right)
+
+    def _commit_image_meta(self, flags, description, image_path=None):
         """写整图级标注到 session 并按自动保存设置落盘。"""
         if not self.current_image_path:
+            return False
+        if image_path and not self._same_image_path(image_path, self.current_image_path):
             return False
         meta = {"flags": dict(flags or {}), "description": str(description or "")}
         ok = self.manual.set_current_image_meta(
@@ -661,14 +684,17 @@ class AnnotationInterface(Interface):
             flags.pop("class", None)
         return self._commit_image_meta(flags, meta.get("description") or "")
 
-    def set_image_description(self, text):
+    def set_image_description(self, text, image_path=None):
         """图像描述任务：把整图描述写入 LabelMe 的 imageAnnotations。"""
         if str(self._current_task_id() or "").strip().lower() != "caption":
             return False
         if not self.current_image_path:
             return False
+        if image_path and not self._same_image_path(image_path, self.current_image_path):
+            return False
         meta = self.manual.current_image_meta
-        return self._commit_image_meta(dict(meta.get("flags") or {}), str(text or ""))
+        return self._commit_image_meta(dict(meta.get("flags") or {}), str(text or ""),
+                                       image_path=image_path)
 
     def current_image_class(self):
         if str(self._current_task_id() or "").strip().lower() != "cls":
@@ -943,6 +969,8 @@ class AnnotationInterface(Interface):
             print(f"[AnnotationInterface] Rejected duplicate project setup: {new_project_name}")
             return
         
+        # 切换项目会替换当前图片和整图标注，先把描述框里未到防抖的输入提交到旧项目。
+        self._flush_pending_image_description()
         self._is_setting_project = True
         
         # 项目切换会整体替换标注真值：派生签名缓存必须作废（D33）
@@ -3173,6 +3201,7 @@ class AnnotationInterface(Interface):
         dir_path = directory
         if not os.path.isdir(dir_path):
             return f"错误: 目录不存在: {dir_path}"
+        self._flush_pending_image_description()
 
         is_normalized = (
             os.path.exists(os.path.join(dir_path, "images")) and
@@ -3355,6 +3384,7 @@ class AnnotationInterface(Interface):
 
 
     def load_image(self, index, force_reload=False):
+        self._flush_pending_image_description()
         try:
             if 0 <= index < len(self.image_files):
                 new_image_path = self.image_files[index]
@@ -4268,6 +4298,7 @@ class AnnotationInterface(Interface):
     @action("interact.set_task_mode", description="设置标注任务类型。\n- mode：任务类型 id（内置 seg=分割, det=检测, obb=旋转框；插件任务用其贡献的 id）\n- 未知 id 返回可用任务列表且不改变当前状态\n- 切换后绘制按钮按任务声明自动收窄，并影响自动标注的推理方式", category="标注",
             params={"mode": {"type": "str", "description": "任务类型 id，如 det/seg/obb 或插件贡献的任务 id"}}, scope="ui")
     def on_task_changed(self, mode: str = ""):
+        self._flush_pending_image_description()
         # 在 apply_task_mode 之前记录界面当前任务：apply_task_mode 会发
         # TASK_MODE_CHANGED，已注册的 on_task_mode_changed 会把 draw_area.task_mode
         # 同步成新值；事后再读 _current_task_id() 会误判为「任务没变」，跳过了
@@ -5163,6 +5194,7 @@ class AnnotationInterface(Interface):
     def save_current(self, silent=False):
         if not self.current_image_path:
             return "错误: 当前没有打开任何图片"
+        self._flush_pending_image_description()
 
         task_mode = self.draw_area.task_mode
 

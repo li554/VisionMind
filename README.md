@@ -216,7 +216,7 @@ VisionMind/
 └── docs/                        # 文档
 ```
 
-> 默认项目数据目录为当前用户数据目录下的 `projects/`（可用环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖，旧目录 `D:\VisionMindProjects` 只读保留并提示手动迁移，不会自动搬动）。
+> 默认项目数据目录为当前用户主目录下的 `VisionMindProjects/`（如 `C:\Users\<用户名>\VisionMindProjects`），可在配置界面「项目根目录」选择，或通过环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖；旧目录 `D:\VisionMindProjects` 只读保留并提示手动迁移，不会自动搬动。
 > 运行时输出统一在 `outputs/`：`sessions`（Agent 会话、`agent.test_action` / `agent.review` 报告、对话与回放汇总 JSON）、
 > `logs`（`crash_log_*.txt`、`mcp_core.log`）、`states`（`first_run.json`、`mcp_core.json`）。开发期临时产物放
 > `external/tmp/`（例如流程测试项目 `external/tmp/flowtests/projects`）。

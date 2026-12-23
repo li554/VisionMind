@@ -96,7 +96,7 @@ BUILTIN_MODES: List[DrawingModeSpec] = [
     DrawingModeSpec("ai_rect", "AI 矩形框工具", DrawingMode.AI_RECT, "ai_rect",
                     "AI 矩形框工具 (W/2)", "AI_RECT", "W", 70),
     DrawingModeSpec("point", "关键点标注", DrawingMode.POINT, "point",
-                    "关键点标注 (K/8)", "POINT", "K", 80),
+                    "关键点标注 (K/8)", "KEYPOINT", "K", 80),
 ]
 
 

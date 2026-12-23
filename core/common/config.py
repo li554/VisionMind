@@ -31,7 +31,7 @@ class Config:
     
     # Service Paths
     # 项目目录：环境变量 VISIONMIND_PROJECTS_DIR > core.json 的 outputs_root
-    # > <userdata>/projects（内置默认，不依赖 D 盘；详见 core.common.app_paths.projects_dir）
+    # > <用户主目录>/VisionMindProjects（内置默认；详见 core.common.app_paths.projects_dir）
     PROJECTS_DIR = projects_dir()
     MODELS_DIR = os.path.join(ROOT_DIR, "models")
     BACKEND_DIR = os.path.join(ROOT_DIR, "core", "backend")
