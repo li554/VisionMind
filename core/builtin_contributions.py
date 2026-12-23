@@ -3,7 +3,7 @@
 
 这里刻意使用与 `plugin.json` 的 `contributes` **完全同形**的纯 dict 数据：
 - 任务类型 det / seg / obb
-- 标注格式由插件 `annotation_formats` 贡献，本模块不再声明
+- 标注格式由 annotation 标注插件在清单中贡献
 
 模型清单的来源是模型插件（`plugins/models_*/contributes.models[].catalog`）；
 `resources/models.json` 默认留空，只作可人工编辑的内置扩展位，

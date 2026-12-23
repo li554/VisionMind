@@ -45,7 +45,7 @@ class CoreSettingsManager(QObject):
         super().__init__()
         from .app_paths import resource_root, user_settings_path
         # core/core.json（资源根）只作为随程序发布的只读模板；用户修改统一写到
-        # 用户主目录的 .vm-settings.json，升级覆盖模板也不会丢用户配置。
+        # 用户数据目录的 settings/core.json，升级覆盖模板也不会丢用户配置。
         self._filename = filename
         self._template_path = (
             filename if os.path.isabs(filename)
@@ -71,29 +71,13 @@ class CoreSettingsManager(QObject):
             # 首次启动生成用户设置文件，并把老 core.json 中的用户改动迁入。
             self.save()
 
-    def _legacy_user_file(self) -> str:
-        """旧版打包态可写的 core.json（userdata/config/core/core.json）。
-
-        旧版把用户改动写在这份副本里；新版优先读取 .vm-settings.json，只有它
-        不存在时才用这份旧文件做一次兼容迁移。开发态 config_dir() 等于资源根，
-        旧路径就是只读模板本身，这里不会把它当作用户文件。
-        """
-        if not self._filename or os.path.isabs(self._filename):
-            return ""
-        from .app_paths import config_dir
-        legacy = os.path.abspath(os.path.join(config_dir(), self._filename))
-        template = os.path.abspath(self._template_path)
-        if os.path.normcase(legacy) == os.path.normcase(template):
-            return ""
-        return legacy if os.path.isfile(legacy) else ""
-
     @staticmethod
     def is_session_key(key) -> bool:
         """该键是否是"只在本次运行内有效"的运行时状态（不落盘，审计 D30）。"""
         return isinstance(key, str) and key.startswith(SESSION_KEY_PREFIXES)
 
     def load(self) -> bool:
-        """加载模板配置并叠加用户目录的 .vm-settings.json。
+        """加载模板配置并叠加用户数据目录 settings/core.json 中的覆盖值。
 
         解析/编码/结构错误时返回 False：先备份损坏文件为 ``.corrupt-<timestamp>``，
         原文件保持不动，不覆盖内存中上次成功加载的数据；`load_failed=True` 期间
@@ -103,7 +87,6 @@ class CoreSettingsManager(QObject):
         from .config_io import backup_corrupt_file
         self.last_error = ""
         read_path = self.filepath
-        legacy_source = False
         try:
             template = self._read_template()
             schema = deepcopy(template)
@@ -113,17 +96,7 @@ class CoreSettingsManager(QObject):
                 if key:
                     data[key] = item.get('value', item.get('default'))
             explicit = set()
-            template_values = {}
-            for item in template:
-                tkey = item.get('key')
-                if tkey:
-                    template_values[tkey] = item.get('value', item.get('default'))
             legacy_full = False
-            if not os.path.exists(read_path):
-                legacy = self._legacy_user_file()
-                if legacy:
-                    read_path = legacy
-                    legacy_source = True
             if os.path.exists(read_path):
                 with open(read_path, 'r', encoding='utf-8-sig') as f:
                     loaded = json.load(f)
@@ -140,7 +113,7 @@ class CoreSettingsManager(QObject):
                     # （test_settings_schema_resilience S3 的旧 core.json 形态）。
                     # 旧版 userdata 副本可能带完整元数据，但新版必须保留当前模板
                     # 的标题/说明/类型，只迁用户值，不能整份替换成旧模板。
-                    legacy_full = (not legacy_source) and bool(loaded) and not any(
+                    legacy_full = bool(loaded) and not any(
                         ('title' in it and 'type' in it) for it in loaded
                     )
                     if legacy_full:
@@ -185,13 +158,7 @@ class CoreSettingsManager(QObject):
                             schema.append(item)
                             by_key[key] = item
                         data[key] = value
-                        # 旧版 userdata 的 core.json 往往是整份模板快照，
-                        # 其中绝大部分键从未被用户改过。迁移时只把
-                        # 模板新增键或值确实偏离模板的键标为显式覆盖；
-                        # 否则升级后的新默认值会被旧快照永久锁死。
-                        if (not legacy_source or key not in template_values
-                                or value != template_values[key]):
-                            explicit.add(key)
+                        explicit.add(key)
             self._template_schema = deepcopy(template)
             self._explicit_keys = explicit
             # 确保模板里没有的旧会话键不会通过内存重新落盘。
@@ -217,11 +184,7 @@ class CoreSettingsManager(QObject):
         self._data = data
         self.load_failed = False
         if is_main_process():
-            if legacy_source:
-                print("[CoreSettingsManager] Migrated legacy settings from %s -> %s"
-                      % (read_path, self.filepath))
-            else:
-                print(f"[CoreSettingsManager] Loaded settings from {self.filepath}")
+            print(f"[CoreSettingsManager] Loaded settings from {self.filepath}")
             # 诊断：schema 元数据大面积丢失（只剩纯值条目）时给出明确提示。
             # 这种情况下设置界面只能降级显示（曾导致启动时 KeyError: 'title'），
             # 文件可用 `git checkout core/core.json` 恢复元数据。
@@ -276,7 +239,7 @@ class CoreSettingsManager(QObject):
         return schema
 
     def save(self, force: bool = False) -> bool:
-        """保存用户覆盖配置到 .vm-settings.json（绝不改写 core/core.json）
+        """保存用户覆盖配置到 settings/core.json（绝不改写模板 core/core.json）
 
         **会话态键一律跳过**（审计 D30）：它们只存在于内存里的 `_data`，因此"上次看到
         第几张图"这类状态仍然可用，但不会污染受版本控制的配置文件，也不会让每次切图都

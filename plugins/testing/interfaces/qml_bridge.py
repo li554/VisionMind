@@ -9,7 +9,7 @@ QML 不直接调用界面方法，一律通过这里暴露的模型与槽：
     Theme        色表（跟随 qconfig 深浅主题）
 
 步骤数据沿用旧格式（扁平键：{"action": ..., "description": ..., <参数名>: 值}），
-和 TestInterface._steps、config/scenario_*.json、agent action 完全一致，
+和 TestInterface._steps、flow_configs/scenario_*.json、agent action 完全一致，
 所以两种界面可以共用同一份数据。
 """
 
@@ -1542,7 +1542,7 @@ class TestQmlBridge(QObject):
 
     @Slot()
     def openRecipe(self):
-        """打开配方对话框：先把 config/scenario_*.json 的清单读进来"""
+        """打开配方对话框：先把 flow_configs/scenario_*.json 的清单读进来"""
         self.refreshRecipes()
         self._recipe_name = ''
         self._recipe_desc = ''

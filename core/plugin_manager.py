@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from typing import Dict, List, Any, Optional, Callable
 
 from core.common.action_registry import action
-from core.common.app_paths import config_dir, userdata_root
+from core.common.app_paths import settings_dir, userdata_root
 
 
 class CapabilityError(RuntimeError):
@@ -1809,7 +1809,7 @@ class PluginManager:
     def _install_base(self) -> str:
         """插件安装根目录：优先独立的用户插件目录，绝不往内置 plugins/ 安装。
 
-        只读安装包（打包态）下回退到 userdata/plugins，并把该目录追加进
+        只读安装包（打包态）下回退到 <用户数据根>/plugins，并把该目录追加进
         plugin_dirs，使下次启动仍能发现已安装插件。
         """
         candidates = list(reversed(self.plugin_dirs))
@@ -1837,7 +1837,7 @@ class PluginManager:
 
     def _legacy_meta_dir(self) -> str:
         """旧版来源标记目录（早期版本为每个插件写一个 <id>.json）。"""
-        return os.path.join(config_dir(), "plugin_meta")
+        return os.path.join(settings_dir(), "plugin_meta")
 
     def _migrate_legacy_meta(self) -> bool:
         """把旧 plugin_meta/<id>.json 并入 plugins.json 的 _sources，并清掉旧目录。"""

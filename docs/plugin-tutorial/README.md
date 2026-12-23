@@ -50,8 +50,8 @@ conda run -n sam3 python core/main.py
 conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 ```
 
-> 注意：`--test` 的参数是 **config/ 下的文件名**，不是相对路径。
-> 传 `config/scenario_plugin_tutorial.json` 会被解析成 `config/config/...`。
+> 注意：`--test` 的参数是 **flow_configs/ 下的文件名**，不是相对路径。
+> 传 `flow_configs/scenario_plugin_tutorial.json` 会被解析成 `flow_configs/flow_configs/...`。
 >
 > 该测试依赖两个教程插件已启用。未启用时会在第一个断言处提示
 > “教程插件加载检查：quality 与 hello_demo 需已启用（core/plugins.json 改 true 后重启）”，
@@ -72,16 +72,16 @@ conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 ## 用内置 testing 插件调试
 
 plugins/testing 是内置插件（order=11，随主程序默认启用），入口在左侧导航「自动化测试」。
-它把 config/scenario_*.json 变成可视化编辑对象，不必手写 JSON：
+它把 flow_configs/scenario_*.json 变成可视化编辑对象，不必手写 JSON：
 
 - 左侧「动作工具箱」按 ActionRegistry 的分类列出可用 action，双击加入步骤；
 - 中间是步骤列表，右侧属性面板按 action 的 params 生成输入框，assert 步骤同样可视化；
-- 顶部可加载/保存 config/scenario_*.json、把当前步骤序列保存为配方（recipe）并导入导出；
+- 顶部可加载/保存用户数据目录的 `flow_configs/scenario_*.json`、把当前步骤序列保存为配方（recipe）并导入导出；
 - 「运行 / 停止」直接调用 TestEngine；「录制」用 ActionRecorder 采集界面操作，停止时保存成
-  config/scenario_*.json，与 --test 使用的 JSON 格式完全一致；
-- 「回放」选中 config/scenario_*.json 直接运行，改完插件后用它做快速回归。
+  `flow_configs/scenario_*.json`，与 --test 使用的 JSON 格式完全一致；
+- 「回放」选中 `flow_configs/scenario_*.json` 直接运行，改完插件后用它做快速回归。
 
-录制与回放产生的会话、报告在 outputs/sessions，日志在 outputs/logs；开发期的临时项目目录
+录制与回放产生的会话、报告在 `agent_sessions/`，日志在 `logs/`；开发期的临时项目目录
 放在 external/tmp/，例如流程测试的项目目录 external/tmp/flowtests/projects。
 
 ## 插件系统速查
@@ -96,8 +96,8 @@ plugins/testing 是内置插件（order=11，随主程序默认启用），入�
 | 发布状态事件 | service/interface | `event_bus.publish_state("{plugin_id}.{event}", data)` |
 | 配置页 | `plugins/<id>/config.json` | 顶层为字段数组，设置页（QML）自动生成页面 |
 | Agent 知识 | `PLUGIN.md` + `register_prompt_section` | 角色、规则、指标定义 |
-| 自动化测试 | `config/scenario_*.json` | `core/main.py --test <文件名>` |
-| 可视化编辑 / 录制 / 回放测试 | 内置 `plugins/testing` 页面 | 动作工具箱 → 步骤列表 → 属性面板；录制保存 `config/scenario_*.json`，选中即可回放 |
+| 自动化测试 | `flow_configs/scenario_*.json` | `core/main.py --test <文件名>` |
+| 可视化编辑 / 录制 / 回放测试 | 内置 `plugins/testing` 页面 | 动作工具箱 → 步骤列表 → 属性面板；录制保存 `flow_configs/scenario_*.json`，选中即可回放 |
 | 只贡献能力、不要页面 | `plugin.json` + `contributes` | `models/taskTypes/formats/commands/settings/services`，可省略 `entry` |
 | 自定义模型的类型从哪来 | 模型插件 | 类型由 `contributes.models` 决定，插件禁用则类型消失；自训练 YOLO 是 `requireWeights` 类型，由用户添加实例。实例记录不会随插件消失：留在 `core.json` 的 `custom_models.instances`，启动或卸载时日志提示为孤儿实例，重装插件即恢复，`resource.remove_custom_model` 可清理 |
 | 让标注界面适配新任务 | `contributes.taskTypes[i].annotation` | `modes/defaultMode/shapeType/buttonTask/drawEnabled`；不声明则按 `shapeKinds` 推导 |
@@ -120,7 +120,7 @@ docs/plugin-tutorial/
 
 - [插件开发指南技能](../../.agents/skills/visionmind-plugin-guide/SKILL.md)
 - [项目规则](../../.trae/rules/project_rules.md)
-- [测试流程示例](../../config/scenario_plugin_tutorial.json)
+- [测试流程示例](../../flow_configs/scenario_plugin_tutorial.json)
 - [插件协议 v2：贡献点](../architecture/visionmind/03-contribution-points.md)
 - [id 规约：同一概念只有一个规范 id](../architecture/visionmind/03-contribution-points.md#22-id-规约同一概念只有一个规范-id)
 
@@ -164,7 +164,7 @@ python -m core.plugin_pack inspect dist/hello_demo.vm
 安装方式有两种，效果一致：配置页「插件管理」→「安装插件…」选 `.vm`；或让 Agent 执行
 `plugin.install({"path": "dist/hello_demo.vm"})`。安装后落在 `plugins/<id>` 并**立即加载**；
 升级同一 id 会把旧目录整体备份到 `plugins/.backup/<id>-<时间戳>`。目录不再区分内置与用户安装，
-来源记在 `core/plugins.json` 的 `_sources`（打包态为 `userdata/config/core/plugins.json`）：只有 `user` 的插件能卸载，
+来源记在 `settings/plugins.json` 的 `_sources`（首次从 `core/plugins.json` 模板复制）：只有 `user` 的插件能卸载，
 被其它插件依赖时卸载会被拒绝。
 
 注意三点：

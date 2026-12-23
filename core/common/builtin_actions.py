@@ -1198,7 +1198,7 @@ class BuiltinActions:
         self._save_action_test_report(report, save_report)
         return all_ok
 
-    @action("agent.verify_saved_session", read_only=True, description="验证最近保存的会话文件不包含 base64 图片与全路径映射。\n- save: 是否先调用 save_session 保存当前会话（默认 true）\n- 读取 ~/.corecoder/sessions 目录下最新的会话 JSON 文件，检查：\n  - 不包含 data:image（无 base64）\n  - 不包含 image_splits（无全项目路径划分映射）\n  - 不包含硬编码 hard_samples 全路径映射\n- 任一违规返回 False，同时打印检查详情", category="基础控制", params={"save": "bool"})
+    @action("agent.verify_saved_session", read_only=True, description="验证最近保存的会话文件不包含 base64 图片与全路径映射。\n- save: 是否先调用 save_session 保存当前会话（默认 true）\n- 读取会话目录 <用户数据根>/sessions 下最新的会话 JSON 文件，检查：\n  - 不包含 data:image（无 base64）\n  - 不包含 image_splits（无全项目路径划分映射）\n  - 不包含硬编码 hard_samples 全路径映射\n- 任一违规返回 False，同时打印检查详情", category="基础控制", params={"save": "bool"})
     def agent_verify_saved_session(self, save: bool = True) -> bool:
         """校验最近保存的会话文件是否干净（无 base64 / 无全路径映射）。"""
         if not self._engine or not getattr(self._engine, 'main_window', None):
@@ -1215,7 +1215,8 @@ class BuiltinActions:
                 print(f"    [Verify] save_session 异常: {e}")
                 return False
         import os
-        sess_dir = os.path.expanduser("~/.corecoder/sessions")
+        from core.common.app_paths import sessions_dir
+        sess_dir = sessions_dir()
         if not os.path.isdir(sess_dir):
             print(f"    [Verify] 会话目录不存在: {sess_dir}")
             return False
@@ -1321,7 +1322,7 @@ class BuiltinActions:
 
     @staticmethod
     def _save_action_test_report(report, save_report=""):
-        """保存工具自测报告到 outputs/sessions 目录"""
+        """保存工具自测报告到 <用户数据根>/sessions 目录"""
         try:
             from core.common.app_paths import sessions_dir
             path = save_report or os.path.join(sessions_dir(),
@@ -1621,7 +1622,7 @@ class BuiltinActions:
 
     @staticmethod
     def _save_review_report(report, save_report=""):
-        """保存审查报告到 outputs/sessions 目录"""
+        """保存审查报告到 <用户数据根>/sessions 目录"""
         try:
             from core.common.app_paths import sessions_dir
             path = save_report or os.path.join(sessions_dir(),

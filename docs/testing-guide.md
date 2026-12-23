@@ -5,12 +5,12 @@
 | 层 | 覆盖内容 | 入口 | 产物 |
 | --- | --- | --- | --- |
 | L1 | 纯单测（界面渲染、插件、agent 组件、判分器等，不含主流程） | `python -u tests/run_all.py` | 控制台逐项 PASS/FAIL |
-| L2 | 场景配置结构校验（不启动界面） | `python -u tests/tools/check_scenarios.py` | `outputs/reports/scenarios_check.json` |
-| L3 | 非 Agent 场景回放（配置里不含 `agent.*` 的场景） | `python -u scripts/run_replay.py --run` | `outputs/sessions/replay_all.json` |
-| L4 | 界面知识问答：agent 回答界面问题，按金标准判分 | 见下节 | `outputs/reports/knowledge_qa.json` |
-| L5 | 界面知识一致性（同一控件多来源描述是否打架） | `python -m core.main --test config/scenario_consistency.json` | 场景日志 |
-| L6 | 对话指令（`config/scenario_dialog_extended.json` 的 agent 场景） | 统合入口 `--layers l6` | `outputs/tmp/suite_l6_*.log` |
-| L7 | 工具检索与口语化指令（`scenario_tool_retrieval` / `scenario_paraphrase`） | 统合入口 `--layers l7` | `outputs/tmp/suite_l7_*.log` |
+| L2 | 场景配置结构校验（不启动界面） | `python -u tests/tools/check_scenarios.py` | `_test_outputs/reports/scenarios_check.json` |
+| L3 | 非 Agent 场景回放（配置里不含 `agent.*` 的场景） | `python -u scripts/run_replay.py --run` | `agent_sessions/replay_all.json` |
+| L4 | 界面知识问答：agent 回答界面问题，按金标准判分 | 见下节 | `_test_outputs/reports/knowledge_qa.json` |
+| L5 | 界面知识一致性（同一控件多来源描述是否打架） | `python -m core.main --test scenario_consistency.json` | 场景日志 |
+| L6 | 对话指令（`scenario_dialog_extended.json` 的 agent 场景） | 统合入口 `--layers l6` | 测试日志 |
+| L7 | 工具检索与口语化指令（`scenario_tool_retrieval` / `scenario_paraphrase`） | 统合入口 `--layers l7` | 测试日志 |
 
 一条命令跑全部：
 
@@ -20,7 +20,7 @@ python -u tests/tools/run_full_suite.py --layers l2,l4  # 只跑指定层
 python -u tests/tools/run_full_suite.py --no-judge      # L4 只做程序要点判定，不调大模型判分
 ```
 
-统合脚本把每层日志写到 `outputs/tmp/suite_l*.log`，汇总报告写到 `outputs/reports/full_suite.json`，
+自动化测试产物统一放在仓库根 `_test_outputs/`（已由 `.gitignore` 的 `_*/` 自动忽略）。统合脚本把每层日志写到 `_test_outputs/tmp/suite_l*.log`，汇总报告写到 `_test_outputs/reports/full_suite.json`；
 任一层失败则整体退出码为 1。
 
 ## 运行前置条件
@@ -105,8 +105,8 @@ L4 不是“跑一遍看没报错”，而是给每道题准备一份**人工核
 跑法：
 
 ```bash
-python -u tests/tools/gen_knowledge_scenarios.py                    # 由题库生成 config/scenario_knowledge_qa.json
-python -m core.main --test scenario_knowledge_qa.json               # 只写文件名（--test 会自己拼 config/）
+python -u tests/tools/gen_knowledge_scenarios.py                    # 由题库生成 flow_configs/scenario_knowledge_qa.json
+python -m core.main --test scenario_knowledge_qa.json               # 只写文件名（--test 会自己拼 flow_configs/）
 python -u tests/tools/knowledge_runner.py                            # 从日志切题并按金标准判分
 ```
 
@@ -116,13 +116,13 @@ python -u tests/tools/knowledge_runner.py                            # 从日志
 
 ## 新增/修改测试时注意
 
-- 场景文件统一放 `config/scenario_*.json`，`--test` 参数只写文件名（`core/main.py` 会补 `config/` 前缀），
-  写成 `config/xxx.json` 会被解析成 `config/config/xxx.json`。
+- 流程文件统一放 `flow_configs/scenario_*.json`，`--test` 参数只写文件名（`core/main.py` 会补 `flow_configs/` 前缀），
+  写成 `flow_configs/xxx.json` 会被解析成 `flow_configs/flow_configs/xxx.json`。
 - 场景步骤参数可以平铺在步骤对象里，也可以放进 `params` 对象，两种写法都支持；`run_all.py` 的 L2 校验两种都认。
 - 断言表达式在受限环境执行，可用名称见 `core/common/test_engine.py`（`safe_builtins`），
   没有 `any`/`all`/`open`，需要这类语义时用列表推导加长度判断。
 - 界面知识相关工具（`ui.list`、`ui.search`、`ui.describe`、`ui.dialog_steps`、`ui.rescan`、`ui.coverage`）
-  是 agent 的只读能力，修改扫描逻辑后用 `config/scenario_consistency.json` 快速确认没有出现来源冲突。
+  是 agent 的只读能力，修改扫描逻辑后用 `flow_configs/scenario_consistency.json` 快速确认没有出现来源冲突。
 - 页面是懒加载的：启动时只构建当前页，其它页的菜单与 QML 按钮文案要等这一页第一次被切到才进知识库。
   `MainWindow._refresh_page_knowledge()` 在每次切页后补扫一次；写知识题时要么先 `nav.switch_to` 到目标页，
   要么接受“该页未打开时答不出”的预期。

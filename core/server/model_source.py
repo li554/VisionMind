@@ -4,7 +4,7 @@
 没有服务端专属的模型表结构：
 
 * **类型** = 插件清单 `contributes.models`（`plugin_loader` 已经应用进注册表）
-* **实例** = 用户配置文件（`~/.vm-settings.json` 的显式覆盖，兼容旧 `core.json`）
+* **实例** = 用户配置文件（`VisionMind/config/core.json` 的显式覆盖）
   里的 `custom_models.instances`（界面「添加自定义模型」写的）
 * **创建** = `ModelFactory.create(model_id)`（实例优先、类型次之）
 
@@ -31,7 +31,7 @@ def _rows_of(data: Any) -> List[dict]:
 
     支持三种合法形态：
 
-    * 新版 `~/.vm-settings.json`：``[{"key": "custom_models", "value": {...}}]``；
+    * `VisionMind/config/core.json`：``[{"key": "custom_models", "value": {...}}]``；
     * 旧版 core.json：``{"custom_models": {"instances": [...]}}``；
     * 裸实例数组：``[{"name": ..., "type": ...}]``（测试/手工导出）。
 

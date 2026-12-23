@@ -7,13 +7,13 @@ from pathlib import Path
 
 
 def _load_dotenv():
-    """Load .env (userdata/.env first, then cwd walking up to home). No-op if python-dotenv missing."""
+    """Load .env (<用户数据根>/.env first, then cwd walking up to home). No-op if python-dotenv missing."""
     try:
         from dotenv import load_dotenv
-        # 1) 显式位置：开发态项目根 .env / 打包态 userdata/.env
+        # 1) 显式位置：<用户数据根>/.env（开发态与打包态一致）
         from core.common.app_paths import userdata_root
         env_path = Path(userdata_root()) / ".env"
-        # 2) 回退：从 cwd 向上查找 .env（开发态兼容旧行为）
+        # 2) 回退：从 cwd 向上查找 .env（兼容旧布局）
         if not env_path.exists():
             env_path = Path(".env")
             if not env_path.exists():

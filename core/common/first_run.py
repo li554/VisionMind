@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """首启动状态（packaging-plan.md P5）
 
-- 落盘：userdata/outputs/states/first_run.json（开发态为项目根 outputs/states/first_run.json）；
+- 落盘：<用户数据根>/runtime_state/first_run.json（默认 %LOCALAPPDATA%\\VisionMind\\runtime_state）；
 - 快速路径：is_first_run() 只做一次 os.path.exists（单次 stat），远低于 1s，
   向导弹出判断不得触发任何子进程或重 IO；
 - 环境摘要：优先读安装器写入的 env.json（§3 字段合同），缺失时由向导
@@ -12,7 +12,7 @@ import json
 import os
 import time
 
-from core.common.app_paths import config_dir, state_dir
+from core.common.app_paths import settings_dir, state_dir
 
 SCHEMA = 1
 
@@ -66,8 +66,8 @@ def has_existing_user_data() -> bool:
 
 
 def env_json_path() -> str:
-    """安装器写入的 env.json 路径（打包态 userdata/config/env.json）。"""
-    return os.path.join(config_dir(), "env.json")
+    """安装器写入的 env.json 路径（<用户数据根>/settings/env.json）。"""
+    return os.path.join(settings_dir(), "env.json")
 
 
 def read_env():

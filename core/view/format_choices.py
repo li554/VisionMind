@@ -26,7 +26,7 @@ FORMAT_KEYS: Dict[str, str] = {
 CHOICE_NOTE = "（候选来自已装载的标注格式插件与任务注册表，随插件启停变化）"
 
 #: 候选为空时的提示（追加到 description 末尾）
-EMPTY_HINT = "当前没有可用的标注格式：请确认 annotation_formats 插件已启用。"
+EMPTY_HINT = "当前没有可用的标注格式：请确认 annotation 标注插件已启用。"
 
 #: 配置值不在候选里、被回落成候选首项（%s=原值，%s=新值）
 FALLBACK_NOTE = "原值 %s 已被回落为 %s。"

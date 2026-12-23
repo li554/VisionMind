@@ -8,7 +8,7 @@
     remote.server_remove server_id=lab
 
 远端服务器是核心能力（状态在 core.backend.remote_servers，写在
-outputs/states/remote_servers.json），与是否启用标注插件无关，因此动作在这里
+    runtime_state/remote_servers.json），与是否启用标注插件无关，因此动作在这里
 注册并归属「核心 → 平台能力」。历史上这 5 条动作挂在标注页面上，卸载标注插件
 会连带丢掉远端动作，已迁回核心。
 """

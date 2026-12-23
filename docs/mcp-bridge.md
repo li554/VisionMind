@@ -117,7 +117,7 @@ curl -s http://127.0.0.1:8792/mcp \
 - **关闭软件时关闭 MCP**（默认开启）：关闭软件时停止由软件启动的 MCP；
   关闭该选项后 MCP 独立常驻，软件退出不影响它。
 
-启动后 token 写入 `outputs/states/mcp_core.json`（运行状态目录，不纳入版本库），
+启动后 token 写入用户数据根下的 `runtime_state/mcp_core.json`（运行状态目录，不纳入版本库），
 客户端从该文件读取 token。若 MCP 已在运行，点击启动只会复用，不会重复拉起。
 
 ## 6. CLI（vm）

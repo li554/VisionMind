@@ -7,7 +7,6 @@ import json
 import logging
 import time
 from typing import List, Dict, Any, Optional
-from core.common.config import Config
 from core.common.settings import settings
 from core.common import breadcrumb
 from core.backend.utils import find_label_file
@@ -40,23 +39,27 @@ class DatasetService:
     def __init__(self, output_root=None):
         if output_root is None:
             try:
-                output_root = settings.get("output_dir", Config.OUTPUTS_DIR)
+                output_root = settings.get("output_dir", "") or ""
             except:
                 if settings.DEBUG:
                     raise
-                output_root = Config.OUTPUTS_DIR
+                output_root = ""
         self.output_root = output_root
 
     def import_and_normalize(self, source_dir: str, project_name: str = None, output_root: str = None, force=False, progress_callback=None, stage_callback=None):
         """
-        Imports a dataset from source_dir, copies it to outputs/<project_name>,
-        and ensures a normalized structure with det/ and seg/ subfolders.
+        Imports a dataset from source_dir into <output_root>/<project_name>.
+
+        必须指定项目输出根目录（output_root 或已激活项目的 output_dir），
+        不再写入全局 outputs/ 兜底目录；没有项目时返回错误。
         """
         if not project_name:
             project_name = os.path.basename(source_dir)
 
         # 1. Define base output paths
-        root = output_root or self.output_root
+        root = output_root or self.output_root or ""
+        if not root:
+            return {"status": "error", "message": "未指定项目目录，请先创建或激活项目后再导入。"}
         project_output_dir = os.path.join(root, project_name)
 
         # Check if project already exists

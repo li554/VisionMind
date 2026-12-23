@@ -22,7 +22,7 @@
                 "id": "button.testing_record",
                 "kind": "button",
                 "title": "开始录制 / 停止录制",
-                "description": "录制真实界面操作并生成流程文件 config/scenario_<场景名>.json，再点一次保存",
+                "description": "录制真实界面操作并生成流程文件 flow_configs/scenario_<场景名>.json，再点一次保存",
                 "where": "自动化测试页顶部工具栏",
                 "order": 21
             },

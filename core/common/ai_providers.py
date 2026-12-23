@@ -52,13 +52,13 @@ DEFAULT_MAX_OUTPUT = 4096
 # API Key 通过环境变量管理，明文不落 core.json：
 # - 每个提供商一个变量：VISIONMIND_AI_KEY_<提供商ID>（ID 大写，非字母数字转下划线）
 # - 全局兜底变量：VISIONMIND_AI_API_KEY（提供商专属变量缺失时使用）
-# - 持久化文件：userdata/.env（开发态为项目根 .env；已纳入 .gitignore，不进版本库）
+# - 持久化文件：<用户数据根>/.env（默认 %LOCALAPPDATA%\VisionMind\.env，不写源码树）
 ENV_KEY_PREFIX = "VISIONMIND_AI_KEY_"
 ENV_KEY_GLOBAL = "VISIONMIND_AI_API_KEY"
 
 
 def _env_file() -> str:
-    """显式 .env 路径（开发态为项目根 .env；打包态为 userdata/.env），惰性求值。"""
+    """显式 .env 路径（<用户数据根>/.env），惰性求值。"""
     from .app_paths import userdata_root
     return os.path.join(userdata_root(), ".env")
 
@@ -82,7 +82,7 @@ def _save(data):
 
 
 def _load_env_file():
-    """把 .env（开发态项目根、打包态 userdata）加载进当前进程环境（不覆盖已有环境变量）。"""
+    """把 <用户数据根>/.env 加载进当前进程环境（不覆盖已有环境变量）。"""
     if not os.path.exists(ENV_FILE):
         return
     try:
@@ -133,6 +133,7 @@ def _write_env_var(name, value):
         out.append(f"{name}={value}")
     text = "\n".join(out).strip("\n")
     try:
+        os.makedirs(os.path.dirname(ENV_FILE), exist_ok=True)
         with open(ENV_FILE, "w", encoding="utf-8") as f:
             f.write((text + "\n") if text else "")
     except OSError:

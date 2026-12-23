@@ -28,7 +28,7 @@ def _handlers() -> List[Type[AnnotationFormat]]:
 def _require_handlers(action: str) -> List[Type[AnnotationFormat]]:
     handlers = _handlers()
     if not handlers:
-        raise RuntimeError("标注格式未装载（%s）：请确认插件 annotation_formats 已加载" % action)
+        raise RuntimeError("标注格式未装载（%s）：请确认 annotation 标注插件已加载" % action)
     return handlers
 
 

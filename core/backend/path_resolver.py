@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
-"""模型路径解析器 - 从 core.json 读取模型路径配置，替代 config.py"""
+"""模型路径解析器 - 从只读模板 core.json 与用户覆盖 config/core.json 读取模型路径配置。"""
 import json
 import os
 from typing import Optional, Dict, Any
 
-# 资源根：相对路径（weights/xxx 等）基于资源根解析；配置文件走 app_paths（打包态落 userdata）
-from core.common.app_paths import resource_root, user_config_path
+# 资源根：相对路径（weights/xxx 等）基于资源根解析。
+from core.common.app_paths import resource_root
 
 
 def _config_path() -> str:
-    """core.json 路径（惰性求值，确保 --userdata 初始化后再解析）。"""
-    return user_config_path(os.path.join("core", "core.json"))
+    """只读模板 core/core.json 的路径（用户值从 config/core.json 叠加）。"""
+    return os.path.join(resource_root(), "core", "core.json")
 
 # 缓存
 _data: Dict[str, Any] = {}
@@ -42,7 +42,7 @@ def _load_config():
             _data = {"files": files}
         else:
             _data = full_data.get("model_paths", {})
-        # 用户设置覆盖文件（~/.vm-settings.json）优先于只读模板 core.json。
+        # 用户设置覆盖文件（VisionMind/config/core.json）优先于只读模板 core.json。
         # 尤其是 custom_models 实例表/模型路径，运行期间只写用户文件。
         from core.common.app_paths import user_settings_path
         user_path = user_settings_path()

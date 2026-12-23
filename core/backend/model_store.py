@@ -29,7 +29,7 @@ from core.common.app_paths import resource_root
 
 
 def _env_var(name: str):
-    """读环境变量；未设置时兜底解析 userdata/.env（python-dotenv 可缺失）。"""
+    """读环境变量；未设置时兜底解析 <用户数据根>/.env（python-dotenv 可缺失）。"""
     v = os.environ.get(name)
     if v:
         return v.strip()
@@ -460,7 +460,7 @@ def import_folder(folder: str) -> dict:
 
 
 def cloud_endpoint() -> dict:
-    """云端 endpoint 解析（P6 接线）：环境变量（或 userdata/.env）优先，
+    """云端 endpoint 解析（P6 接线）：环境变量（或 <用户数据根>/.env）优先，
     模型清单 cloud 占位的显式 endpoint 兜底。恒返回 dict，无网络探测。"""
     cloud_list = load_manifest().get("cloud", []) or []
     env_name = "VISIONMIND_CLOUD_API_BASE"

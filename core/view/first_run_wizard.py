@@ -184,7 +184,7 @@ class FirstRunWizard(QDialog):
         lay.setSpacing(10)
         lay.addWidget(TitleLabel("推理来源"))
         lay.addWidget(BodyLabel(
-            "选择默认推理方式并随首启动配置保存（outputs/states/first_run.json）。"
+            "选择默认推理方式并随首启动配置保存（runtime_state/first_run.json）。"
             "模型权重可随时在「模型管理」页与「设置 → 远程服务器」调整；"
             "修改推理来源请删除该状态文件后重启，向导会再次出现。"))
 
@@ -202,7 +202,7 @@ class FirstRunWizard(QDialog):
         self._cloud_hint.setWordWrap(True)
         lay.addWidget(CaptionLabel(
             "文本/示例推理请求发送到你配置的自建推理服务（VISIONMIND_CLOUD_API_BASE，"
-            "可写入 userdata/.env，访问令牌用 VISIONMIND_CLOUD_API_TOKEN）。"
+            "可写入用户数据目录的 .env，访问令牌用 VISIONMIND_CLOUD_API_TOKEN）。"
             "普通模型推理与交互式标注仍在本机执行；"
             "服务未配置或不可达时会明确提示错误，不会静默回退到本地。"))
         lay.addWidget(self._cloud_hint)
@@ -229,7 +229,7 @@ class FirstRunWizard(QDialog):
         else:
             self._cloud_hint.setText(
                 "当前未检测到云端服务地址；选择云向后需先配置 VISIONMIND_CLOUD_API_BASE"
-                "（环境变量或 userdata/.env），否则文本/示例推理会提示未配置。")
+                "（环境变量或用户数据目录的 .env），否则文本/示例推理会提示未配置。")
 
     def _selected_inference(self) -> str:
         return "cloud" if self._cloud_rb.isChecked() else "local"

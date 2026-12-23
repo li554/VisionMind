@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """客户端维护的「远端服务器列表」+ 实时模型目录。
 
-- 服务器列表：outputs/states/remote_servers.json（不写 core.json、不写插件清单）
-- 模型缓存：outputs/cache/remote_models.json（服务器离线时回退，仅作展示）
+- 服务器列表：<用户数据根>/runtime_state/remote_servers.json（不写 core.json、不写插件清单）
+- 模型缓存：<用户数据根>/cache/remote_models.json（服务器离线时回退，仅作展示）
 - 远端模型对外 id：remote:<server_id>:<model_id>
 
 服务器只装插件即可；客户端不必安装服务器那份插件代码，菜单数据全部来自

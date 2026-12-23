@@ -14,10 +14,10 @@
      普通模型与交互式标注仍在本机执行）；
   3. **完成**：保存选择并可用勾选框跳转「模型管理」页下载 / 导入模型权重。
 
-向导选择写入 `outputs\states\first_run.json`（开发态为仓库根 `outputs\states\`）。
+向导选择写入 `runtime_state\first_run.json`（开发态与安装版一致，默认 `%LOCALAPPDATA%\VisionMind\runtime_state\`）。
 **更换推理来源**：关闭软件，删除该文件后重新启动，向导会再次出现。
 
-> 云端辅助推理需要配置 `VISIONMIND_CLOUD_API_BASE`（可写入 `userdata\.env`），按服务端要求可配
+> 云端辅助推理需要配置 `VISIONMIND_CLOUD_API_BASE`（可写入数据根下的 `.env`），按服务端要求可配
 > `VISIONMIND_CLOUD_API_TOKEN`。未配置或服务不可达时界面会明确报错，不会静默回退到本地。
 > 「云端·需连接」只是未配置 / 未连通的状态提示；请先确认 endpoint 与服务可连通。
 
@@ -35,7 +35,7 @@
 
 ## 3. 日志、诊断与反馈
 
-- 运行日志/崩溃文件位于 `outputs\logs\`（开发态 `仓库根\outputs\logs\`；打包态 `userdata\outputs\logs\`）。
+- 运行日志/崩溃文件位于 `logs\`（开发态与安装版一致，默认 `%LOCALAPPDATA%\VisionMind\logs\`）。
   - `app.log`：常规运行日志（按大小滚动，如 8 MB × 5 份）；
   - `crash\`：未捕获异常与崩溃转储。
 - 标题栏 **? →「复制诊断信息」** 或错误弹窗上的同名按钮：复制软件版本、平台、Python/PySide6 版本、
@@ -46,11 +46,11 @@
 
 ## 4. 备份与恢复
 
-- **备份**：退出软件后，整体复制 `userdata\` 目录（含 `config\` 配置、`outputs\` 日志与状态）以及用户主目录下的
+- **备份**：退出软件后，整体复制用户数据目录（默认 `%LOCALAPPDATA%\VisionMind`，含 `settings\` 用户设置、`flow_configs\` 流程配置、`plugins\` 用户插件、`agent_sessions\` 对话记录、`logs\` 日志、`runtime_state\` 运行状态等）以及用户主目录下的
   `VisionMindProjects\` 项目数据（若在配置界面改过「项目根目录」，复制该目录）到安全位置。
-- **恢复**：退出软件，将备份的 `userdata\` 与 `VisionMindProjects\` 放回原位置（`userdata\` 安装版可在安装目录或 `%LOCALAPPDATA%\VisionMind` 下）。
+- **恢复**：退出软件，将备份的用户数据目录与 `VisionMindProjects\` 放回原位置（便携版在安装目录，安装版/开发态默认在 `%LOCALAPPDATA%\VisionMind`）。
 - 模型权重较大，位于独立的 `weights\` / 缓存目录，可按需另行备份，不必随每次备份复制。
-- 卸载默认不会删除 `userdata\`、`deps\` 或项目数据；需要彻底清理时请先备份再手动删除。
+- 卸载默认不会删除用户数据目录、`deps\` 或项目数据；需要彻底清理时请先备份再手动删除。
 
 ## 5. 校验安装包 / 备份（可选）
 
@@ -66,7 +66,7 @@ Get-FileHash -Algorithm SHA256 .\VisionMind-Setup-<版本>.exe
 
 ## 6. 卸载
 
-- **安装版**：开始菜单 → VisionMind → **卸载 VisionMind**；卸载器只移除程序文件，保留 `deps\`、`userdata\` 与项目数据。
+- **安装版**：开始菜单 → VisionMind → **卸载 VisionMind**；卸载器只移除程序文件，保留 `deps\`、用户数据与项目数据。
 - **便携版**：删除解压目录即可；如需清理配置，再删除 `%LOCALAPPDATA%\VisionMind`（若存在）。
 - 需要彻底清理时，在确认备份后手动删除安装目录、`%LOCALAPPDATA%\VisionMind` 与旧版遗留的
   `D:\VisionMindProjects`（旧目录不会自动迁移或删除）。

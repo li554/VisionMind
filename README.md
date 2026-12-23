@@ -196,8 +196,7 @@ VisionMind/
 │   ├── main_window.py           # 主窗口
 │   └── main.py                  # 启动入口
 ├── plugins/                     # 随程序发布的内置插件（只读；升级时整体替换）
-│   ├── annotation/              # 手动标注
-│   ├── annotation_formats/      # 标注格式导入导出
+│   ├── annotation/              # 手动标注（含内置标注格式解析/导出）
 │   ├── dashboard/               # 项目大厅
 │   ├── version/                 # 版本管理
 │   ├── testing/                 # 自动化测试（编辑器 / 录制 / 回放）
@@ -209,18 +208,17 @@ VisionMind/
 │   ├── models_wevision/         # WeViSion 多任务示范模型
 │   ├── .backup/                 # 安装或升级前的旧版本备份
 │   └── ...                      # 更多插件陆续开放（系统配置为核心内置模块）
-├── config/                      # 测试场景（scenario_*.json）；插件启停与来源在 core/plugins.json
-├── outputs/                     # 运行时输出（sessions / logs / states）
 ├── resources/                   # 资源文件（图标、主题、示例、配方）
 ├── scripts/                     # 辅助脚本（run_dialog.py / run_replay.py）
-├── plugins_user/                # 用户安装的插件（开发态，安装用户插件时按需创建；打包态位于 userdata，不随源码提交）
 └── docs/                        # 文档
 ```
 
-> 默认项目数据目录为当前用户主目录下的 `VisionMindProjects/`（如 `C:\Users\<用户名>\VisionMindProjects`），可在配置界面「项目根目录」选择，或通过环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖；旧目录 `D:\VisionMindProjects` 只读保留并提示手动迁移，不会自动搬动。
-> 用户在界面修改的配置统一保存在用户主目录的 `.vm-settings.json`；`core/core.json` 只是随版本发布的只读模板，升级覆盖模板不会丢用户配置。程序内置插件在 `plugins/`，用户自行安装的插件放在独立的用户插件目录（开发态 `plugins_user/`，打包态 `userdata/plugins_user/`），升级不会覆盖或删除。
-> 运行时输出统一在 `outputs/`：`sessions`（Agent 会话、`agent.test_action` / `agent.review` 报告、对话与回放汇总 JSON）、
-> `logs`（`crash_log_*.txt`、`mcp_core.log`）、`states`（`first_run.json`、`mcp_core.json`）。开发期临时产物放
+> 默认项目数据目录为当前用户主目录下的 `VisionMindProjects/`（如 `C:\Users\<用户名>\VisionMindProjects`），可在配置界面「项目根目录」选择，或通过环境变量 `VISIONMIND_PROJECTS_DIR` 覆盖。
+> 用户设置统一位于用户数据目录的 `settings/` 下：`core.json` 保存界面修改的核心设置，`plugins.json` 保存插件启停状态与来源标记，`plugins/<插件ID>/config.json` 保存各插件自己的配置。仓库里的 `core/core.json`、`core/plugins.json`、`plugins/*/config.json` 只是随版本发布的只读模板，升级覆盖模板不会丢用户配置。
+> 所有可写运行数据统一在用户数据目录（Windows 默认 `%LOCALAPPDATA%\VisionMind`，开发态与安装版一致，可用 `VISIONMIND_USERDATA` 覆盖）：`settings/`（核心设置、插件开关与插件配置）、`flow_configs/`（录制、回放与自动化测试流程）、`plugins/`（用户安装的插件，按需创建）、`agent_sessions/`（Agent 对话记录）、`logs/`（崩溃与运行日志）、`runtime_state/`（首启记录、远程服务器清单、MCP 服务状态与令牌）、`cache/`（模型与界面缓存）、`.env`。源码目录不存放运行数据。
+>
+> 自动化测试产物不属于软件内容，统一写入仓库根 `_test_outputs/`（`VISIONMIND_TEST_OUTPUTS_DIR` 可覆盖）。`.gitignore` 的 `_*/` 规则会自动忽略任意层级下划线开头的目录。
+> 开发期临时产物放
 > `external/tmp/`（例如流程测试项目 `external/tmp/flowtests/projects`）。
 > `external/`（视频工程、安装器、插件包等外围项目）、`docs/not-exposed/`、`tests/` 不随主仓库发布。
 
@@ -259,7 +257,7 @@ pip install -r requirements.txt
 # 启动主程序
 python -m core.main
 
-# 以自动化测试模式启动（配置在 config/ 下）
+# 以自动化测试模式启动（流程文件在用户数据目录的 flow_configs/ 下）
 python -m core.main --test scenario_annotation.json
 ```
 
@@ -387,7 +385,7 @@ class IPlugin(ABC):
 
 ### 自动化测试
 
-编写 JSON 测试配置（放在 `config/`，文件名以 `scenario_` 开头），启动时通过 `--test` 参数加载：
+编写 JSON 流程文件（放在 `flow_configs/`，文件名以 `scenario_` 开头），启动时通过 `--test` 参数加载：
 
 ```json
 {
@@ -403,8 +401,8 @@ class IPlugin(ABC):
 }
 ```
 
-文件名以 `scenario_` 开头（旧 `test_` 开头的配置仍可加载）。`--test` 只写文件名即可，写成
-`config/xxx.json` 会被拼成 `config/config/xxx.json`。
+文件名以 `scenario_` 开头（旧 `test_` 开头的配置仍可加载）。`--test` 只写文件名即可，
+程序从用户数据目录的 `flow_configs/`（默认 `%LOCALAPPDATA%\VisionMind\flow_configs\`）解析；也可直接传绝对路径。
 
 - 单测回归：`python -u tests/run_all.py`
 - 全量七层（单测 / 配置校验 / 场景回放 / 界面知识问答 / 一致性 / 对话扩展 / 工具检索）：
@@ -415,7 +413,7 @@ class IPlugin(ABC):
 详细说明见 [自动化测试指南](docs/testing-guide.md)。
 
 内置 `testing` 插件提供可视化测试编辑器（动作工具箱 / 步骤列表 / 步骤属性面板）与录制、回放：
-录制结果直接保存为 `config/scenario_*.json`，与 `--test` 使用同一格式；在文件列表选中配置文件即可回放。
+录制结果直接保存为用户数据目录下的 `flow_configs/scenario_*.json`，与 `--test` 使用同一格式；在文件列表选中配置文件即可回放。
 
 ***
 

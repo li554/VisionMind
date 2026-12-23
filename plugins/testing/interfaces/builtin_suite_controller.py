@@ -19,7 +19,7 @@ from PySide6.QtCore import (
     QProcessEnvironment, QTimer, Qt, Signal, Slot,
 )
 
-from core.common.app_paths import resource_root
+from core.common.app_paths import resource_root, test_outputs_dir
 
 EVENT_PREFIX = "@@BUILTIN_SUITE@@ "
 
@@ -216,6 +216,7 @@ class BuiltinSuiteController(QObject):
         super().__init__(parent)
         self._interface = interface
         self._root = Path(resource_root()).resolve()
+        self._artifacts_dir = Path(test_outputs_dir()).resolve()
         self._runner = self._root / "tests" / "tools" / "run_builtin_suite.py"
         self._manifest_path = self._root / "tests" / "suite_manifest.py"
         self._manifest = None
@@ -489,16 +490,18 @@ class BuiltinSuiteController(QObject):
         self._elapsed_ms = 0
         stamp = time.strftime("%Y%m%d_%H%M%S")
         self._run_id = "%s_%s_%d" % (stamp, self._mode, os.getpid())
-        run_dir = self._root / "outputs" / "tmp" / "suite_runs" / self._run_id
+        artifacts_root = Path(test_outputs_dir()).resolve()
+        self._artifacts_dir = artifacts_root
+        run_dir = artifacts_root / "suite_runs" / self._run_id
         suffix = 1
         while run_dir.exists():
             suffix += 1
             self._run_id = "%s_%s_%d_%d" % (stamp, self._mode, os.getpid(), suffix)
-            run_dir = self._root / "outputs" / "tmp" / "suite_runs" / self._run_id
+            run_dir = artifacts_root / "suite_runs" / self._run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         self._run_dir = run_dir
         self._cancel_file = run_dir / "cancel.flag"
-        report_path = self._root / "outputs" / "reports" / "suites" / (self._run_id + ".json")
+        report_path = artifacts_root / "reports" / "suites" / (self._run_id + ".json")
         self._report_path = str(report_path)
         plan = {
             "run_id": self._run_id,

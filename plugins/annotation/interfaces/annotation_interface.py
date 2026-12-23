@@ -2612,9 +2612,9 @@ class AnnotationInterface(Interface):
     def _save_recording(self, scenario: dict):
         """保存录制结果到文件"""
         from datetime import datetime
+        from core.common.app_paths import flow_configs_dir
         default_name = f"test_recording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        config_dir = os.path.join(PROJECT_ROOT, "config")
-        default_path = os.path.join(config_dir, default_name)
+        default_path = os.path.join(flow_configs_dir(), default_name)
 
         file_path, _ = QFileDialog.getSaveFileName(
             self, "保存录制流程", default_path,

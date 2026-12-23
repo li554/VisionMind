@@ -46,12 +46,12 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
    - **探测**（子进程输出 JSON：Python / torch / CUDA / GPU / ORT providers）
    - **判定**（仅"未安装 torch"阻断；torch < 2.6 一行提示后放行）
    - **依赖补齐**（S1 在线安装到 `deps\`；失败可重试、可跳过，跳过时相关功能置灰）
-   - **收尾**（写 `userdata\config\env.json`、创建快捷方式、启动应用）
+   - **收尾**（写 `settings\env.json`、创建快捷方式、启动应用）
 4. 应用首次启动会弹**首启动向导**（环境摘要 / 推理来源 / 完成并跳转模型管理页）。
    推理来源默认「本地推理」；「云端辅助推理」仅让文本/示例推理请求走你自建的服务
-   （`VISIONMIND_CLOUD_API_BASE` / `VISIONMIND_CLOUD_API_TOKEN`，可写入 `userdata\.env`），
+    （`VISIONMIND_CLOUD_API_BASE` / `VISIONMIND_CLOUD_API_TOKEN`，可写入用户数据根下的 `.env`），
    普通模型与交互式标注仍在本机执行，未配置或不可达时会明确报错而不会静默回退。
-   选择写入 `userdata\outputs\states\first_run.json`；要更换推理来源，删除该文件后重启即可重新进入向导。
+   选择写入 `runtime_state\first_run.json`；要更换推理来源，删除该文件后重启即可重新进入向导。
 
 ### 目录布局
 
@@ -60,13 +60,19 @@ VisionMind\
 ├─ VisionMind.exe          # 启动器（自检 torch，唯一阻断项）
 ├─ app\                    # 程序本体（bootstrap.py、core\、core\server\、plugins\、resources\、weights\ 内置模型）
 ├─ deps\                   # 私有补齐依赖（删除该目录 = 还原依赖）
-├─ userdata\               # 安装目录可写时在此；否则在 %LOCALAPPDATA%\VisionMind\userdata
-│                          # 说明：项目数据默认保存在 %USERPROFILE%\VisionMindProjects（可在配置界面选择）
-│   ├─ config\env.json     # 启动器与安装器的唯一契约
-│   ├─ config\core\plugins.json  # 插件启停与来源标记（source=user 才可卸载）
-│   ├─ outputs\            # 运行输出：sessions（会话/测试报告）、logs（崩溃与 MCP 日志）、states（运行状态）
+├─ settings\               # 安装目录可写时在根下；否则在 %LOCALAPPDATA%\VisionMind
+│   ├─ env.json            # 启动器与安装器的唯一契约
+│   └─ plugins.json        # 插件启停与来源标记（source=user 才可卸载）
+├─ flow_configs\           # 录制、回放与自动化测试流程 JSON
+├─ plugins\                # 用户插件（与 app\plugins 内置插件分离，按需创建）
+├─ agent_sessions\         # Agent 对话记录与回放结果
+├─ logs\                   # 崩溃与应用/MCP 日志
+├─ runtime_state\          # 运行状态（首启记录、远程服务器清单、MCP 状态与令牌）
+├─ cache\                  # 运行缓存
 └─ docs\                   # 本文档
 ```
+
+> 说明：项目数据默认保存在 `%USERPROFILE%\VisionMindProjects`（可在配置界面选择），不属于应用数据目录。
 
 ---
 
@@ -75,8 +81,8 @@ VisionMind\
 1. 解压 zip 到任意**可写**目录（如 `D:\Tools\VisionMind`）。
 2. 首次运行 `VisionMind.exe`：因尚无 `env.json`，会弹窗提供
    **运行安装向导 / 打开日志 / 退出** —— 选择运行向导完成 Python 选择与依赖补齐。
-3. 便携模式下 `userdata\` 落在程序同级目录，随目录整体迁移；目录只读时自动改用
-   `%LOCALAPPDATA%\VisionMind\userdata`。
+3. 便携模式下 `settings\`、`flow_configs\`、`plugins\`、`agent_sessions\` 等直接落在程序根目录，随目录整体迁移；目录只读时自动改用
+   `%LOCALAPPDATA%\VisionMind`。
 4. 快捷方式、依赖补齐流程与安装版完全一致。
 
 ---
@@ -95,7 +101,7 @@ vm mcp token          :: 打印客户端 token
 ```
 
 - MCP 默认地址 `http://127.0.0.1:8792/mcp`，token 在
-  `userdata\outputs\states\mcp_core.json`；
+  `runtime_state\mcp_core.json`；
 - `vm start` 也可在软件已安装目录直接运行 `vm.cmd`；
 - 便携 zip 没有自动加 PATH，可在解压目录运行 `vm.cmd`，或手动把该目录加入 PATH。
 
@@ -112,7 +118,7 @@ python -m core.main
 
 - 问题：import torch 失败（唯一阻断项）。
 - 办法：按第 1 节命令安装 torch 后点"**重新检测**"。
-- 日志：`userdata\logs\launcher.log`（弹窗中点"否"可直接打开日志目录）。
+- 日志：`logs\launcher.log`（弹窗中点"否"可直接打开日志目录）。
 
 ### 5.2 提示 torch < 2.6 / GPU 构建不匹配
 
@@ -146,8 +152,8 @@ python -m core.main
 
 开始菜单 → VisionMind → **卸载 VisionMind**。
 
-- 卸载会移除程序文件；**`deps\`、`userdata\`（配置、`outputs\` 输出与日志）以及用户主目录下的 `VisionMindProjects\` 项目数据保留**。
-- 备份时退出软件后整体复制 `userdata\` 与用户主目录下的 `VisionMindProjects\`（如自定义了项目根目录则复制该目录）即可；恢复时关闭软件后放回原位置。
+- 卸载会移除程序文件；**`deps\`、用户数据（`settings\`、`flow_configs\`、`plugins\`、`agent_sessions\`、`logs\`、`runtime_state\`、`cache\`、`.env`）以及用户主目录下的 `VisionMindProjects\` 项目数据保留**。
+- 备份时退出软件后整体复制用户数据目录（便携版为安装目录；安装版/开发态默认 `%LOCALAPPDATA%\VisionMind`）与用户主目录下的 `VisionMindProjects\`（如自定义了项目根目录则复制该目录）即可；恢复时关闭软件后放回原位置。
 - 需要彻底清理：手动删除安装目录，以及（如在）`%LOCALAPPDATA%\VisionMind`。
 
 ---

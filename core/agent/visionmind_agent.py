@@ -1309,8 +1309,8 @@ class VisionMindAgent(QObject):
     def save_session(self):
         """保存当前对话到磁盘（含调试元信息）
 
-        保存位置：~/.corecoder/sessions/<id>.json（CoreCoder 标准格式）
-        额外保存：~/.corecoder/sessions/_visionmind_<id>.json（调试用完整快照）
+        保存位置：<用户数据根>/agent_sessions/<id>.json（CoreCoder 标准格式）
+        额外保存：<用户数据根>/agent_sessions/_visionmind_<id>.json（调试用完整快照）
 
         保存前会对消息中的 API Key 等敏感凭据做掩码，避免明文落盘。
         """

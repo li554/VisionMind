@@ -39,16 +39,16 @@ class PluginConfig:
         Args:
             plugin_dir: 插件根目录路径（只读资源根下的插件模板目录）
         """
-        from .app_paths import resource_root, config_dir
+        from .app_paths import resource_root, settings_dir
         self.plugin_dir = plugin_dir
         template_path = os.path.join(plugin_dir, "config.json")
         self.template_path = template_path
-        target_root = config_dir()
+        target_root = settings_dir()
         if target_root == resource_root():
-            # 开发态：读写均在插件目录内，与旧版一致
+            # 仅当 userdata 与资源根重合（显式配置的旧布局）：读写插件模板路径
             self.config_path = template_path
         else:
-            # 打包态：模板在只读插件目录，读写走 userdata/config/plugins/<id>/config.json
+            # 默认：模板在只读插件目录，读写走 <用户数据根>/settings/plugins/<id>/config.json
             plugin_id = os.path.basename(os.path.normpath(plugin_dir))
             self.config_path = os.path.join(target_root, "plugins", plugin_id, "config.json")
             if not os.path.exists(self.config_path) and os.path.exists(template_path):

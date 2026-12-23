@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 import os
 
-from .app_paths import resource_root, projects_dir, weights_dir, outputs_dir
+from .app_paths import resource_root, projects_dir, weights_dir
 from ..version import APP_NAME as _APP_NAME, VERSION as _VERSION
 
 class Config:
@@ -24,7 +24,7 @@ class Config:
     
     # Paths
     # 资源根：开发态为项目根；打包态由 VISIONMIND_HOME 指向 <install>\app（只读）。
-    # 可写路径（projects/outputs/weights）统一走 core.common.app_paths。
+    # 可写路径（projects/weights）统一走 core.common.app_paths。
     ROOT_DIR = resource_root()
     RESOURCE_DIR = os.path.join(ROOT_DIR, "resources")
     QSS_DIR = os.path.join(RESOURCE_DIR, "qss")
@@ -37,7 +37,6 @@ class Config:
     BACKEND_DIR = os.path.join(ROOT_DIR, "core", "backend")
     WEIGHTS_DIR = weights_dir()
     YOLO_DIR = os.path.join(WEIGHTS_DIR, "yolo")
-    OUTPUTS_DIR = outputs_dir()
     
     # Generation Paths (legacy, generation is now a plugin)
     GENERATION_BACKEND_DIR = os.path.join(ROOT_DIR, "plugins", "generation")

@@ -199,7 +199,8 @@ def _iter_py_files(roots: List[str]) -> List[str]:
         if not root or not os.path.isdir(root):
             continue
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs
+                           and not d.startswith(".") and not d.startswith("_")]
             for name in filenames:
                 if name.endswith(".py"):
                     out.append(os.path.join(dirpath, name))
@@ -210,12 +211,13 @@ def _iter_qml_files(roots: List[str]) -> List[str]:
     """插件/宿主里的 QML 文件（只扫界面定义，跳过测试与产物目录）。"""
     out: List[str] = []
     skip_dirs = {"__pycache__", ".backup", "tests", "test", "node_modules",
-                 ".git", "outputs", "external"}
+                 ".git", "external"}
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs
+                           and not d.startswith(".") and not d.startswith("_")]
             for name in filenames:
                 if name.endswith(".qml"):
                     out.append(os.path.join(dirpath, name))

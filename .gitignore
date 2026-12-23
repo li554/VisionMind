@@ -3,12 +3,11 @@
 # 发布内容：core/ plugins/ resources/ docs/（not-exposed 除外）、
 #           scripts/、README 等；config 仅本地测试流程使用
 # 不发布：tests/（内部测试）、external/（外围工程）、
-#         docs/ours/、docs/architecture/（内部文档）、outputs/（运行产物）
+#         docs/ours/、docs/architecture/（内部文档）、_*/（下划线开头的临时/测试目录）
 # ============================================================
 
 # 运行产物 / 本地缓存
 output/
-outputs/
 logs/*
 debug_output/
 /runs/
@@ -18,6 +17,10 @@ __pycache__/
 **/__pycache__/
 *.pyc
 *.pyo
+
+# 所有下划线开头的目录都是本地临时/自动化测试产物（如 _test_outputs/），
+# 不属于软件内容，任意层级自动忽略。
+_*/
 
 # 本地配置与密钥
 settings.json

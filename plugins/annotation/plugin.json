@@ -6,5 +6,75 @@
     "icon": "TAG",
     "order": 2,
     "dependencies": ["dashboard"],
-    "entry": "plugin.py:AnnotationPlugin"
+    "entry": "plugin.py:AnnotationPlugin",
+    "pluginApiVersion": 3,
+    "contributes": {
+        "formats": [
+            {
+                "id": "labelme",
+                "name": "LabelMe",
+                "class": "@formats/labelme_format.py:LabelMeFormat",
+                "priority": 100,
+                "extensions": [".json"],
+                "subdir": "annotations",
+                "universal": true,
+                "uiOrder": 30,
+                "patterns": [{"subdir": "annotations", "glob": "*.json"}]
+            },
+            {
+                "id": "coco",
+                "name": "COCO",
+                "class": "@formats/coco_format.py:COCOFormat",
+                "priority": 100,
+                "extensions": [".json"],
+                "subdir": "coco_annotations",
+                "universal": true,
+                "preferredTask": "seg",
+                "loadKwargs": ["image_path"],
+                "uiOrder": 10,
+                "patterns": [{"subdir": "coco_annotations", "glob": "*_annotations.coco.json"}]
+            },
+            {
+                "id": "yolo",
+                "name": "YOLO",
+                "class": "@formats/yolo_format.py:YOLOFormat",
+                "priority": 100,
+                "extensions": [".txt"],
+                "subdir": "labels",
+                "subdirAliases": ["yoloseg", "yoloobb", "yolodet"],
+                "aliases": ["yolodet"],
+                "loadKwargs": ["image_path"],
+                "patterns": [{"subdir": "labels", "glob": "*.txt"}]
+            },
+            {
+                "id": "voc",
+                "name": "VOC",
+                "class": "@formats/voc_format.py:VOCFormat",
+                "priority": 100,
+                "extensions": [".xml"],
+                "subdir": "voc_annotations",
+                "universal": true,
+                "preferredTask": "det",
+                "uiOrder": 20,
+                "patterns": [{"subdir": "voc_annotations", "glob": "*.xml"}]
+            },
+            {
+                "id": "mask",
+                "name": "Mask",
+                "class": "@formats/mask_format.py:MaskFormat",
+                "priority": 100,
+                "extensions": [".png", ".bmp", ".tif", ".tiff"],
+                "subdir": "masks",
+                "patterns": [{"subdir": "masks", "glob": "*.png"}]
+            },
+            {
+                "id": "sa1b",
+                "name": "SA-1B",
+                "class": "@formats/sa1b_format.py:SA1BFormat",
+                "priority": 100,
+                "extensions": [".json"],
+                "patterns": [{"subdir": "", "glob": "*.json"}]
+            }
+        ]
+    }
 }

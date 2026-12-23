@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 def sessions_root() -> Path:
-    """会话文件目录：outputs/sessions（可用 VISIONMIND_SESSIONS_DIR 覆盖）。"""
+    """会话文件目录：<用户数据根>/sessions（可用 VISIONMIND_SESSIONS_DIR 覆盖）。"""
     try:
         from core.common.app_paths import sessions_dir
         return Path(sessions_dir())

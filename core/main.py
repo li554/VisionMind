@@ -84,8 +84,8 @@ def _setup_plugin_watch(pm):
 
 def main():
     # 解析路径参数（必须最早执行，早于 settings/config 等任何读路径的模块 import）。
-    # --userdata 指定可写数据根；--home 指定只读资源根。启动器打包态注入，
-    # 开发态不传参时 app_paths 回退项目根，行为与旧版一致。
+    # --userdata 指定可写数据根；--home 指定只读资源根。两者都可显式覆盖；
+    # 不传参时开发态与打包态默认都使用用户目录下的可写数据根。
     i = 1
     while i < len(sys.argv):
         if sys.argv[i] == '--userdata' and i + 1 < len(sys.argv):
@@ -99,6 +99,15 @@ def main():
             sys.argv = sys.argv[:i] + sys.argv[i + 2:]
             continue
         i += 1
+
+    # Qt 默认会把 QML 缓存写到 %LOCALAPPDATA%\VisionMind\VisionMind\cache
+    # （OrganizationName + ApplicationName 各一层）；显式指向用户数据根下的
+    # cache/qmlcache，保持“VisionMind/{cache,config,...}”扁平布局。
+    try:
+        from core.common.app_paths import configure_qml_disk_cache
+        configure_qml_disk_cache()
+    except Exception as exc:  # noqa: BLE001 - 缓存目录设置失败不能阻断启动
+        print("[app_paths] 设置 QML 缓存目录失败（已忽略）: %s" % exc)
 
     # httpx 0.28 解析 NO_PROXY 里的 "[::1]" 会抛 InvalidURL，导致任何
     # OpenAI/httpx 客户端构造失败（表现为打开 AI 侧栏后程序退出），启动时先修掉
@@ -231,15 +240,15 @@ def main():
 
     # 3. 初始化 PluginManager
     # 插件目录在只读资源根（打包态为 <install>\app\plugins）；
-    # plugins.json（启停状态）是可写配置：开发态为 core/plugins.json，
-    # 打包态为 userdata/config/core/plugins.json（首次从模板复制）。
-    from core.common.app_paths import resource_root, user_config_path, user_plugins_dir
+    # plugins.json（启停状态）写入 <用户数据根>/config/plugins.json
+    # （首次从 core/plugins.json 模板复制，不修改源码树）。
+    from core.common.app_paths import plugins_config_path, resource_root, user_plugins_dir
     # 内置插件随程序放在 plugins/；用户安装的插件独立放用户目录，程序更新
     # 只替换内置目录时不会覆盖或删除用户插件。插件启停/来源仍记录在
     # plugins.json（按插件 id 合并两个目录的扫描结果）。
     plugins_dir = os.path.join(resource_root(), "plugins")
     user_plugins = user_plugins_dir()
-    config_path = user_config_path(os.path.join("core", "plugins.json"))
+    config_path = plugins_config_path()
 
     pm = PluginManager([plugins_dir, user_plugins], config_path, context)
     pm.load_config()       # 读 core/plugins.json
@@ -402,7 +411,11 @@ def main():
         from PySide6.QtCore import QTimer
         from core.common.test_engine import TestEngine
 
-        config_file = os.path.join(PROJECT_ROOT, "config", test_config) if not os.path.isabs(test_config) else test_config
+        if os.path.isabs(test_config):
+            config_file = test_config
+        else:
+            from core.common.app_paths import flow_configs_dir
+            config_file = os.path.join(flow_configs_dir(), test_config)
         if not os.path.exists(config_file):
             print(f"[TestRunner] 配置文件不存在: {config_file}")
         else:

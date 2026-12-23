@@ -71,29 +71,35 @@ def _maybe_set_default_userdata(argv: list) -> None:
     """未显式指定 userdata 时的默认归属（仅打包态生效）。
 
     打包态标记 = env.json 存在（安装器写入，见 packaging-plan.md §3 env.json 合同）。
-    - 安装目录可写 -> <install>\\userdata（便携 zip 模式）；
-    - 否则 -> %LOCALAPPDATA%\\VisionMind\\userdata（安装版，免管理员）。
+    - 安装目录可写 -> <install>（便携 zip 模式，配置/插件/会话等直接位于根下）；
+    - 否则 -> %LOCALAPPDATA%\\VisionMind（安装版，免管理员）。
     开发态无 env.json，不设置任何环境变量，行为与旧版一致。
     --userdata 参数优先（由 core.main 的 init_paths 覆盖此处默认值）。
     """
     if os.environ.get("VISIONMIND_USERDATA") or "--userdata" in argv:
         return
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    candidates = [
-        os.path.join(_install_root(), "userdata", "config", "env.json"),
-        os.path.join(local, "VisionMind", "userdata", "config", "env.json"),
-    ]
-    if not any(os.path.exists(p) for p in candidates):
-        return  # 开发态 / 未安装：不动
     install = _install_root()
-    try:
-        probe = os.path.join(install, ".write_probe")
-        with open(probe, "w") as f:
-            f.write("x")
-        os.remove(probe)
-        target = os.path.join(install, "userdata")
-    except Exception:
-        target = os.path.join(local, "VisionMind", "userdata")
+    install_markers = [
+        os.path.join(install, "settings", "env.json"),
+    ]
+    local_markers = [
+        os.path.join(local, "VisionMind", "settings", "env.json"),
+    ]
+    has_install = any(os.path.exists(p) for p in install_markers)
+    has_local = any(os.path.exists(p) for p in local_markers)
+    if not (has_install or has_local):
+        return  # 开发态 / 未安装：不动
+    target = os.path.join(local, "VisionMind")
+    if has_install:
+        try:
+            probe = os.path.join(install, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("x")
+            os.remove(probe)
+            target = install
+        except Exception:
+            pass
     os.environ["VISIONMIND_USERDATA"] = target
     print("[bootstrap] userdata 默认归属: %s" % target)
 

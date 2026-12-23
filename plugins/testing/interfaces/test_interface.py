@@ -12,21 +12,14 @@ from core.common.action_registry import action, ActionRegistry
 
 
 def _scenario_config_dir():
-    """测试流程 JSON 的统一目录：开发态为仓库根 config/，打包态为 userdata/config。
+    """测试流程 JSON 的统一目录：<用户数据根>/flow_configs。
 
     不能依赖 os.getcwd()：agent/自动化执行时 cwd 可能已是 plugins/，
     曾把流程误写进 plugins/config/。也不要直接拼 dirname(...)，那样离开
     源码树（打包安装）就指错位置。
     """
-    try:
-        from core.common import app_paths
-        root = app_paths.userdata_root() if app_paths._is_packaged() else app_paths.resource_root()
-        base = os.path.join(root, 'config') if not app_paths._is_packaged() else app_paths.config_dir()
-    except Exception:  # noqa: BLE001
-        base = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__))))),
-            'config')
+    from core.common.app_paths import flow_configs_dir
+    base = flow_configs_dir()
     try:
         os.makedirs(base, exist_ok=True)
     except OSError:
@@ -90,7 +83,7 @@ def list_scenario_files(directory: str) -> list:
 # ─────────────────── 配方管理器 ───────────────────
 
 class TestRecipeManager:
-    """测试流程配方管理器，管理 config/scenario_*.json 文件"""
+    """测试流程配方管理器，管理 flow_configs/scenario_*.json 文件"""
 
     def __init__(self):
         self.config_dir = _scenario_config_dir()
@@ -413,7 +406,7 @@ class TestInterface(Interface):
             return False
 
     def _record_steps(self, name=''):
-        """切换录制状态：未录制则开始，正在录制则停止并保存到 config/scenario_*.json。"""
+        """切换录制状态：未录制则开始，正在录制则停止并保存到 flow_configs/scenario_*.json。"""
         rec = ActionRecorder.instance()
         if rec.is_recording:
             scenario = rec.stop()
@@ -484,14 +477,14 @@ class TestInterface(Interface):
             self._replay_file(path)
 
     @action('testing.start_test_recording',
-            description='开始录制操作流程；若正在录制则停止并保存为 config/scenario_*.json',
+            description='开始录制操作流程；若正在录制则停止并保存为 flow_configs/scenario_*.json',
             category='自动化测试', scope='agent',
             params={'name': {'type': 'str', 'description': '场景名称（可选，缺省自动命名）'}})
     def start_test_recording(self, name=''):
         return self._record_steps(name)
 
     @action('testing.stop_test_recording',
-            description='停止录制并把已录制的步骤保存为 config/scenario_*.json',
+            description='停止录制并把已录制的步骤保存为 flow_configs/scenario_*.json',
             category='自动化测试', scope='agent')
     def stop_test_recording(self):
         if not ActionRecorder.instance().is_recording:
@@ -499,7 +492,7 @@ class TestInterface(Interface):
         return self._record_steps()
 
     @action('testing.replay_test_recipe',
-            description='回放指定的测试流程文件（config/scenario_*.json）',
+            description='回放指定的测试流程文件（flow_configs/scenario_*.json）',
             category='自动化测试', scope='agent',
             params={'path': {'type': 'str', 'description': '流程文件路径'}})
     def replay_test_recipe(self, path):
@@ -623,7 +616,7 @@ class TestInterface(Interface):
         return list(dict.fromkeys(out))
 
     @action('testing.create_scenario',
-            description='用给定步骤创建测试流程文件（config/scenario_<name>.json）并载入编辑器',
+            description='用给定步骤创建测试流程文件（flow_configs/scenario_<name>.json）并载入编辑器',
             category='自动化测试', scope='agent',
             params={
                 'name': {'type': 'str', 'required': True, 'description': '流程文件名（不带 test_ 前缀）'},

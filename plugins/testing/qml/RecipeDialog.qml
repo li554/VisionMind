@@ -5,12 +5,12 @@ import Shadcn
 import AppTheme 1.0
 
 // 测试流程配方管理（替代原 QWidget 版 TestRecipeManageDialog）
-// 配方文件在 config/scenario_*.json；列表、选中项与描述来自 testBridge，
+// 配方文件在 flow_configs/scenario_*.json；列表、选中项与描述来自 testBridge，
 // 加载/保存/删除/导出/导入都由 TestQmlBridge 的槽完成，本页不碰文件系统。
 Dialog {
     id: dialog
     title: '测试流程配方管理'
-    description: '配方保存在 config/scenario_*.json，可加载到当前流程或导出分享。'
+    description: '配方保存在 flow_configs/scenario_*.json，可加载到当前流程或导出分享。'
     implicitWidth: 520
     modal: true
 

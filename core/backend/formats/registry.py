@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """标注格式注册表：插件在 `plugin.json` 的 `contributes.formats` 里声明后登记于此。
 
-- 注册表只做登记与查询，不内置任何具体格式；格式实现属于插件；
+- 内置六种格式由 annotation 标注插件的清单声明；
 - `priority` 取清单值，缺省 500，按 (priority, 注册顺序) 排序决定探测先后；
 - 格式的元数据（导出目录、目录别名、格式别名、是否通用、优先任务、加载参数）
   也在这里登记，`export_dispatcher` 只查注册表，不再自带对照表。

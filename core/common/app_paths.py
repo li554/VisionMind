@@ -3,31 +3,25 @@
 统一路径入口（packaging-plan.md P0）
 
 两类根目录：
-- resource_root：只读资源根（core/、plugins/、resources/、config/、weights/ 模板），
+- resource_root：只读资源根（core/、plugins/、resources/、weights/ 模板），
   开发态等于项目根；打包态由启动器通过 VISIONMIND_HOME 指向 <install>\\app。
-- userdata_root：可写数据根（配置、项目、输出、日志、缓存、状态），
-  开发态等于项目根（与旧行为完全一致）；打包态由启动器通过
-  VISIONMIND_USERDATA 指向安装目录的 userdata 或 %LOCALAPPDATA%\\VisionMind\\userdata。
+ - userdata_root：可写数据根（配置、日志、会话、缓存、状态、用户插件），
+  开发态与打包态默认都位于 %LOCALAPPDATA%\\VisionMind
+  （非 Windows 为 $XDG_DATA_HOME/VisionMind 或 ~/.local/share/VisionMind）。
+  不再把可写运行数据写进源码目录；打包启动器也可通过 VISIONMIND_USERDATA 覆盖。
 
 约定：
 - 本模块无状态、实时计算，任何 import 顺序下结果一致；
 - 启动器/命令行在进程最早期设置环境变量（--userdata 由 main() 最先调用
   init_paths()，必须早于 settings 等模块的 import）。
 - 项目目录默认位于当前用户主目录下的 VisionMindProjects（开发态与打包态一致），
-  不再依赖 D 盘或 userdata 位置；可用 VISIONMIND_PROJECTS_DIR 环境变量或 core.json 的
-  outputs_root（设置页「项目根目录」）显式覆盖。旧的 D:\\VisionMindProjects 仅作为
-  历史数据位置保留（legacy_projects_dir()/migrate_legacy_projects()），不会自动搬动。
+  可用 VISIONMIND_PROJECTS_DIR 环境变量或 core.json 的 outputs_root（设置页「项目根目录」）显式覆盖。
 """
 import json
 import os
-import shutil
 
 # core/common/app_paths.py -> 上三级为项目根
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-# 旧版本硬编码的项目数据默认落点（仅用于历史数据提示/显式迁移，不再作为默认值）。
-LEGACY_PROJECTS_DIR = r"D:\VisionMindProjects"
-
 
 def _env(name: str, default: str = None):
     value = os.environ.get(name)
@@ -48,77 +42,80 @@ def resource_root() -> str:
 
 
 def userdata_root() -> str:
-    """可写数据根。未设置（开发态）时返回项目根，保持旧行为。"""
-    return _env("VISIONMIND_USERDATA", resource_root())
+    """可写数据根（开发态与打包态默认都在当前用户目录下）。"""
+    return _env("VISIONMIND_USERDATA", default_userdata_root())
+
+
+def default_userdata_root() -> str:
+    """可写数据根的用户目录默认值。
+
+    Windows: %LOCALAPPDATA%\\VisionMind；
+    非 Windows: $XDG_DATA_HOME/VisionMind 或 ~/.local/share/VisionMind。
+
+    与打包版 bootstrap.py 的安装版 fallback 保持一致；源码目录只保留只读资源。
+    """
+    if os.name == "nt" or _env("LOCALAPPDATA"):
+        base = _env("LOCALAPPDATA") or os.path.join(_user_home(), "AppData", "Local")
+    else:
+        base = _env("XDG_DATA_HOME") or os.path.join(_user_home(), ".local", "share")
+    return os.path.join(base, "VisionMind")
 
 
 def _is_packaged() -> bool:
+    """用户数据目录是否与只读资源根分离（默认开发态与打包态都为 True）。"""
     return userdata_root() != resource_root()
 
 
-def config_dir() -> str:
-    """用户配置目录（core.json、plugins.json、插件配置、env.json）。
+def settings_dir() -> str:
+    """用户设置目录：core.json、plugins.json、插件配置、env.json。
 
-    - 开发态：返回资源根，使 user_config_path 的目标与模板重合（core/core.json 等原位置不变）；
-    - 打包态：userdata/config/（注意不能是项目根 config/，那是测试流程 JSON 目录）。
+    - 默认：VisionMind/settings/；
+    - 兼容旧布局：显式令 userdata_root 等于 resource_root 时返回资源根。
     """
     if _is_packaged():
-        return os.path.join(userdata_root(), "config")
+        return os.path.join(userdata_root(), "settings")
     return resource_root()
 
 
+def flow_configs_dir() -> str:
+    """录制/回放/自动化测试流程目录：VisionMind/flow_configs。"""
+    return os.path.join(userdata_root(), "flow_configs")
+
+
 def state_dir() -> str:
-    """运行状态目录（first_run.json、mcp_core.json 等）：outputs/states。
+    """程序运行状态目录：VisionMind/runtime_state。
 
-    开发态即项目根 outputs/states，打包态为 userdata/outputs/states。
-    旧版 <userdata>/state 与 <userdata>/output/state 的内容会在首次访问时搬过来。
+    存放 first_run.json（首启记录）、remote_servers.json（远程服务器清单）、
+    mcp_core.json / mcp_core.token（本机 MCP 服务状态和令牌）。
     """
-    target = os.path.join(outputs_dir(), "states")
-    _migrate_legacy_state(target)
-    return target
-
-
-_legacy_state_migrated = False
-
-
-def _migrate_legacy_state(target: str) -> None:
-    """把旧版 <userdata>/state 的内容搬到输出目录下（每进程一次，失败忽略）。"""
-    global _legacy_state_migrated
-    if _legacy_state_migrated:
-        return
-    _legacy_state_migrated = True
-    legacy_dirs = [
-        os.path.join(userdata_root(), "output", "state"),
-        os.path.join(userdata_root(), "state"),
-    ]
-    for legacy in legacy_dirs:
-        legacy = os.path.abspath(legacy)
-        if legacy == os.path.abspath(target) or not os.path.isdir(legacy):
-            continue
-        try:
-            import shutil
-            os.makedirs(target, exist_ok=True)
-            for name in os.listdir(legacy):
-                src = os.path.join(legacy, name)
-                dst = os.path.join(target, name)
-                if not os.path.exists(dst):
-                    shutil.move(src, dst)
-            try:
-                os.rmdir(legacy)
-            except OSError:
-                pass
-        except Exception as exc:
-            print(f"[app_paths] 迁移旧 state 目录失败（已忽略）: {exc}")
+    return os.path.join(userdata_root(), "runtime_state")
 
 
 def logs_dir() -> str:
-    """日志目录（崩溃日志、MCP 日志等）：outputs/logs。"""
-    return _env("VISIONMIND_LOGS_DIR", os.path.join(outputs_dir(), "logs"))
+    """日志目录（崩溃日志、MCP 日志等）：VisionMind/logs。"""
+    return _env("VISIONMIND_LOGS_DIR", os.path.join(userdata_root(), "logs"))
 
 
 def cache_dir() -> str:
-    """运行缓存目录。"""
+    """运行缓存目录：VisionMind/cache。"""
     return os.path.join(userdata_root(), "cache")
+
+
+def qml_cache_dir() -> str:
+    """QML 磁盘缓存目录：VisionMind/cache/qmlcache。
+
+    不显式指定时 Qt 会按 OrganizationName/ApplicationName 在
+    %LOCALAPPDATA%\\VisionMind\\VisionMind\\cache 再套一层“应用名”，
+    与扁平布局重复。启动时通过 QML_DISK_CACHE_PATH 固定到本目录。
+    """
+    return os.path.join(cache_dir(), "qmlcache")
+
+
+def configure_qml_disk_cache() -> str:
+    """把 Qt QML 磁盘缓存指向用户数据根下的 cache/qmlcache（尊重已有覆盖）。"""
+    path = _env("QML_DISK_CACHE_PATH", qml_cache_dir())
+    os.environ.setdefault("QML_DISK_CACHE_PATH", path)
+    return path
 
 
 def default_projects_dir() -> str:
@@ -132,30 +129,31 @@ def _user_home() -> str:
 
 
 def user_settings_path() -> str:
-    """用户修改的配置覆盖文件：用户主目录下的 ``.vm-settings.json``。
+    """用户修改的核心设置覆盖文件：VisionMind/settings/core.json。
 
     核心 ``core/core.json`` 只是随程序发布的模板，应用运行期间只读它；所有用户
-    修改都写入本文件。``VISIONMIND_SETTINGS_FILE`` 仅用于隔离测试/便携部署。
+    修改都写入本文件，与插件配置、流程文件一起集中放在用户数据目录。
+    ``VISIONMIND_SETTINGS_FILE`` 仅用于隔离测试/便携部署。
     """
     override = _env("VISIONMIND_SETTINGS_FILE")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    return os.path.join(_user_home(), ".vm-settings.json")
+    return os.path.join(settings_dir(), "core.json")
 
 
 def user_plugins_dir() -> str:
-    """用户自行安装/放置的插件目录，与程序内置的 ``plugins/`` 分离。
+    """用户自行安装/放置的插件目录：VisionMind/plugins，与内置 ``plugins/`` 分离。
 
     程序升级只替换内置目录时，这里的旧插件不会被覆盖或删除。
     """
     override = _env("VISIONMIND_USER_PLUGINS_DIR")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    return os.path.join(userdata_root(), "plugins_user")
+    return os.path.join(userdata_root(), "plugins")
 
 
 def _read_user_settings_entries() -> list:
-    """读取 ``.vm-settings.json`` 中的条目（列表或 key-value 覆盖都归一为列表）。"""
+    """读取 config/core.json 中的条目（列表或 key-value 覆盖都归一为列表）。"""
     path = user_settings_path()
     if not os.path.isfile(path):
         return []
@@ -174,48 +172,26 @@ def _read_user_settings_entries() -> list:
 def user_outputs_root() -> str:
     """读取用户设置的「项目根目录」outputs_root（未配置/损坏时返回 ""）。
 
-    优先读取用户目录的 ``.vm-settings.json``；仅当其中没有 outputs_root 时，才
-    兼容读取旧版 ``core/core.json`` 中遗留的值（自动迁移到用户文件之前）。
-    读取阶段不创建文件；输出值为空/非字符串时视为未设置。
+    读取用户配置文件 config/core.json；读取阶段不创建文件；
+    输出值为空/非字符串时视为未设置。
     """
     user_path = user_settings_path()
-    if os.path.isfile(user_path):
-        for item in _read_user_settings_entries():
-            if item.get("key") == "outputs_root":
-                value = item.get("value")
-                if isinstance(value, str) and value.strip():
-                    return os.path.abspath(os.path.expanduser(value.strip()))
-                return ""
-    path = os.path.join(config_dir(), "core", "core.json")
-    if not os.path.isfile(path):
+    if not os.path.isfile(user_path):
         return ""
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            loaded = json.load(f)
-    except Exception as exc:
-        print(f"[app_paths] 读取项目根目录配置 {path} 失败，已忽略: {exc}")
-        return ""
-    value = ""
-    if isinstance(loaded, dict):
-        value = loaded.get("outputs_root")
-    elif isinstance(loaded, list):
-        for item in loaded:
-            if isinstance(item, dict) and item.get("key") == "outputs_root":
-                value = item.get("value")
-                break
-    if isinstance(value, str) and value.strip():
-        return os.path.abspath(os.path.expanduser(value.strip()))
+    for item in _read_user_settings_entries():
+        if item.get("key") == "outputs_root":
+            value = item.get("value")
+            if isinstance(value, str) and value.strip():
+                return os.path.abspath(os.path.expanduser(value.strip()))
+            return ""
     return ""
-
-
-_legacy_notice_shown = set()
 
 
 def projects_dir() -> str:
     """项目数据目录。
 
     优先级：VISIONMIND_PROJECTS_DIR 环境变量 >
-    用户 .vm-settings.json（迁移前兼容 core.json）的 outputs_root >
+    用户 config/core.json 的 outputs_root >
     <用户主目录>/VisionMindProjects（内置默认）。
 
     仅当用户显式设置环境变量或 outputs_root 时才使用其它位置（如旧的
@@ -227,117 +203,21 @@ def projects_dir() -> str:
     override = user_outputs_root()
     if override:
         return override
-    default = default_projects_dir()
-    _notify_legacy_projects_once(default)
-    return default
+    return default_projects_dir()
 
 
-def legacy_projects_dir() -> str:
-    """旧版本硬编码的项目目录（D:\\VisionMindProjects）；仅用于提示与显式迁移。"""
-    return _env("VISIONMIND_LEGACY_PROJECTS_DIR", LEGACY_PROJECTS_DIR)
+def test_outputs_dir() -> str:
+    """自动化测试产物目录（非软件运行数据）：仓库根 _test_outputs。
 
-
-def _notify_legacy_projects_once(default_target: str) -> None:
-    """默认目录为空而旧目录有数据时，打印一次可读提示（不改动任何目录）。"""
-    legacy = legacy_projects_dir()
-    try:
-        if os.path.abspath(default_target) == os.path.abspath(legacy):
-            return
-        if not os.path.isdir(legacy) or not os.listdir(legacy):
-            return
-        if os.path.isdir(default_target) and os.listdir(default_target):
-            return
-    except OSError:
-        return
-    key = (os.path.abspath(default_target), os.path.abspath(legacy))
-    if key in _legacy_notice_shown:
-        return
-    _legacy_notice_shown.add(key)
-    core_json = os.path.join(config_dir(), "core", "core.json")
-    print(
-        f"[app_paths] 检测到旧项目数据目录 {legacy}。新默认目录为 {default_target}，"
-        f"旧数据原样保留在旧目录，未自动复制或覆盖。继续使用旧目录：设置环境变量 "
-        f"VISIONMIND_PROJECTS_DIR={legacy}，或在 {core_json} 的 outputs_root 填入该路径"
-        f"（设置页「项目根目录」）；也可以调用 "
-        f"core.common.app_paths.migrate_legacy_projects() 安全迁移（不覆盖已有项）。"
-    )
-
-
-def migrate_legacy_projects(target: str = None, legacy: str = None, move: bool = False) -> dict:
-    """把旧项目目录的数据安全合并到新项目目录（显式调用，不在默认读取流程中自动执行）。
-
-    - 默认复制（move=False）：旧目录完整保留作为兜底；
-    - 目标目录中已存在的同名条目一律跳过，不覆盖、不合并替换，旧条目原样保留；
-    - move=True 时只删除已成功复制到目标的旧条目（逐个顶层条目处理）；
-    - 卸载/升级流程不会调用本函数，也不会自动删除任何旧目录。
-
-    返回 {"ok": bool, "target", "legacy", "copied": [...], "moved": [...],
-    "skipped": [...], "errors": [...]}。ok 仅在无错误时为 True。
+    测试报告、运行日志、截图等只在这里生成，并按仓库 .gitignore 的 ``_*/``
+    规则自动忽略。可用 VISIONMIND_TEST_OUTPUTS_DIR 覆盖（测试隔离用）。
     """
-    target = os.path.abspath(target or default_projects_dir())
-    legacy = os.path.abspath(legacy or legacy_projects_dir())
-    result = {"ok": False, "target": target, "legacy": legacy,
-              "copied": [], "moved": [], "skipped": [], "errors": []}
-    if target == legacy:
-        result["errors"].append("源目录与目标目录相同，无需迁移")
-        return result
-    if not os.path.isdir(legacy):
-        result["errors"].append(f"旧项目目录不存在: {legacy}")
-        return result
-    try:
-        os.makedirs(target, exist_ok=True)
-        names = sorted(os.listdir(legacy))
-    except OSError as exc:
-        result["errors"].append(f"准备目标目录失败: {exc}")
-        return result
-    for name in names:
-        src = os.path.join(legacy, name)
-        dst = os.path.join(target, name)
-        if os.path.lexists(dst):
-            result["skipped"].append(name)
-            continue
-        try:
-            if os.path.isdir(src) and not os.path.islink(src):
-                shutil.copytree(src, dst)
-            else:
-                shutil.copy2(src, dst, follow_symlinks=False)
-        except Exception as exc:
-            result["errors"].append(f"{name}: 复制失败: {exc}")
-            # 清理可能留下的半成品目标，保证旧项仍只在旧目录中完整存在
-            try:
-                if os.path.isdir(dst) and not os.path.islink(dst):
-                    shutil.rmtree(dst)
-                elif os.path.lexists(dst):
-                    os.remove(dst)
-            except OSError:
-                pass
-            continue
-        result["copied"].append(name)
-        if move:
-            try:
-                if os.path.isdir(src) and not os.path.islink(src):
-                    shutil.rmtree(src)
-                else:
-                    os.remove(src)
-                result["moved"].append(name)
-            except OSError as exc:
-                result["errors"].append(f"{name}: 已复制但移除旧项失败: {exc}")
-    result["ok"] = not result["errors"]
-    return result
-
-
-def outputs_dir() -> str:
-    """输出目录（设置项 output_dir 未显式配置时的兜底）。"""
-    if _env("VISIONMIND_OUTPUTS_DIR"):
-        return _env("VISIONMIND_OUTPUTS_DIR")
-    if _is_packaged():
-        return os.path.join(userdata_root(), "outputs")
-    return os.path.join(resource_root(), "outputs")
+    return _env("VISIONMIND_TEST_OUTPUTS_DIR") or os.path.join(_PROJECT_ROOT, "_test_outputs")
 
 
 def sessions_dir() -> str:
-    """会话与测试报告目录：outputs/sessions（agent 会话、test_action/review 报告等）。"""
-    return _env("VISIONMIND_SESSIONS_DIR", os.path.join(outputs_dir(), "sessions"))
+    """Agent 对话历史目录：VisionMind/agent_sessions。"""
+    return _env("VISIONMIND_SESSIONS_DIR", os.path.join(userdata_root(), "agent_sessions"))
 
 
 def weights_dir() -> str:
@@ -346,30 +226,29 @@ def weights_dir() -> str:
 
 
 def ensure_userdata_dirs() -> None:
-    """创建 userdata 下的可写子目录（安装/首启动时调用）。"""
-    for path in (config_dir(), state_dir(), logs_dir(), sessions_dir(), cache_dir()):
+    """创建用户数据根下的可写子目录（安装/首启动时调用）。"""
+    for path in (settings_dir(), flow_configs_dir(), state_dir(), logs_dir(), sessions_dir(), cache_dir()):
         os.makedirs(path, exist_ok=True)
 
 
-def user_config_path(filename: str) -> str:
-    """返回用户可写的配置文件路径（相对资源根，如 "core/core.json"）。
+def plugins_config_path() -> str:
+    """插件启停状态与来源标记：VisionMind/settings/plugins.json。
 
-    - 开发态（userdata == resource）：返回原路径，行为与旧版完全一致；
-    - 打包态：返回 config_dir 下同名路径，首次从资源根模板复制（复制失败回退模板）。
-    settings / path_resolver / plugins.json 等配置读写统一走本函数。
+    首次使用时从只读模板 core/plugins.json 复制；升级覆盖模板不会丢用户开关。
+    核心设置 settings/core.json、插件开关 settings/plugins.json、各插件配置
+    settings/plugins/<id>/config.json，全部位于用户数据目录的 settings/ 下。
     """
-    template = os.path.join(resource_root(), filename)
-    target = os.path.join(config_dir(), filename)
+    template = os.path.join(resource_root(), "core", "plugins.json")
+    target = os.path.join(settings_dir(), "plugins.json")
     if target == template:
         return target
     if not os.path.exists(target):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.exists(template):
             try:
                 from .config_io import atomic_copy_file
                 atomic_copy_file(template, target)
             except Exception as e:
-                print(f"[app_paths] 复制配置模板失败，回退模板路径: {e}")
+                print(f"[app_paths] 复制插件配置模板失败，回退模板路径: {e}")
                 return template
-        else:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
     return target

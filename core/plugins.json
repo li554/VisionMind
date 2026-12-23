@@ -18,6 +18,5 @@
   "models_sam_onnx": true,
   "models_sam3": true,
   "models_refine": true,
-  "models_wevision": true,
-  "annotation_formats": true
+  "models_wevision": true
 }

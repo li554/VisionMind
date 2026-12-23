@@ -13,7 +13,7 @@
 
 ## 流程文件
 
-- 位置：`config/scenario_<名称>.json`（仓库 `config/` 目录，已在 .gitignore）。
+- 位置：`flow_configs/scenario_<名称>.json`（Windows 默认 `%LOCALAPPDATA%\VisionMind\flow_configs\`）。
 - 结构：`{"test_scenarios": [{name, description, enabled, steps}], "settings": {...}}`；
   每步 `{action, description, params, wait_after?}`。
 - 用 `python core/main.py --test test_<名称>.json` 也能直接跑（不需要打开界面），
@@ -29,16 +29,16 @@
 2. `testing.create_scenario(name="导入并标注", steps=[{action, params}, ...],
    description="...")` —— 校验动作名（未知动作会返回 suggestions）、写盘并载入编辑器。
    单步参数改动用 `testing.set_step_param(row=1, key="index", value=2)`。
-3. 交给用户确认后：`testing.replay_test_recipe(path="config/scenario_导入并标注.json")` 回放；
+3. 交给用户确认后：`testing.replay_test_recipe(path="scenario_导入并标注.json")` 回放；
    或让用户自己点「运行」。`testing.explain_scenario(path)` 可以把流程逐条翻成中文说明，
    用于向用户确认"这条流程会做什么"。
 
 ## 录制与回放
 
 - 「开始录制」后，在其它界面上的操作会被 `ActionRecorder` 记录；再点一次「停止录制」即保存为
-  `config/scenario_<场景名>.json` 并载入编辑器。录制期间会自动忽略本插件自己的 8 个 action，
+  `flow_configs/scenario_<场景名>.json` 并载入编辑器。录制期间会自动忽略本插件自己的 8 个 action，
   避免把"点录制/停止录制"写进流程。
-- 「回放…」选择一个 `config/scenario_*.json` 即用内置引擎执行；执行结果显示在下方日志与状态栏。
+- 「回放…」选择一个 `flow_configs/scenario_*.json` 即用内置引擎执行；执行结果显示在下方日志与状态栏。
 - agent 侧对应 action：`testing.start_test_recording` / `testing.stop_test_recording` /
   `testing.get_test_recording_state` / `testing.replay_test_recipe`。
 

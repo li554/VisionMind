@@ -19,7 +19,7 @@ def _test_plugin_config():
     """自动化测试插件自己的 config.json —— 与配置页读写的是同一个文件。
 
     插件配置存在 plugins/<id>/config.json 的 value 字段（不是 core/core.json），
-    所以这里走 PluginConfig，打包态它会自动改读 userdata/config/plugins/<id>/。
+    所以这里走 PluginConfig，打包态它会自动改读 <用户数据根>/config/plugins/<id>/。
     """
     try:
         from core.common.app_paths import resource_root
@@ -767,4 +767,3 @@ class TestEngine(QObject):
         self._is_paused = is_paused
         state = "暂停" if is_paused else "继续"
         print(f"[TestEngine] 用户请求{state}回放")
-

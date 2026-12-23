@@ -49,12 +49,9 @@ def _log_path() -> str:
 
 
 def _core_config_path() -> str:
-    """用户配置优先；没有用户设置文件时兼容旧的 userdata/core/core.json。"""
-    from core.common.app_paths import user_config_path, user_settings_path
-    settings_path = user_settings_path()
-    if os.path.isfile(settings_path):
-        return settings_path
-    return user_config_path(os.path.join("core", "core.json"))
+    """服务端读取用户数据目录下的 config/core.json。"""
+    from core.common.app_paths import user_settings_path
+    return user_settings_path()
 
 
 def _plugins_dirs_arg() -> str:
@@ -72,7 +69,9 @@ def _plugins_dirs_arg() -> str:
         pass
     try:
         legacy_dir = os.path.join(userdata_root(), "plugins")
-        if os.path.isdir(legacy_dir):
+        if os.path.isdir(legacy_dir) and os.path.normcase(os.path.abspath(legacy_dir)) not in {
+            os.path.normcase(os.path.abspath(p)) for p in roots
+        }:
             roots.append(legacy_dir)
     except Exception:  # noqa: BLE001
         pass

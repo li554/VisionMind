@@ -109,9 +109,8 @@ def _safe_paths():
         from core.common import app_paths
         return {
             "logs": app_paths.logs_dir(),
-            "state": app_paths.state_dir(),
-            "config": app_paths.config_dir(),
-            "outputs": app_paths.outputs_dir(),
+            "runtime_state": app_paths.state_dir(),
+            "settings": app_paths.settings_dir(),
         }
     except Exception as exc:  # noqa: BLE001
         return {"error": f"无法解析运行目录：{exc}"}
@@ -163,7 +162,7 @@ def build_diagnostic_text(extra: str = "") -> str:
     for key, value in environment_rows():
         lines.append(f"{key}: {value}")
     paths = _safe_paths()
-    for label, key in (("状态目录", "state"), ("配置目录", "config"), ("输出目录", "outputs")):
+    for label, key in (("运行状态目录", "runtime_state"), ("设置目录", "settings")):
         value = paths.get(key)
         if value:
             lines.append(f"{label}: {redact(value)}")
@@ -240,7 +239,7 @@ QUICK_START_LINES = [
     "3. 模型与推理：在「模型管理」下载/导入权重并启用模型；",
     "   「设置 → 远程服务器」可登记并刷新远端推理服务。",
     "4. 推理来源：首启动向导中选定（默认本地；云端辅助仅作用于文本/示例模式）。",
-    "   要更换请删除 outputs/states/first_run.json 后重启，重新进入向导。",
+    "   要更换请删除 runtime_state/first_run.json 后重启，重新进入向导。",
     "5. AI 助手：「设置 → AI 助手」配置 LLM 接口与 API Key；",
     "   点击标题栏「AI」按钮打开侧栏，用自然语言下指令。",
     "6. 排障：标题栏「?」菜单可打开日志目录、复制诊断信息、反馈问题。",

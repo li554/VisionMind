@@ -328,7 +328,7 @@ conda run -n sam3 python core/main.py
 
 ### 验证 3：自动化测试
 
-`config/scenario_plugin_tutorial.json` 里已经包含 hello 的断言。运行前必须先把
+`flow_configs/scenario_plugin_tutorial.json` 里已经包含 hello 的断言。运行前必须先把
 `quality` 和 `hello_demo` 都改为 `true` 并重启——两个教程插件默认关闭，
 否则测试会在第一个断言处明确提示“教程插件加载检查：quality 与 hello_demo 需已启用”，
 不会静默跳过。运行：
@@ -387,6 +387,6 @@ hello 插件只覆盖了 `pages` + `services`（服务里注册 `@action`）。�
   再用配置页「安装插件…」或 `plugin.install` 安装；安装落在 `plugins/hello_demo`，
   旧版本备份到 `plugins/.backup/hello_demo-<时间戳>`。
 - **录制回放**：内置 `plugins/testing`（左侧导航「自动化测试」）可以把你的点击录成
-  `config/scenario_hello_demo.json`，改完插件后选中该文件直接回放，产物在 `outputs/sessions`。
+  `flow_configs/scenario_hello_demo.json`，改完插件后选中该文件直接回放，产物在 `agent_sessions/`。
 
 完成后进入 [02 进阶：完整案例 quality](02-advanced-quality-plugin.md)。

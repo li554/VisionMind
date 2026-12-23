@@ -45,7 +45,7 @@
 ```text
 plugins/quality/...                  # 插件本体（本文逐文件给出）
 core/plugins.json                    # 把 "quality" 改为 true（教程插件默认 false）
-config/scenario_plugin_tutorial.json     # 自动化测试配置（本文 10.2 给出完整内容）
+flow_configs/scenario_plugin_tutorial.json     # 自动化测试配置（本文 10.2 给出完整内容）
 ```
 
 ## 1. 场景与指标
@@ -1689,8 +1689,8 @@ conda run -n sam3 python core/main.py
 
 ### 10.2 自动化测试
 
-测试配置放在 `config/` 下（项目约定：只放 `scenario_*.json`，文件名以 `scenario_` 开头）。
-本案例的文件是 `config/scenario_plugin_tutorial.json`，完整内容：
+测试流程放在 `flow_configs/` 下（文件名以 `scenario_` 开头）。
+本案例的文件是 `flow_configs/scenario_plugin_tutorial.json`，完整内容：
 
 > **运行前必读**：两个教程插件（`quality`、`hello_demo`）在 `core/plugins.json` 中默认
 > `false`。本测试依赖它们已加载，请先都改为 `true` 并重启软件；否则第一个断言会直接
@@ -1787,13 +1787,13 @@ conda run -n sam3 python core/main.py
 conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 ```
 
-> `--test` 只接受**文件名**或**绝对路径**。传 `config/scenario_plugin_tutorial.json`
-> 会被拼成 `config/config/scenario_plugin_tutorial.json` 而报“配置文件不存在”。
+> `--test` 只接受**文件名**或**绝对路径**。传 `flow_configs/scenario_plugin_tutorial.json`
+> 会被拼成 `flow_configs/flow_configs/scenario_plugin_tutorial.json` 而报“配置文件不存在”。
 
 实测输出（10 步全部通过；前提是两个教程插件都已启用）：
 
 ```text
-[TestRunner] 已加载测试配置: ...\config/scenario_plugin_tutorial.json
+[TestRunner] 已加载测试配置: ...\flow_configs/scenario_plugin_tutorial.json
 ...
     [Assert OK] 图像质检界面应已加载
     [Assert OK] Hello 示例界面应已加载
@@ -1820,7 +1820,7 @@ conda run -n sam3 python -u core/main.py --test scenario_plugin_tutorial.json
 
 上面的配置引用了 `hello_demo`，没做 [01-hello-world.md](01-hello-world.md) 时会失败。
 前提仍是 `quality` 已改为 `true` 并重启。只装了 `quality` 时，
-用下面这份替换 `config/scenario_plugin_tutorial.json`：
+用下面这份替换 `flow_configs/scenario_plugin_tutorial.json`：
 
 ```json
 {
@@ -2037,7 +2037,7 @@ conda run -n sam3 python tests/tools/test_agent_action.py --name quality.check_i
 ```
 
 `tests/tools/test_agent_action.py` 是项目自带脚本，无需自己创建。
-它会把一个 `agent.test_action` 场景写入临时文件 `config/scenario_agent_action_auto.json`，
+它会把一个 `agent.test_action` 场景写入临时文件 `flow_configs/scenario_agent_action_auto.json`，
 再交给 `core/main.py --test` 在真实软件窗口里跑一遍对话。
 
 常用参数：
@@ -2050,7 +2050,7 @@ conda run -n sam3 python tests/tools/test_agent_action.py --name quality.check_i
 | `--hint` | 在指令里**点名**工具名，只测“调用链路是否通”，不测“模型能否自己找到” |
 | `--instruction` | 用自定义自然语言指令覆盖自动生成的指令 |
 | `--plan` | 强制要求“按计划执行”检查（默认不强制） |
-| `--out` | 报告输出目录，默认 `outputs/action_test_<时间>` |
+| `--out` | 报告输出目录，默认 `_test_outputs/action_test_<时间>` |
 
 `--hint` 的区别：不加时指令只描述任务，考察模型能否从工具表里**检索**到目标工具；
 加了以后指令里直接出现 action 名，考察的是**调用参数和链路**是否正确。
@@ -2117,7 +2117,7 @@ conda run -n sam3 python tests/tools/test_agent_action.py --name quality.check_i
 | 手写知识段被自动生成的英文段顶掉 | `register_interface` 的自动聚合先注册了同名 ID | 把 `register_prompt_section` 放到 `register_interface` 之前 |
 | `quality.scan_project` 不在工具表 | 写成了 `scope="ui"` 或 service 未注册 | service + `scope="agent"` |
 | 中文路径读图失败 | 直接用 `cv2.imread` | 用 `imread_unicode` |
-| `--test` 找不到配置 | 传了 `config\...` 相对路径 | 只传文件名或绝对路径 |
+| `--test` 找不到配置 | 传了 `flow_configs\...` 相对路径 | 只传文件名或绝对路径 |
 | 测试卡在 `HelloInterface` 断言 | 只装了 quality，但用了含 hello 的测试配置 | 换用 10.2 末尾的 quality-only 版本 |
 | 测试里 `ImportError` / `NameError` | 断言 lambda 里 `import` 或用了未放行的内置函数 | 断言只调用 service 方法，复杂逻辑写进 service |
 
@@ -2138,19 +2138,19 @@ conda run -n sam3 python tests/tools/test_agent_action.py --name quality.check_i
 ## 14. 用 testing 插件沉淀回归用例
 
 `plugins/testing` 是内置插件（`order=11`，默认启用），左侧导航「自动化测试」。它读写的
-就是本文 10.2 节用的 `config/scenario_*.json`，所以手写配置和可视化编辑可以混用：
+就是本文 10.2 节用的 `flow_configs/scenario_*.json`，所以手写配置和可视化编辑可以混用：
 
 1. 打开「自动化测试」→ 点「录制」，在质检页点一次「扫描项目」，点「停止」，即得到
-   `config/scenario_quality_record.json`；
+   `flow_configs/scenario_quality_record.json`；
 2. 中间步骤列表里补一个 `assert`（例如判断结果表行数大于 0），右侧属性面板填期望值，
-   保存成 `config/scenario_quality.json`；
+   保存成 `flow_configs/scenario_quality.json`；
 3. 选中该文件点「回放」直接运行；也可以继续用
    `python core/main.py --test scenario_quality.json` 在 CI 里跑。
 
 面板分工：左侧动作工具箱按 `ActionRegistry` 分类列出可用 action，中间是步骤列表，右侧是
 选中步骤的属性。配方（recipe）可保存、导入导出，适合把一组常用步骤复用到多个测试文件。
-录制/回放的报告在 `outputs/sessions`，日志在 `outputs/logs`；需要临时项目目录时放
-`external/tmp/`（例如 `external/tmp/flowtests/projects`），不要污染 `config/` 与项目目录。
+录制/回放的报告在 `agent_sessions/`，日志在 `logs/`；需要临时项目目录时放
+`external/tmp/`（例如 `external/tmp/flowtests/projects`），不要污染 `flow_configs/` 与项目目录。
 
 完成后可以对照 [插件开发指南技能](../../.agents/skills/visionmind-plugin-guide/SKILL.md)
 检查是否覆盖了项目约定。
