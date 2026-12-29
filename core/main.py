@@ -109,10 +109,16 @@ def main():
     except Exception as exc:  # noqa: BLE001 - 缓存目录设置失败不能阻断启动
         print("[app_paths] 设置 QML 缓存目录失败（已忽略）: %s" % exc)
 
+    # httpx 不会自动读取 Windows 系统代理：从 PyCharm/快捷方式启动时，
+    # 若进程没继承 HTTP_PROXY，先补读注册表再构造客户端，避免外网请求直连超时。
+    # 显式设置了代理环境变量时完全尊重用户配置。
+    from core.common.url_utils import apply_system_proxy, sanitize_proxy_env
+    from core.backend.formats.base import debug_enabled as _debug_enabled
+    _system_proxy = apply_system_proxy()
+    if _system_proxy and _debug_enabled():
+        print("[Proxy] 未检测到代理环境变量，已启用系统代理")
     # httpx 0.28 解析 NO_PROXY 里的 "[::1]" 会抛 InvalidURL，导致任何
     # OpenAI/httpx 客户端构造失败（表现为打开 AI 侧栏后程序退出），启动时先修掉
-    from core.common.url_utils import sanitize_proxy_env
-    from core.backend.formats.base import debug_enabled as _debug_enabled
     _fixed_proxy = sanitize_proxy_env()
     # 这是「已经处理好了」的提示，不是错误；首次启动后每次都要看到它只会干扰
     # 用户，因此默认静默，排查代理问题时用 VISIONMIND_DEBUG=1 打开

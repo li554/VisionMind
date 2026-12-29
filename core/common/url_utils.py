@@ -182,3 +182,105 @@ def sanitize_proxy_env() -> dict[str, str]:
             os.environ[name] = ",".join(entries)
             changed_vars[name] = raw
     return changed_vars
+
+
+_PROXY_ENV_NAMES = (
+    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+    "ALL_PROXY", "all_proxy",
+)
+
+
+def _parse_windows_proxy_server(raw: str) -> tuple[str, str]:
+    """解析注册表 ProxyServer：普通 ``host:port`` 或 ``http=...;https=...``。"""
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if "=" in text:
+        mapping = {}
+        for item in text.split(";"):
+            name, sep, value = item.partition("=")
+            if sep and name.strip() and value.strip():
+                mapping[name.strip().lower()] = value.strip()
+        http = mapping.get("http") or mapping.get("https") or ""
+        https = mapping.get("https") or http
+    else:
+        http = https = text
+
+    def with_scheme(value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        return value if "://" in value else "http://" + value
+
+    return with_scheme(http), with_scheme(https)
+
+
+def _windows_no_proxy(override: str) -> str:
+    """把 Windows ProxyOverride 转成 httpx 可用的 NO_PROXY，并保留本地直连。"""
+    entries = ["localhost", "127.0.0.1", "::1"]
+    seen = set(entries)
+    for token in re.split(r"[;,]", str(override or "")):
+        text = token.strip()
+        if not text or text.startswith("<"):
+            continue
+        if text == "*":
+            return "*"
+        if text.startswith("*."):
+            text = "." + text[2:]
+        if "*" in text:
+            continue
+        if text.startswith(".") and text not in seen:
+            seen.add(text)
+            entries.append(text)
+        elif text.lower() not in {e.lower() for e in seen}:
+            seen.add(text.lower())
+            entries.append(text)
+    return ",".join(entries)
+
+
+def _read_windows_system_proxy() -> tuple[str, str, str]:
+    """读取当前用户 Internet Settings 的静态代理设置（PAC 不展开）。"""
+    if os.name != "nt":
+        return "", "", ""
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            enabled = winreg.QueryValueEx(key, "ProxyEnable")[0]
+            try:
+                server = winreg.QueryValueEx(key, "ProxyServer")[0]
+            except OSError:
+                server = ""
+            try:
+                override = winreg.QueryValueEx(key, "ProxyOverride")[0]
+            except OSError:
+                override = ""
+    except OSError:
+        return "", "", ""
+    if not enabled or not str(server or "").strip():
+        return "", "", ""
+    http, https = _parse_windows_proxy_server(str(server))
+    return http, https, _windows_no_proxy(str(override or ""))
+
+
+def apply_system_proxy() -> dict[str, str]:
+    """没有显式代理环境变量时，为当前进程启用操作系统静态代理。
+
+    httpx/OpenAI SDK 不会读取 Windows 系统代理；只在从 IDE/快捷方式启动、
+    且进程未继承 HTTP_PROXY 时补读注册表。已设置任意代理环境变量时完全不介入。
+    """
+    if any(os.environ.get(name, "").strip() for name in _PROXY_ENV_NAMES):
+        return {}
+    http, https, no_proxy = _read_windows_system_proxy()
+    if not http:
+        return {}
+    applied = {}
+    for name, value in (("HTTP_PROXY", http), ("http_proxy", http),
+                        ("HTTPS_PROXY", https or http), ("https_proxy", https or http)):
+        os.environ[name] = value
+        applied[name] = value
+    if no_proxy and not any(os.environ.get(n) for n in ("NO_PROXY", "no_proxy")):
+        os.environ["NO_PROXY"] = no_proxy
+        os.environ["no_proxy"] = no_proxy
+        applied["NO_PROXY"] = no_proxy
+    return applied
