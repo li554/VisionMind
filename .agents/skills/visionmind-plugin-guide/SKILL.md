@@ -924,14 +924,13 @@ class MyPage(Interface):
 | ID | objectName | 导航名 | 依赖 | 设置页 |
 |----|-----------|--------|------|--------|
 | dashboard | `DashboardInterface` | 项目大厅 | 无 | 无 |
-| annotation | `AnnotationInterface` | 手动标注 | dashboard | 远程服务器面板 + config.json schema |
+| annotation | `AnnotationInterface` | 手动标注（含 LabelMe/COCO/YOLO/VOC/Mask/SA-1B 内置格式） | dashboard | 远程服务器面板 + config.json schema |
 | version | `VersionInterface` | 版本管理 | dashboard | 仅 config.json schema |
 | quality | `QualityInterface` | 图像质检 | dashboard | 仅 config.json schema |
 | hello_demo | `HelloInterface` | Hello 示例 | dashboard | 无（最小示例） |
 | testing | QML 页（无传统 interface） | 自动化测试 | dashboard | 无 |
 | example_model | 无页面 | — | models | 无 |
 | example_task | 无页面 | — | — | 无 |
-| annotation_formats | 无页面 | — | — | 无 |
 | models_sam | 无页面 | — | models | 无 |
 | models_sam_onnx | 无页面 | — | models | 无 |
 | models_sam2 | 无页面 | — | models | 无 |

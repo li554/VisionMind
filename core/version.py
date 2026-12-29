@@ -6,7 +6,7 @@
 """
 
 APP_NAME = "VisionMind"
-VERSION = "1.0.2"
+VERSION = "3.0.0"
 # 仓库/发布页地址：用于「关于 / 反馈 / 检查更新」入口，不依赖 Qt 或配置模块。
 REPOSITORY_URL = "https://github.com/li554/VisionMind"
 
@@ -19,5 +19,5 @@ def get_version() -> str:
 
 
 def version_label() -> str:
-    """标题栏/关于框里展示的完整标签，例如 ``VisionMind v1.0.2``。"""
+    """标题栏/关于框里展示的完整标签，例如 ``VisionMind v3.0.0``。"""
     return f"{APP_NAME} v{VERSION}"
